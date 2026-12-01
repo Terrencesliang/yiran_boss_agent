@@ -247,7 +247,7 @@ def main():
         raise SystemExit("Set PHASE6_CHROMIUM to a local Chromium executable")
     with TemporaryDirectory(prefix="workbench-product-browser-") as temp:
         root=Path(temp)
-        desk=PausedDemo(root/"data",harness.ROOT/"boss-agent","http://example.invalid",HERE/"demo-fixtures",demo=True,shadow_preview=True)
+        desk=PausedDemo(root/"data",harness.ROOT,"http://example.invalid",HERE/"demo-fixtures",demo=True,shadow_preview=True)
         server=harness.ThreadingHTTPServer(("127.0.0.1",0),DemoHandler)
         server.workbench=desk
         server.fail_next_parse=False

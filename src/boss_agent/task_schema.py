@@ -15,6 +15,11 @@ class Criterion:
     operator: Literal["equals", "one_of", "between", "has_any", "gt", "gte", "lte", "verify"]
     value: str | int | list[str] | list[int]
     source: str
+    # 判定协议（可选）：类型、证据范围、能力状态、规则版本；默认值兼容旧任务
+    condition_type: str = "structured_field"
+    evidence_scope: str = ""
+    capability: str = "auto"
+    rule_version: str = "v2"
 
 
 @dataclass(frozen=True)
@@ -108,4 +113,21 @@ class RecruitmentTask:
         result = asdict(self)
         if not self.boss_page_filters:
             result.pop("boss_page_filters")
+        _strip_condition_defaults(result)
         return result
+
+
+def _strip_condition_defaults(value) -> None:
+    """默认的判定协议字段不写进快照，保持旧任务字节级兼容。"""
+    defaults = {"condition_type": "structured_field", "evidence_scope": "", "capability": "auto",
+                "rule_version": "v2"}
+    if isinstance(value, dict):
+        if {"field", "operator", "value", "source"} <= set(value):
+            for key, default in defaults.items():
+                if value.get(key) == default:
+                    value.pop(key, None)
+        for child in value.values():
+            _strip_condition_defaults(child)
+    elif isinstance(value, list):
+        for child in value:
+            _strip_condition_defaults(child)

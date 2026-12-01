@@ -10,6 +10,7 @@ from typing import Any
 from boss_agent.knowledge_base import load_knowledge_base
 from boss_agent.knowledge_base import normalize_text
 from boss_agent.job_profile import JobProfile, ScoreDimension, apply_job_profile
+from boss_agent.experience_match import evaluate_experience, extract_keywords
 from boss_agent.rule_engine import ResumeEvidence, SemanticJudge, combine_status, evaluate_condition, extract_resume_evidence, scope_education_evidence
 from boss_agent.task_schema import RecruitmentTask, iter_criteria
 from boss_agent.task_validator import RecruitmentTaskBlocked, is_sensitive, task_blockers
@@ -370,10 +371,16 @@ def rank_recruitment_preview(
         match_percent = round(100 * matched / total) if total else 100
         supported = bool(findings) and all(_finding_has_source_support(item, sources) for item in findings)
         unsupported_pass = verdict == "PASS" and bool(findings) and not supported
+        shadow_conditions = []
+        for line in getattr(task, "reference_conditions", []) or []:
+            reference_result = evaluate_experience(extract_keywords(line), {"resume": "\n".join(resume.sources.values())})
+            shadow_conditions.append({"source": line, "keywords": extract_keywords(line), **reference_result.to_dict()})
         row = {"candidate_id": candidate_id, "hard_filter_status": status,
+               "shadow_conditions": shadow_conditions,
                "eligibility_status": "UNKNOWN" if verdict == "PASS" and (capture_status == "partial" or unsupported_pass) else verdict,
                "contact_evidence_verified": verdict == "PASS" and supported and capture_status != "partial",
                "hard_filters": [finding.to_dict() for finding in findings],
+               "soft_preferences": [finding.to_dict() for finding in preferences],
                "match_percent": match_percent, "matched_conditions": matched, "total_conditions": total,
                "decision_mode": mode, "core_pass": core_pass, "core_total": core_total,
                "bonus_pass": bonus_pass, "bonus_total": bonus_total,

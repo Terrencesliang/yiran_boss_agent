@@ -57,7 +57,7 @@ class TaskSnapshots:
         finally:
             db.close()
 
-    def sync_jobs(self, options):
+    def sync_jobs(self, options, *, require_verified=False):
         names_by_id = {}
         unverifiable_names = set()
         for option in options:
@@ -72,6 +72,9 @@ class TaskSnapshots:
             else:
                 unverifiable_names.add(name)
         unverifiable_names.update(name for names in names_by_id.values() if len(names) != 1 for name in names)
+        if require_verified and not any(len(names) == 1 and names[0] not in unverifiable_names
+                                        for names in names_by_id.values()):
+            raise ValueError("未读到可核验的 BOSS 岗位，请在推荐牛人页面打开岗位下拉后重试")
         version = uuid4().hex
         with self.transaction() as db:
             previous = {row["source_identity"]: row for row in self._jobs(db)}

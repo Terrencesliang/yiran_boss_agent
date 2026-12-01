@@ -348,6 +348,9 @@ def _parse_leaf(text: str, source: str, preference: bool) -> list[Condition]:
     if preference and re.fullmatch(r"[^、]+(?:、[^、]+)+", text):
         # A bare list has no reliable field. Preserve the intent as semantic.
         return [Criterion("job_related_preference", "verify", text, source)]
+    if re.fullmatch(r"(?:会|懂|能使用)\s*(?:RPA|AI)(?:\s*(?:和|与|及|或|、)\s*(?:RPA|AI))*", text, re.I):
+        field = "job_related_preference" if preference else "job_related_requirement"
+        return [Criterion(field, "verify", text, source)]
     if preference and text or re.search(r"经验|经历|熟悉|负责|熟练|交付|成果|能力|证书|资格", text):
         return [Criterion("job_related_preference" if preference else "job_related_requirement", "verify", text, source)]
     return []

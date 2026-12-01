@@ -7,9 +7,10 @@ import re
 import shutil
 import subprocess
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin, urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 from websocket import create_connection
@@ -37,6 +38,41 @@ class ChromeDebugClient:
         if not isinstance(payload, list):
             raise TypeError("Expected list payload from /json/list")
         return payload
+
+    def ensure_chat_page(self, timeout: float = 10) -> bool:
+        if self.mock_dir is not None:
+            return True
+        endpoint = urlsplit(self.endpoint)
+        if endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("自动打开沟通页需要本机 Chrome 调试连接")
+        path = "/web/chat/index"
+
+        def chat_tabs():
+            return [page for page in self.list_pages()
+                    if page.get("type") == "page"
+                    and (url := urlsplit(page.get("url", ""))).scheme == "https"
+                    and url.hostname in {"www.zhipin.com", "zhipin.com"}
+                    and url.path.rstrip("/") == path]
+
+        tabs = chat_tabs()
+        if not tabs:
+            target = quote("https://www.zhipin.com" + path, safe=":/")
+            with urlopen(Request(f"{self.endpoint}/json/new?{target}", method="PUT"), timeout=5):
+                pass
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            tabs = chat_tabs()
+            if tabs:
+                page = tabs[0]
+                if page.get("webSocketDebuggerUrl"):
+                    websocket = page["webSocketDebuggerUrl"]
+                    state = self._chat_job_filter_state(websocket)
+                    if state.get("trigger") or state.get("selected"):
+                        with closing(create_connection(websocket, timeout=5)) as connection:
+                            self._send_cdp_command(connection, "Page.bringToFront", {})
+                        return True
+            time.sleep(0.3)
+        return False
 
     def capture_visible_text(self, url_contains: str | None = None) -> dict[str, Any]:
         if self.mock_dir is not None:
@@ -741,7 +777,7 @@ class ChromeDebugClient:
 
         escaped_label = json.dumps(label, ensure_ascii=False)
         expression = f"""
-(() => {{
+(async () => {{
   const text = (node) => node ? (node.innerText || '').trim() : '';
   const isVisible = (el) => {{
     if (!el) return false;
@@ -754,6 +790,19 @@ class ChromeDebugClient:
   }};
   const normalize = (value) => String(value || '').replace(/\\s+/g, '').replace(/[（(]\\d+[）)]/g, '');
   const targetLabel = normalize({escaped_label});
+  const categories = [...document.querySelectorAll('.label-list .chat-label-item')].filter(isVisible);
+  if (categories.length) {{
+    const matches = categories.filter(item => normalize(text(item.querySelector('.badge .content'))) === targetLabel);
+    if (matches.length !== 1) return JSON.stringify({{switched: false, reason: 'category_not_found'}});
+    const category = matches[0];
+    if (!category.classList.contains('selected')) {{
+      category.click();
+      for (let attempt = 0; attempt < 10 && !category.classList.contains('selected'); attempt++) {{
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }}
+    }}
+    return JSON.stringify({{switched: category.classList.contains('selected'), label: {escaped_label}}});
+  }}
   const candidates = Array.from(document.querySelectorAll(
     '.chat-message-status span, .chat-message-status a, .chat-message-status li, .chat-status span, .chat-status a, .chat-status li, .chat-tab span, .chat-tab a, .chat-tab li, span, a, li'
   )).filter(isVisible);
@@ -782,7 +831,7 @@ class ChromeDebugClient:
             response = self._send_cdp_command(
                 ws,
                 method="Runtime.evaluate",
-                params={"expression": expression, "returnByValue": True},
+                params={"expression": expression, "returnByValue": True, "awaitPromise": True},
             )
         finally:
             ws.close()
@@ -3382,9 +3431,7 @@ class ChromeDebugClient:
     '.job-select .ui-dropmenu-label',
     '.recommend-job-select .ui-dropmenu-label',
     '.filter-job-select .ui-dropmenu-label',
-    '.ui-dropmenu-label',
-    '[class*="job"] [class*="drop"]',
-    '[class*="position"] [class*="drop"]'
+    '.dropmenu-label.chat-select-job'
   ];
   const triggers = triggerSelectors
     .flatMap((selector) => Array.from(doc.querySelectorAll(selector)))
@@ -3400,10 +3447,8 @@ class ChromeDebugClient:
     || text(trigger)
     || '';
 
-  const optionNodes = Array.from(doc.querySelectorAll(
-    '.ui-dropmenu-visible .ui-dropmenu-list li, .ui-dropmenu-visible li, .job-select li, .recommend-job-select li, [class*="dropmenu"] li'
-  ));
-  const jobMenu = trigger?.closest('.job-selecter-wrap');
+  const jobMenu = trigger?.closest('.job-selecter-wrap, .job-select, .recommend-job-select, .filter-job-select');
+  const optionNodes = Array.from(jobMenu?.querySelectorAll('li.job-item, li[data-job-id]') || []);
   const jobIdentity = (el) => el?.getAttribute('data-job-id')
     || (el?.matches('li.job-item') && jobMenu?.contains(el) ? el.getAttribute('value') : null);
   // The selected item stays marked even when the menu is collapsed.
@@ -3413,7 +3458,6 @@ class ChromeDebugClient:
   const duplicateLabels = new Set();
   const options = [];
   for (const el of optionNodes) {
-    if (jobMenu && (!jobMenu.classList.contains('ui-dropmenu-visible') || !jobMenu.contains(el))) continue;
     if (!isVisible(el)) continue;
     const value = text(el);
     if (!value) continue;
@@ -3670,6 +3714,15 @@ class ChromeDebugClient:
 
         expression = build_capture_recommend_candidates_expression_v2(max_count=max_count, minimize=self._recommend_page_id is not None)
         return self._evaluate_json(websocket_url, expression)
+
+    def has_recommend_session(self, url_contains: str) -> bool:
+        """判断推荐页还在不在：被踢回登录页就说明会话失效。"""
+        if self.mock_dir is not None:
+            return True
+        page = next((item for item in self.list_pages() if url_contains in item.get("url", "")), None)
+        if page is None:
+            return False
+        return "/web/user" not in page.get("url", "")
 
     def has_recommend_challenge(self, url_contains: str) -> bool:
         if self.mock_dir is not None:
@@ -4595,14 +4648,20 @@ class ChromeDebugClient:
         url_contains: str | None = None,
     ) -> dict[str, Any]:
         if self._recommend_page_id is not None:
-            from urllib.parse import urlsplit
-
             for page in pages:
                 url = urlsplit(page.get("url", ""))
                 if (page.get("id") == self._recommend_page_id and url.scheme == "https" and url.hostname == "www.zhipin.com"
                         and url.path.rstrip("/") in {"/web/chat/recommend", "/web/boss/recommend"}):
                     return page
             raise ValueError("pinned_recommendation_tab_unavailable")
+        if url_contains == "/web/chat/index":
+            for page in pages:
+                url = urlsplit(page.get("url", ""))
+                if (page.get("type") == "page" and url.scheme == "https"
+                        and url.hostname in {"www.zhipin.com", "zhipin.com"}
+                        and url.path.rstrip("/") == url_contains):
+                    return page
+            raise ValueError("未找到 BOSS 沟通页")
         if url_contains:
             for page in pages:
                 if url_contains in page.get("url", ""):

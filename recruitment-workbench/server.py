@@ -16,7 +16,7 @@ from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-AGENT = ROOT / "boss-agent" / "src"
+AGENT = ROOT / "src"
 sys.path.insert(0, str(AGENT))
 
 from boss_agent.semantic_task_parser import execution_matches, parse_task_with_metadata
@@ -196,7 +196,7 @@ class Handler(BaseHTTPRequestHandler):
         plan_action = re.fullmatch(r"/api/plans/([a-f0-9]{32})/(confirm|revise|revoke|resize)", self.path)
         cancel_run = re.fullmatch(r"/api/runs/([A-Za-z0-9_-]{1,64})/cancel", self.path)
         run, study = RUN_REVIEW.fullmatch(self.path), STUDY_REVIEW.fullmatch(self.path)
-        if not (plan_action or cancel_run or run or study) and self.path not in {"/api/plan","/api/jobs","/api/runs","/api/scheduler","/api/disposition","/api/plans/invalidate","/api/browser/connect","/api/job-policy","/api/rewrite"}:
+        if not (plan_action or cancel_run or run or study) and self.path not in {"/api/plan","/api/jobs","/api/runs","/api/scheduler","/api/disposition","/api/plans/invalidate","/api/browser/connect","/api/knowledge-faq","/api/job-policy","/api/rewrite"}:
             self.send_error(404)
             return
         origin = self.headers.get("Origin")
@@ -205,7 +205,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 20000:
+            max_length = 600_000 if self.path == "/api/knowledge-faq" else 20_000
+            if not 0 < length <= max_length:
                 raise ValueError("任务内容过长或为空")
             payload = json.loads(self.rfile.read(length))
             workspace = self.server.workbench
@@ -228,6 +229,11 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if self.path == "/api/rewrite":
                     self.reply(workspace.rewrite_requirements(payload))
+                    return
+                if self.path == "/api/knowledge-faq":
+                    if not isinstance(payload, dict):
+                        raise ValueError("知识库请求格式无效")
+                    self.reply(workspace.edit_workbench_faq(payload))
                     return
                 if self.path == "/api/browser/connect":
                     self.reply(workspace.connect_browser())
@@ -331,7 +337,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--model-only", action="store_true", help="require a verified model API result for task parsing")
-    parser.add_argument("--debug-port", type=int, default=9444)
+    parser.add_argument("--debug-port", type=int, default=9445)
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--mock-dir", type=Path)
     parser.add_argument("--demo", action="store_true", help="use the bundled offline recruiting demo")
@@ -353,17 +359,17 @@ if __name__ == "__main__":
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.model_only = args.model_only
     # 始终以本地 .env 为准：系统环境里可能有失效的旧密钥
-    load_local_llm_env(ROOT / "boss-agent" / ".env", override=True)
+    load_local_llm_env(ROOT / ".env", override=True)
     if args.model_only:
         os.environ["BOSS_TASK_AI_ENABLED"] = "1"
         os.environ.setdefault("BOSS_TASK_AI_TIMEOUT_SECONDS", "30")
     os.environ["NO_PROXY"] = ",".join(filter(None, [os.environ.get("NO_PROXY"), "127.0.0.1", "localhost"]))
-    server.workbench = Workbench(args.data_dir, ROOT / "boss-agent",
+    server.workbench = Workbench(args.data_dir, ROOT,
                                  f"http://127.0.0.1:{args.debug_port}", args.mock_dir,
                                  shadow_preview=args.shadow_preview or args.demo, demo=args.demo, model_only=args.model_only)
     if args.review_study:
         server.review_study = BlindStudy(server.workbench.reviews,
-                                         ROOT / "boss-agent/tests/fixtures/phase5_shadow_cases.json",
+                                         ROOT / "tests/fixtures/phase5_shadow_cases.json",
                                          ROOT / "phase5-evidence/synthetic-assessment.json",
                                          os.environ.get("BOSS_REVIEW_ADJUDICATION_KEY"))
     print(f"Local: http://127.0.0.1:{server.server_port}", flush=True)

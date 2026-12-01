@@ -36,6 +36,7 @@ from boss_agent.scoring import score_conversation
 from boss_agent.knowledge_base import answer_question_from_knowledge_detailed
 from boss_agent.knowledge_base import load_knowledge_base
 from boss_agent.knowledge_base import normalize_text
+from boss_agent.knowledge_base import is_question_like
 from boss_agent.job_agent import load_local_llm_env
 
 
@@ -2078,6 +2079,11 @@ def _request_resume_new_greetings(
     operation_delay_seconds: float,
     send: bool,
     criteria: str = "",
+    *,
+    use_custom_reply: bool = False,
+    progress=None,
+    evaluate_reply=None,
+    mismatch_message: str = "",
 ) -> dict[str, Any]:
     dry_run = not send
     if send and not criteria.strip():
@@ -2095,6 +2101,12 @@ def _request_resume_new_greetings(
     _sleep_operation_delay(operation_delay_seconds)
 
     switch_job = client.switch_job_filter(job_text=job_text, url_contains=url_contains)
+    if use_custom_reply:
+        for _ in range(3):
+            if switch_job.get("switched"):
+                break
+            time.sleep(1)
+            switch_job = client.switch_job_filter(job_text=job_text, url_contains=url_contains)
     if not switch_job.get("switched"):
         return _request_resume_new_greetings_stopped(
             job_text, message, criteria, dry_run, inbox_scrolls, wait_after_unread, operation_delay_seconds,
@@ -2103,6 +2115,11 @@ def _request_resume_new_greetings(
     _sleep_operation_delay(operation_delay_seconds)
 
     switch_unread = client.switch_message_filter(label="\u672a\u8bfb", url_contains=url_contains)
+    if use_custom_reply and not switch_unread.get("switched"):
+        return _request_resume_new_greetings_stopped(
+            job_text, message, criteria, dry_run, inbox_scrolls, wait_after_unread, operation_delay_seconds,
+            switch_status, switch_job, switch_unread, None, "unread_filter_not_switched",
+        )
     _sleep_operation_delay(operation_delay_seconds)
     if wait_after_unread > 0:
         time.sleep(wait_after_unread)
@@ -2115,6 +2132,8 @@ def _request_resume_new_greetings(
     results: list[dict[str, Any]] = []
 
     for item in conversations:
+        if progress:
+            progress(phase="checking_new_greetings", checked=len(results), total=len(conversations))
         if dry_run:
             results.append(
                 {
@@ -2138,6 +2157,8 @@ def _request_resume_new_greetings(
             _sleep_operation_delay(operation_delay_seconds)
             continue
 
+        if use_custom_reply:
+            client.close_attachment_preview(url_contains=url_contains)
         open_result = client.open_conversation(
             data_id=item.get("dataId"),
             candidate_name=item.get("candidateName"),
@@ -2150,7 +2171,10 @@ def _request_resume_new_greetings(
             expected_job_title=item.get("jobTitle"),
             url_contains=url_contains,
         )
-        if not readiness.get("ready"):
+        if not readiness.get("ready") or (use_custom_reply and (
+            not item.get("candidateName") or not item.get("jobTitle")
+            or not open_result.get("opened") or open_result.get("dataId") != item["dataId"]
+        )):
             close_result = client.close_attachment_preview(url_contains=url_contains)
             _sleep_operation_delay(operation_delay_seconds)
             results.append(
@@ -2175,7 +2199,7 @@ def _request_resume_new_greetings(
             continue
 
         conversation = readiness.get("conversation", {})
-        candidate_precheck = _analyze_candidate_precheck(
+        candidate_precheck = {} if use_custom_reply else _analyze_candidate_precheck(
             conversation,
             job_text=job_text,
         )
@@ -2203,7 +2227,7 @@ def _request_resume_new_greetings(
             )
             continue
 
-        if _conversation_has_resume_request_or_attachment(conversation):
+        if not use_custom_reply and _conversation_has_resume_request_or_attachment(conversation):
             close_result = client.close_attachment_preview(url_contains=url_contains)
             _sleep_operation_delay(operation_delay_seconds)
             results.append(
@@ -2229,7 +2253,19 @@ def _request_resume_new_greetings(
 
         online_resume_open = client.open_online_resume(url_contains=url_contains)
         _sleep_operation_delay(operation_delay_seconds)
-        if not online_resume_open.get("opened"):
+        stale_panel = use_custom_reply and online_resume_open.get("alreadyOpen")
+        if stale_panel:
+            reset = client.close_attachment_preview(url_contains=url_contains)
+            if reset.get("closed") or reset.get("reason") == "resume_panel_not_open":
+                current = client.wait_for_conversation_ready(
+                    expected_candidate_name=item["candidateName"], expected_job_title=item["jobTitle"],
+                    url_contains=url_contains,
+                )
+                if current.get("ready"):
+                    online_resume_open = client.open_online_resume(url_contains=url_contains)
+                    _sleep_operation_delay(operation_delay_seconds)
+                    stale_panel = online_resume_open.get("alreadyOpen")
+        if not online_resume_open.get("opened") or stale_panel:
             close_result = client.close_attachment_preview(url_contains=url_contains)
             _sleep_operation_delay(operation_delay_seconds)
             results.append(
@@ -2248,15 +2284,22 @@ def _request_resume_new_greetings(
                     "closeAttachmentPreview": close_result,
                     "success": False,
                     "skipped": True,
-                    "reason": "online_resume_not_found",
+                    "reason": "resume_panel_not_reset" if stale_panel else "online_resume_not_found",
                 }
             )
             continue
 
+        if progress:
+            progress(phase="reading_new_greeting_resume", checked=len(results))
         resume = client.capture_candidate_resume(url_contains=url_contains)
         _sleep_operation_delay(operation_delay_seconds)
         resume_text = str(resume.get("rawTextPreview") or "").strip()
-        if not resume_text:
+        if use_custom_reply:
+            resume_text = _screenable_chat_resume_text(resume_text)
+            if not resume_text and resume.get("detailOpen"):
+                resume = client.capture_candidate_resume(url_contains=url_contains)
+                resume_text = _screenable_chat_resume_text(str(resume.get("rawTextPreview") or ""))
+        if not resume_text or (use_custom_reply and resume.get("detailOpen") is False):
             close_result = client.close_attachment_preview(url_contains=url_contains)
             _sleep_operation_delay(operation_delay_seconds)
             results.append(
@@ -2280,7 +2323,9 @@ def _request_resume_new_greetings(
             )
             continue
 
-        analysis = analyze_resume_against_criteria(
+        if progress:
+            progress(phase="evaluating_new_greeting", checked=len(results))
+        analysis = evaluate_reply(item["dataId"], resume_text) if evaluate_reply else analyze_resume_against_criteria(
             resume_text=resume_text[:6000],
             criteria=criteria,
             model=None,
@@ -2288,7 +2333,15 @@ def _request_resume_new_greetings(
         analysis = {**analysis, "analysisInputSource": "online_resume_ocr", "analysisInputLength": len(resume_text[:6000])}
         confidence_level = str(analysis.get("confidenceLevel") or "").lower()
         llm_fallback_error = str(analysis.get("agent") or "") == "rules_fallback_after_llm_error"
-        if llm_fallback_error or not analysis.get("meetsCriteria") or (confidence_level and confidence_level != "high"):
+        if use_custom_reply:
+            llm_fallback_error = analysis.get("agent") != "llm"
+            confidence_level = confidence_level or "unknown"
+        verdict = (analysis.get("decision") or {}).get("eligibility_status")
+        reply_mismatch = bool(use_custom_reply and mismatch_message and not llm_fallback_error and verdict == "FAIL")
+        reply_message = mismatch_message if reply_mismatch else message
+        if not reply_mismatch and (
+            llm_fallback_error or not analysis.get("meetsCriteria") or (confidence_level and confidence_level != "high")
+        ):
             close_result = client.close_attachment_preview(url_contains=url_contains)
             _sleep_operation_delay(operation_delay_seconds)
             results.append(
@@ -2310,7 +2363,9 @@ def _request_resume_new_greetings(
                     "reason": (
                         "llm_error_no_auto_send"
                         if llm_fallback_error
-                        else "criteria_low_confidence" if analysis.get("meetsCriteria") else "criteria_not_met"
+                        else "criteria_low_confidence"
+                        if analysis.get("meetsCriteria") or (analysis.get("decision") or {}).get("eligibility_status") == "UNKNOWN"
+                        else "criteria_not_met"
                     ),
                 }
             )
@@ -2318,11 +2373,38 @@ def _request_resume_new_greetings(
 
         close_result = client.close_attachment_preview(url_contains=url_contains)
         _sleep_operation_delay(operation_delay_seconds)
-        common_phrase = client.click_first_common_phrase(url_contains=url_contains)
+        draft_fill = None
+        if use_custom_reply:
+            verified = client.wait_for_conversation_ready(
+                expected_candidate_name=item.get("candidateName"),
+                expected_job_title=item.get("jobTitle"), url_contains=url_contains,
+            )
+            active = verified.get("conversation", {})
+            resume_already_present = not reply_mismatch and any(
+                _conversation_has_resume_request_or_attachment(chat) for chat in (conversation, active)
+            )
+            already_replied = any(
+                row.get("direction") == "outbound"
+                and str(row.get("text") or "").strip() in {message, mismatch_message} - {""}
+                for row in active.get("messages", [])
+            )
+            if verified.get("ready") and not already_replied and not resume_already_present:
+                draft_fill = client.fill_chat_input(reply_message, url_contains=url_contains)
+            skipped_reason = "reply_not_prepared"
+            if resume_already_present:
+                skipped_reason = "resume_already_requested_or_present"
+            elif already_replied:
+                skipped_reason = "already_replied"
+            common_phrase = {"clicked": bool(draft_fill and draft_fill.get("filled")),
+                             "reason": skipped_reason}
+        else:
+            common_phrase = client.click_first_common_phrase(url_contains=url_contains)
         _sleep_operation_delay(operation_delay_seconds)
         reason = ""
         send_result = None
         if common_phrase.get("clicked"):
+            if progress:
+                progress(phase="sending_new_greeting_reply", checked=len(results))
             send_result = client.send_current_message(url_contains=url_contains)
             _sleep_operation_delay(operation_delay_seconds)
             if not send_result.get("sent"):
@@ -2336,8 +2418,8 @@ def _request_resume_new_greetings(
                 "openConversation": open_result,
                 "conversationReady": readiness,
                 "fill": None,
-                "draftFill": None,
                 "commonPhrase": common_phrase,
+                "draftFill": draft_fill,
                 "send": send_result,
                 "requestResume": None,
                 "candidatePrecheck": candidate_precheck,
@@ -2346,6 +2428,7 @@ def _request_resume_new_greetings(
                 "analysis": analysis,
                 "closeAttachmentPreview": close_result,
                 "success": success,
+                "replyKind": ("mismatch" if reply_mismatch else "match") if success else None,
                 "skipped": not success,
                 "reason": "" if success else reason,
             }
@@ -2360,6 +2443,21 @@ def _request_resume_new_greetings(
 def _sleep_operation_delay(operation_delay_seconds: float) -> None:
     if operation_delay_seconds > 0:
         time.sleep(operation_delay_seconds)
+
+
+def _screenable_chat_resume_text(text: str) -> str:
+    chrome_labels = {"收藏", "取消收藏", "转发", "举报", "继续沟通", "不合适", "打招呼", "在线简历", "关闭"}
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    cleaned = "\n".join(line for line in lines if line not in chrome_labels)
+    if re.search(r"正在加载|加载中|^loading\b", cleaned, re.I | re.M):
+        return ""
+    # Canvas OCR often returns only the popup toolbar when the CV has not rendered.
+    if len(re.sub(r"\s+", "", cleaned)) < 10 or not re.search(
+        r"教育经历|工作经历|实习|项目经历|个人优势|专业|学历|本科|大专|硕士|博士|毕业|职责|任职|技能",
+        cleaned,
+    ):
+        return ""
+    return cleaned
 
 
 def _analyze_candidate_precheck(
@@ -2707,10 +2805,17 @@ def _reply_unread_with_knowledge(
     send: bool,
     knowledge_dir: Path | None = None,
     knowledge_file: Path | None = None,
+    *,
+    strict: bool = False,
+    progress=None,
+    knowledge_data: dict | None = None,
+    summarize_questions=None,
 ) -> dict[str, Any]:
     dry_run = not send
     legacy_knowledge = _load_reply_knowledge_file(knowledge_file) if knowledge_file else None
-    knowledge = load_knowledge_base(knowledge_dir) if knowledge_dir and knowledge_dir.exists() else None
+    knowledge = knowledge_data
+    if knowledge is None and knowledge_dir and knowledge_dir.exists():
+        knowledge = load_knowledge_base(knowledge_dir)
     switch_job = client.switch_job_filter(job_text=job_text, url_contains=url_contains)
     if not switch_job.get("switched"):
         return _reply_unread_with_knowledge_payload(
@@ -2730,6 +2835,11 @@ def _reply_unread_with_knowledge(
     _sleep_operation_delay(operation_delay_seconds)
 
     switch_unread = client.switch_message_filter(label="\u672a\u8bfb", url_contains=url_contains)
+    if strict and not switch_unread.get("switched"):
+        return _reply_unread_with_knowledge_payload(
+            job_text, knowledge_file, knowledge_dir, dry_run, inbox_scrolls, operation_delay_seconds,
+            switch_job, switch_unread, None, [], [], reason="unread_filter_not_switched",
+        )
     _sleep_operation_delay(operation_delay_seconds)
     inbox = client.capture_unread_inbox_scrolled(
         url_contains=url_contains,
@@ -2738,21 +2848,36 @@ def _reply_unread_with_knowledge(
     )
     conversations = [item for item in inbox.get("conversations", []) if item.get("dataId")][:max_count]
     results: list[dict[str, Any]] = []
+    # 深度预览：打开会话、合并上下文问题后再检索，只读不填不发。
+    merged_preview = dry_run and summarize_questions is not None
 
     for item in conversations:
+        if progress:
+            progress(phase="checking_knowledge_reply", checked=len(results))
         open_result = None
         readiness = None
         fill_result = None
         send_result = None
-        if dry_run:
+        if dry_run and not merged_preview:
             latest_message = str(item.get("summary") or "")
             latest_direction = "inbound" if latest_message else ""
+            if _is_resume_attachment_notice(latest_message):
+                results.append(
+                    _reply_unread_result(
+                        target=item, open_result=None, readiness=None,
+                        latest_message=latest_message, latest_direction=latest_direction,
+                        knowledge_reason="resume_attachment_pending",
+                        skipped=True, reason="resume_attachment_pending",
+                    )
+                )
+                _sleep_operation_delay(operation_delay_seconds)
+                continue
             match = _match_unread_knowledge(
                 latest_message=latest_message,
                 latest_direction=latest_direction,
-                job_title=str(item.get("jobTitle") or job_text),
+                job_title=job_text if strict else str(item.get("jobTitle") or job_text),
                 knowledge=knowledge,
-                legacy_knowledge=legacy_knowledge,
+                legacy_knowledge=legacy_knowledge, strict=strict,
             )
             skipped = match is None
             results.append(
@@ -2789,7 +2914,10 @@ def _reply_unread_with_knowledge(
             expected_job_title=item.get("jobTitle"),
             url_contains=url_contains,
         )
-        if not readiness.get("ready"):
+        if not readiness.get("ready") or (strict and (
+            not item.get("candidateName") or not item.get("jobTitle")
+            or not open_result.get("opened") or open_result.get("dataId") != item["dataId"]
+        )):
             results.append(
                 _reply_unread_result(
                     target=item,
@@ -2819,13 +2947,19 @@ def _reply_unread_with_knowledge(
             )
             continue
 
-        match = _match_unread_knowledge(
-            latest_message=latest_text,
-            latest_direction=latest_direction,
-            job_title=str(conversation.get("jobTitle") or item.get("jobTitle") or job_text),
-            knowledge=knowledge,
-            legacy_knowledge=legacy_knowledge,
-        )
+        if summarize_questions:
+            questions, context_reason = summarize_questions(conversation)
+            latest_text = "\n".join(questions) or latest_text
+            match = _match_contextual_questions(questions, job_text, knowledge)
+        else:
+            context_reason = ""
+            match = _match_unread_knowledge(
+                latest_message=latest_text,
+                latest_direction=latest_direction,
+                job_title=job_text if strict else str(conversation.get("jobTitle") or item.get("jobTitle") or job_text),
+                knowledge=knowledge,
+                legacy_knowledge=legacy_knowledge, strict=strict,
+            )
         if match is None:
             results.append(
                 _reply_unread_result(
@@ -2834,12 +2968,36 @@ def _reply_unread_with_knowledge(
                     readiness=readiness,
                     latest_message=latest_text,
                     latest_direction=latest_direction,
-                    reason="knowledge_not_matched",
+                    reason=context_reason or "knowledge_not_matched",
                     skipped=True,
                 )
             )
             continue
 
+        if merged_preview:
+            results.append(_reply_unread_result(
+                target=item, open_result=open_result, readiness=readiness,
+                latest_message=latest_text, latest_direction=latest_direction,
+                matched_question=match["question"], matched_intent=match.get("intent", ""),
+                job_folder=match.get("jobFolder", ""), knowledge_reason=match.get("reason", "matched"),
+                reply=match["answer"], skipped=False, reason="dry_run",
+            ))
+            _sleep_operation_delay(operation_delay_seconds)
+            continue
+
+        if summarize_questions:
+            verified = client.wait_for_conversation_ready(
+                expected_candidate_name=item["candidateName"], expected_job_title=item["jobTitle"],
+                url_contains=url_contains,
+            )
+            if not verified.get("ready") or _business_turns(verified.get("conversation", {})) != _business_turns(conversation):
+                results.append(_reply_unread_result(
+                    item, open_result, verified, latest_message=latest_text,
+                    skipped=True, reason="conversation_changed",
+                ))
+                continue
+        if progress:
+            progress(phase="sending_knowledge_reply", checked=len(results))
         fill_result = client.fill_chat_input(match["answer"], url_contains=url_contains)
         _sleep_operation_delay(operation_delay_seconds)
         reason = ""
@@ -2883,6 +3041,7 @@ def _reply_unread_with_knowledge(
         inbox=inbox,
         conversations=conversations,
         results=results,
+        preview_mode="merged" if merged_preview else "summary",
     )
 
 
@@ -2963,6 +3122,7 @@ def _match_unread_knowledge(
     job_title: str,
     knowledge: dict[str, Any] | None,
     legacy_knowledge: dict[str, Any] | None,
+    strict: bool = False,
 ) -> dict[str, str] | None:
     if latest_direction != "inbound":
         return None
@@ -2985,7 +3145,7 @@ def _match_unread_knowledge(
             "jobTitle": job_title,
             "messages": [{"direction": "inbound", "text": latest_message}],
         },
-        knowledge,
+        knowledge, strict=strict,
     )
     if not qa_result.get("answer"):
         return None
@@ -3015,6 +3175,79 @@ def _latest_business_message(conversation: dict[str, Any]) -> dict[str, Any]:
         if message.get("direction") in {"inbound", "outbound"}:
             return message
     return {}
+
+
+def _business_turns(conversation: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(message["direction"], str(message.get("text") or "").strip())
+            for message in conversation.get("messages", [])
+            if message.get("direction") in {"inbound", "outbound"} and str(message.get("text") or "").strip()]
+
+
+_RESUME_NOTICE_MARKERS = (
+    "想发送附件简历", "发送附件简历给您", "已发送附件简历给您", "简历附件已发送",
+)
+
+
+def _is_resume_attachment_notice(text) -> bool:
+    """BOSS 的简历附件提示是系统文案，需要人工点「同意」，不是候选人提问。"""
+    value = str(text or "")
+    return any(marker in value for marker in _RESUME_NOTICE_MARKERS)
+
+
+def _summarize_pending_questions(conversation, request_model):
+    turns = _business_turns(conversation)
+    boundary = max((index + 1 for index, (direction, _) in enumerate(turns) if direction == "outbound"), default=0)
+    pending = [(direction, text) for direction, text in turns[boundary:]
+               if not _is_resume_attachment_notice(text)]
+    if not pending:
+        return [], "resume_attachment_pending" if turns[boundary:] else "question_context_unavailable"
+    if len(pending) > 12 or any(len(text) > 1000 for _, text in pending):
+        return [], "question_context_unavailable"
+    payload = {
+        "context": [{"direction": direction, "text": text[:1000]}
+                    for direction, text in turns[max(0, boundary-10):boundary]],
+        "pending": [{"id": index, "text": text} for index, (_, text) in enumerate(pending)],
+    }
+    try:
+        result = json.loads(request_model(payload))
+        questions = result["questions"]
+        if result.get("uncertain") is not False or not isinstance(questions, list) or len(questions) > 8:
+            raise ValueError("ambiguous questions")
+        output, covered = [], set()
+        for item in questions:
+            text, ids = item["question"], item["ids"]
+            if not isinstance(text, str) or not 1 <= len(text.strip()) <= 300 or not isinstance(ids, list) or not ids:
+                raise ValueError("invalid question")
+            if any(type(index) is not int or not 0 <= index < len(pending) for index in ids):
+                raise ValueError("invalid turn")
+            output.append(text.strip())
+            covered.update(ids)
+        if any(is_question_like(text) and index not in covered for index, (_, text) in enumerate(pending)):
+            raise ValueError("uncovered question")
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+        return [], "question_context_unavailable"
+    return list(dict.fromkeys(output)), "" if output else "no_pending_questions"
+
+
+def _match_contextual_questions(questions, job_title, knowledge):
+    if not questions:
+        return None
+    matches = []
+    for question in questions:
+        match = _match_unread_knowledge(
+            latest_message=question, latest_direction="inbound", job_title=job_title,
+            knowledge=knowledge, legacy_knowledge=None, strict=True,
+        )
+        if match is None:
+            return None
+        matches.append(match)
+    answer = "\n".join(dict.fromkeys(item["answer"] for item in matches))
+    if len(answer) > 2000:
+        return None
+    return {"answer": answer,
+            "question": " / ".join(dict.fromkeys(item["question"] for item in matches if item["question"])),
+            "intent": ",".join(dict.fromkeys(item["intent"] for item in matches if item["intent"])),
+            "jobFolder": matches[0]["jobFolder"], "reason": "matched"}
 
 
 def _reply_unread_result(
@@ -3066,6 +3299,7 @@ def _reply_unread_with_knowledge_payload(
     conversations: list[dict[str, Any]],
     results: list[dict[str, Any]],
     reason: str = "",
+    preview_mode: str = "summary",
 ) -> dict[str, Any]:
     success_count = sum(1 for item in results if item.get("success"))
     skipped_count = sum(1 for item in results if item.get("skipped"))
@@ -3079,6 +3313,7 @@ def _reply_unread_with_knowledge_payload(
         "knowledgeDir": str(knowledge_dir) if knowledge_dir else "",
         "knowledgeMode": "legacy_file" if knowledge_file else "routed_dir",
         "dryRun": dry_run,
+        "previewMode": preview_mode if dry_run else "",
         "inboxScrolls": inbox_scrolls,
         "operationDelaySeconds": operation_delay_seconds,
         "switchJobFilter": switch_job,

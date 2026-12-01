@@ -368,8 +368,10 @@ def _read_model_finding(raw: str, provided: dict[str, tuple[str, int, str]]) -> 
         if type(item) is not dict or set(item) != {"source", "quote"}:
             raise ValueError("invalid_model_evidence")
         key, quote = item["source"], item["quote"]
-        if type(key) is not str or key not in provided or type(quote) is not str or not quote.strip():
+        if type(key) is not str or type(quote) is not str or not quote.strip():
             raise ValueError("invalid_model_evidence")
+        if key not in provided:
+            raise ValueError("unknown_model_evidence_source")
         source, offset, text = provided[key]
         position = text.find(quote)
         if position < 0:
@@ -442,6 +444,21 @@ def evaluate_condition(
     if model_findings is not None:
         from boss_agent.resume_model import requirement_key
 
+        if condition.field == "major_group" and condition.operator in {"equals", "one_of", "has_any"}:
+            catalog_facts = [
+                fact for fact in resume.facts.get("major_group", [])
+                if fact.evidence.taxonomy_version == CATALOG_VERSION
+                and 0 <= fact.evidence.start < fact.evidence.end
+                and resume.sources.get(fact.evidence.source, "")[fact.evidence.start:fact.evidence.end] == fact.evidence.quote
+            ]
+            education_records = {item.record_id for item in resume.observations
+                                 if item.field in EDUCATION_FIELDS and item.record_id}
+            # Keep the model's same-record judgment when several education histories are present.
+            if catalog_facts and len(education_records) <= 1:
+                result = _deterministic(condition, replace(resume, facts={**resume.facts, "major_group": catalog_facts}))
+                groups = "、".join(sorted({str(fact.value) for fact in catalog_facts}))
+                reason = result.reason if result.status == "UNKNOWN" else f"简历专业经本科专业目录归入{groups}"
+                return replace(result, reason=reason, method="major_catalog")
         return model_findings.get(requirement_key(condition)) or Finding(
             condition.field, condition.value, "UNKNOWN", "未取得可核验的 AI 判定", method="llm")
     return _semantic(condition, resume, judge) if condition.operator == "verify" else _deterministic(condition, resume)

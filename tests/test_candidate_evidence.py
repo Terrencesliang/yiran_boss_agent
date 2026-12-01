@@ -147,6 +147,30 @@ def test_ai_judges_all_requirements_including_preferences_and_rejects_forged_quo
     assert row["score_breakdown"]["preference_1"]["finding"]["status"] == "PASS"
 
 
+def test_ai_major_group_uses_catalog_for_verified_major():
+    import json
+    from boss_agent.resume_model import with_recognized_resume
+    from boss_agent.rule_engine import evaluate_condition, extract_resume_evidence
+    from boss_agent.task_schema import Criterion
+
+    source = "示例大学 物联网工程 本科"
+    resume = extract_resume_evidence({"ocr_text": source})
+    rule = Criterion("major_group", "equals", "计算机类", "计算机类专业")
+    payload = {
+        "education": [{"source": "ocr_text", "quote": source, "fields": {"major": "物联网工程"}}],
+        "work": [],
+        "decisions": [{"id": 0, "status": "UNKNOWN", "evidence": [], "reason": "专业分类不明确"}],
+    }
+    recognized, findings, status = with_recognized_resume(resume, "test", lambda _: json.dumps(payload), [rule])
+    finding = evaluate_condition(rule, recognized, model_findings=findings)
+    assert status == "completed"
+    assert (finding.status, finding.method, finding.evidence[0].quote) == ("PASS", "major_catalog", source)
+
+    payload["education"][0]["fields"]["major"] = "软件工程"
+    recognized, findings, _ = with_recognized_resume(resume, "test", lambda _: json.dumps(payload), [rule])
+    assert evaluate_condition(rule, recognized, model_findings=findings).status == "UNKNOWN"
+
+
 def test_boss_dom_education_cards_without_section_heading():
     sources = {"dom": "项目角色\n3个月\n示例大学\n2024 - 2026\n\n软件工程 • 本科\n本科\n"
                       "其他学院\n2021 - 2024\n计算机科学与技术 • 大专\n大专"}

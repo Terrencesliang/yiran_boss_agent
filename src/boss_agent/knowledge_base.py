@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -189,7 +190,9 @@ def answer_question_from_knowledge(conversation: dict[str, Any], knowledge: dict
     return result.get("answer") or None
 
 
-def answer_question_from_knowledge_detailed(conversation: dict[str, Any], knowledge: dict[str, Any]) -> dict[str, Any]:
+def answer_question_from_knowledge_detailed(
+    conversation: dict[str, Any], knowledge: dict[str, Any], *, strict: bool = False,
+) -> dict[str, Any]:
     messages = conversation.get("messages", [])
     if not messages:
         return knowledge_answer_payload(reason="no_messages")
@@ -222,11 +225,11 @@ def answer_question_from_knowledge_detailed(conversation: dict[str, Any], knowle
         else:
             blocked_by_job = True
             continue
-        matched = find_faq_match(query, faq_items)
+        matched = find_faq_match(query, faq_items, strict=strict)
         if matched:
             matches.append({"intent": intent, **matched})
 
-    if not matches:
+    if not matches or (strict and len(matches) != len(intents)):
         reason = "job_not_matched" if blocked_by_job else "faq_not_matched"
         return knowledge_answer_payload(
             intents=intents,
@@ -276,7 +279,7 @@ def classify_knowledge_intent(conversation: dict[str, Any], question: str) -> di
         ("compensation", ("薪资", "薪酬", "工资", "待遇", "底薪", "提成", "奖金", "年终奖", "几薪", "社保", "五险", "公积金", "调薪")),
         ("department", ("部门", "团队", "架构", "汇报", "上级", "下属", "负责人", "组织", "几个人", "多少人", "管理层")),
         ("company", ("公司", "业务", "规模", "地址", "在哪里", "地点", "行业", "产品", "品牌", "氛围", "加班")),
-        ("job", ("岗位", "职位", "招聘", "还招", "还在招", "职责", "要求", "工作内容", "上班时间", "双休", "出差", "品类", "平台", "简历", "投递")),
+        ("job", ("岗位", "职位", "招聘", "还招", "还在招", "职责", "要求", "工作内容", "上班时间", "双休", "早班", "晚班", "排班", "居家办公", "月休", "出差", "品类", "平台", "简历", "投递")),
     )
     for intent, keywords in keyword_groups:
         score = sum(1 for keyword in keywords if normalize_text(keyword) in text)
@@ -291,7 +294,7 @@ def classify_knowledge_intent(conversation: dict[str, Any], question: str) -> di
     if any(marker in text for marker in ("岗位", "职位")) and "公司" not in text:
         scored = [(intent, score) for intent, score in scored if intent != "company"]
     if any(intent in {"compensation", "department"} for intent, _score in scored):
-        job_specific_terms = ("招聘", "还招", "还在招", "职责", "要求", "工作内容", "上班时间", "双休", "出差", "品类", "平台", "简历", "投递")
+        job_specific_terms = ("招聘", "还招", "还在招", "职责", "要求", "工作内容", "上班时间", "双休", "早班", "晚班", "排班", "居家办公", "月休", "出差", "品类", "平台", "简历", "投递")
         if not any(term in text for term in job_specific_terms):
             scored = [(intent, score) for intent, score in scored if intent != "job"]
     scored.sort(key=lambda item: (-item[1], list(KNOWLEDGE_INTENTS).index(item[0])))
@@ -433,6 +436,32 @@ def company_faq_items(job_folder: dict[str, Any] | None, knowledge: dict[str, An
     return faq
 
 
+def managed_faq(knowledge: dict[str, Any], job: str, category: str) -> list[dict[str, str]]:
+    if not job:
+        return company_faq_items(None, knowledge)
+    folder = resolve_job_folder(job, knowledge).get("folder") or {}
+    return folder.get(category, {}).get("faq", [])
+
+
+def apply_managed_faq(knowledge: dict[str, Any], overrides: dict) -> dict[str, Any]:
+    folders = knowledge["jobFolders"]
+    # Resolve all overrides against the file library before adding any exact job aliases.
+    inherited = {job: resolve_job_folder(job, knowledge).get("folder")
+                 for job in overrides if job}
+    for job, categories in overrides.items():
+        if not job:
+            knowledge["company"]["faq"] = categories["company"]
+            knowledge["global"]["company"]["faq"] = []
+            continue
+        folder = deepcopy(inherited[job]) if inherited[job] else new_job_folder_doc(job)
+        folder["folderName"] = job
+        folder["aliases"] = unique_strings([*folder["aliases"], job])
+        for category, faq in categories.items():
+            folder[category]["faq"] = faq
+        folders[job] = folder
+    return knowledge
+
+
 def get_latest_inbound_message(conversation: dict[str, Any]) -> str:
     messages = conversation.get("messages", [])
     for message in reversed(messages):
@@ -446,7 +475,25 @@ def find_faq_answer(query: str, faq_items: list[dict[str, str]]) -> str | None:
     return match.get("answer") if match else None
 
 
-def find_faq_match(query: str, faq_items: list[dict[str, str]]) -> dict[str, str] | None:
+def find_faq_match(query: str, faq_items: list[dict[str, str]], *, strict: bool = False) -> dict[str, str] | None:
+    if strict:
+        tokens = tokenize(query)
+        scores = []
+        for item in faq_items:
+            question = normalize_text(item.get("question", ""))
+            answer = item.get("answer", "").strip()
+            if question and answer:
+                overlap = len(tokens & tokenize(question))
+                score = (question == query, question in query or query in question, overlap)
+                if score[1] or overlap >= 2:
+                    scores.append((score, question, item))
+        if not scores:
+            return None
+        best = max(score for score, _, _ in scores)
+        matches = [item for score, _, item in scores if score == best]
+        normalized = {question for score, question, _ in scores if score == best}
+        answers = {item["answer"].strip() for _, question, item in scores if question in normalized}
+        return matches[0] if len(answers) == 1 else None
     for item in faq_items:
         question = normalize_text(item.get("question", ""))
         if question and (question in query or query in question):

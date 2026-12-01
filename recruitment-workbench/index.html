@@ -5,9 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>招聘工作台</title>
 <link rel="icon" href="/vendor/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/vendor/app.css?v=match-percent">
+<link rel="stylesheet" href="/vendor/app.css?v=greeting-progress">
 <script src="/app.js?v=request-examples" defer></script><script src="/condition-editor.js?v=match-percent" defer></script>
-<script src="/operations.js?v=match-percent" defer></script><script src="/task-workflow.js?v=greet-during-screening" defer></script>
+<script src="/operations.js?v=greeting-progress" defer></script><script src="/task-workflow.js?v=greet-during-screening" defer></script>
 <script src="/reviews.js?v=hard-requirements" defer></script><script src="/motion.js?v=match-percent" defer></script>
 </head>
 <body>
@@ -36,16 +36,18 @@
       <p class="rail-label">工作流</p>
       <button data-page="tasks" class="rail-item active"><svg class="icon" aria-hidden="true"><use href="#i-tasks"></use></svg>招聘任务</button>
       <button data-page="review" class="rail-item"><svg class="icon" aria-hidden="true"><use href="#i-users"></use></svg>候选人</button>
+      <button data-page="chat" class="rail-item" data-live-only><svg class="icon" aria-hidden="true"><use href="#i-chat"></use></svg>新招呼自动回复</button>
+      <button data-page="knowledge-reply" class="rail-item" data-live-only><svg class="icon" aria-hidden="true"><use href="#i-chat"></use></svg>沟通知识库回复</button>
       <button data-page="runs" class="rail-item"><svg class="icon" aria-hidden="true"><use href="#i-runs"></use></svg>运行记录</button>
       <p class="rail-label">配置</p>
       <button data-page="settings" class="rail-item"><svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg>系统设置</button>
+      <button data-page="knowledge-faq" data-live-only class="rail-item"><svg class="icon" aria-hidden="true"><use href="#i-report"></use></svg>知识库维护</button>
       <details class="rail-group">
         <summary><svg class="icon" aria-hidden="true"><use href="#i-more"></use></svg>更多工具</summary>
         <button data-page="jobs" class="rail-item" data-live-only><svg class="icon" aria-hidden="true"><use href="#i-jobs"></use></svg>岗位管理</button>
         <button data-page="differences" class="rail-item"><svg class="icon" aria-hidden="true"><use href="#i-diff"></use></svg>规则差异</button>
         <button data-page="candidates" class="rail-item"><svg class="icon" aria-hidden="true"><use href="#i-report"></use></svg>已导入的报告</button>
         <button data-page="catalog" class="rail-item"><svg class="icon" aria-hidden="true"><use href="#i-catalog"></use></svg>专业目录</button>
-        <button data-page="chat" class="rail-item" data-live-only><svg class="icon" aria-hidden="true"><use href="#i-chat"></use></svg>沟通与简历</button>
         <button data-page="jd" class="rail-item" data-live-only><svg class="icon" aria-hidden="true"><use href="#i-jd"></use></svg>JD 助手</button>
       </details>
     </nav>

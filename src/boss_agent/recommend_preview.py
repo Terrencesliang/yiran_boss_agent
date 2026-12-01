@@ -5,6 +5,8 @@ from datetime import date
 from hashlib import sha256
 from uuid import uuid4
 import json
+import os
+import random
 import time
 
 from boss_agent.candidate_adapter import adapt_recommend_candidate, stable_candidate_id
@@ -159,8 +161,9 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
             on_progress(batch, candidate_id)
         if batch.stop_reason:
             break
-        if delay:
-            time.sleep(delay)
+        wait = delay if delay > 0 else _human_delay(client)
+        if wait:
+            time.sleep(wait)
 
 
 def _collect(client: ChromeDebugClient, budget: int, url_contains: str, job_title: str,
@@ -170,6 +173,9 @@ def _collect(client: ChromeDebugClient, budget: int, url_contains: str, job_titl
     consecutive_empty = 0
     while True:
         try:
+            if not client.has_recommend_session(url_contains):
+                batch.stop_reason = "session_expired"
+                break
             if client.has_recommend_challenge(url_contains):
                 batch.stop_reason = "page_challenge_detected"
                 break
@@ -414,3 +420,17 @@ def run_recommend_preview(
 
 def profile_fingerprint(data: dict) -> str:
     return sha256(json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def _human_delay(client: ChromeDebugClient) -> float:
+    """真人节奏：默认每个候选人之间停 6–12 秒，可用环境变量调整。"""
+    if client.mock_dir is not None:
+        return 0
+    try:
+        low = float(os.environ.get("BOSS_AGENT_CANDIDATE_DELAY_MIN", "6"))
+        high = float(os.environ.get("BOSS_AGENT_CANDIDATE_DELAY_MAX", "12"))
+    except ValueError:
+        low, high = 6.0, 12.0
+    if high < low:
+        low, high = high, low
+    return random.uniform(low, high) if high > 0 else 0

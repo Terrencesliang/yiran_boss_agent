@@ -75,16 +75,24 @@ def recognize_resume(sources, request_model, requirements=()):
         entries = [item for item in responses if isinstance(item, dict) and type(item.get("id")) is int and item["id"] == index
                    ] if isinstance(responses, list) else []
         if len(entries) != 1:
+            reason = "模型漏回这条条件" if not entries else "模型为同一条件返回多条判定"
+            decisions[requirement_key(rule)] = Finding(rule.field, rule.value, "UNKNOWN", reason, method="llm")
             continue
         item = entries[0]
         try:
             status, evidence = _read_model_finding(json.dumps({"status": item.get("status"), "evidence": item.get("evidence")}), provided)
             if any(sources[ref.source][ref.start:ref.end] != ref.quote for ref in evidence):
-                continue
-        except (ValueError, TypeError, KeyError):
+                raise ValueError("unverifiable_model_evidence")
+        except (ValueError, TypeError, KeyError) as error:
+            reason = {
+                "unknown_model_evidence_source": "模型返回的证据来源与本次简历来源不一致",
+                "unverifiable_model_evidence": "模型引用的文字未能在对应的简历原文中定位",
+                "missing_model_evidence": "模型给出了结论，但没有引用简历原文",
+            }.get(str(error), "模型返回的判定或证据格式无效")
+            decisions[requirement_key(rule)] = Finding(rule.field, rule.value, "UNKNOWN", reason, method="llm")
             continue
         detail = item.get("reason")
-        reason = detail.strip()[:250] if evidence and isinstance(detail, str) and detail.strip() else (
+        reason = detail.strip()[:250] if isinstance(detail, str) and detail.strip() else (
             "AI 引用简历原文判定" if status != "UNKNOWN" else "简历证据不足，AI 未能判定")
         decisions[requirement_key(rule)] = Finding(rule.field, rule.value, status, reason, evidence, method="llm")
     return list(dict.fromkeys(observations)), list(dict.fromkeys(records)), decisions, "completed"

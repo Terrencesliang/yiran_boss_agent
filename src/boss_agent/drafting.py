@@ -13,6 +13,8 @@ def draft_reply(
     conversation: dict[str, Any],
     score: dict[str, Any],
     knowledge_dir: Path | None = None,
+    *,
+    knowledge_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     salutation = "您好"
     job_title = conversation.get("jobTitle") or "这个岗位"
@@ -41,8 +43,10 @@ def draft_reply(
     knowledge_answer: str | None = None
     knowledge_summary: str | None = None
     follow_up_prompt: str | None = None
-    if knowledge_dir and knowledge_dir.exists():
+    knowledge = knowledge_data
+    if knowledge is None and knowledge_dir and knowledge_dir.exists():
         knowledge = load_knowledge_base(knowledge_dir)
+    if knowledge is not None:
         knowledge_answer_result = answer_question_from_knowledge_detailed(conversation, knowledge)
         knowledge_answer = knowledge_answer_result.get("answer")
         knowledge_summary = summarize_job_from_knowledge(conversation, knowledge)
