@@ -4395,10 +4395,17 @@ class ChromeDebugClient:
         }
 
     def _find_tesseract(self) -> str:
-        default_path = Path(r"D:\tesseract-ocr\tesseract.EXE")
-        if default_path.exists():
-            return str(default_path)
-        return shutil.which("tesseract") or ""
+        configured = os.environ.get("BOSS_TESSERACT_EXE")
+        if configured and Path(configured).is_file():
+            return configured
+        on_path = shutil.which("tesseract")
+        if on_path:
+            return on_path
+        locations = [Path(r"D:\tesseract-ocr\tesseract.exe")]
+        locations.extend(Path(base) / "Tesseract-OCR" / "tesseract.exe"
+                         for name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
+                         if (base := os.environ.get(name)))
+        return next((str(path) for path in locations if path.is_file()), "")
 
     @staticmethod
     def _clean_ocr_text(value: str) -> str:
