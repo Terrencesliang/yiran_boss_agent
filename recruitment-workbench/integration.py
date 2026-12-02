@@ -272,9 +272,19 @@ class Workbench:
         except Exception:
             return {"rewrites": original}
 
-    @staticmethod
-    def absorb_unresolved(task, bonus_lines=()):
-        """无法结构化的条件：加分项尽量转成关键词匹配，其余进「参考条件」，避免卡死。"""
+    INDUSTRY_KEYWORDS = ("电商", "跨境电商", "直播", "美妆", "快消", "消费品", "医疗", "医药",
+                         "金融", "银行", "保险", "SaaS", "教育", "游戏", "汽车", "制造", "供应链", "物流")
+
+    @classmethod
+    def _extract_keywords(cls, text):
+        value = str(text or "")
+        tokens = re.findall(r"[A-Za-z][A-Za-z0-9+.#_-]{1,}", value)
+        tokens += [word for word in cls.INDUSTRY_KEYWORDS if word.lower() in value.lower()]
+        return list(dict.fromkeys(tokens))[:5]
+
+    @classmethod
+    def absorb_unresolved(cls, task, bonus_lines=(), core_lines=()):
+        """无法结构化的条件：能提关键词的转关键词匹配，其余进「参考条件」，避免卡死。"""
         unresolved = [item[len("unresolved_condition:"):].strip()
                       .removeprefix("必须满足：").removeprefix("优先考虑：")
                       for item in task.ambiguous_fields if item.startswith("unresolved_condition:")]
@@ -282,27 +292,31 @@ class Workbench:
         kept_soft, verify_keywords = [], []
         for condition in task.soft_preferences:
             if isinstance(condition, Criterion) and condition.operator == "verify":
-                tokens = re.findall(r"[A-Za-z][A-Za-z0-9+.#_-]{1,}", str(condition.value))
+                tokens = cls._extract_keywords(condition.value)
                 if tokens:
-                    verify_keywords.append(Criterion("resume_keywords", "has_any",
-                                                     list(dict.fromkeys(tokens))[:5], condition.source))
+                    verify_keywords.append(Criterion("resume_keywords", "has_any", tokens, condition.source))
                     continue
             kept_soft.append(condition)
         if not unresolved and not verify_keywords:
             return task
         remaining = [item for item in task.ambiguous_fields if not item.startswith("unresolved_condition:")]
+        core = [str(line).strip() for line in core_lines if str(line).strip()]
         bonus = [str(line).strip() for line in bonus_lines if str(line).strip()]
-        keywords_conditions, pending = [], []
+        soft_keywords, pending = [], []
         for item in [value for value in unresolved if value]:
-            matched = next((line for line in bonus if line in item or item in line), None)
-            keywords = re.findall(r"[A-Za-z][A-Za-z0-9+.#_-]{1,}", matched or item)
-            if matched and keywords:
-                keywords_conditions.append(Criterion("resume_keywords", "has_any",
-                                                     list(dict.fromkeys(keywords))[:5], matched))
-            else:
+            tokens = cls._extract_keywords(item)
+            if not tokens:
                 pending.append(item)
+                continue
+            in_bonus = any(line in item or item in line for line in bonus)
+            # 关键词只能召回证据，不能作为核心条件的淘汰依据：核心一律留人工评估
+            if not in_bonus:
+                pending.append(item)
+                continue
+            soft_keywords.append(Criterion("resume_keywords", "has_any", tokens, item))
         return replace(task, ambiguous_fields=remaining,
-                       soft_preferences=[*kept_soft, *verify_keywords, *keywords_conditions],
+                       hard_filters=[*task.hard_filters],
+                       soft_preferences=[*kept_soft, *verify_keywords, *soft_keywords],
                        reference_conditions=[*task.reference_conditions, *pending])
 
     def auto_greet_task(self, task, enabled):
@@ -851,7 +865,8 @@ class Workbench:
             }
         if action in KNOWLEDGE_REPLY_ACTIONS:
             send = action == "knowledge-reply-send"
-            if send:
+            deep_preview = not send and payload.get("deep") is True
+            if send or deep_preview:
                 load_local_llm_env(self.agent_root / ".env", override=True)
                 if not os.environ.get("BOSS_AGENT_LLM_MODEL") or not (
                     os.environ.get("BOSS_AGENT_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY")
@@ -861,7 +876,7 @@ class Workbench:
             result = _reply_unread_with_knowledge(
                 client, CHAT, payload["job"], payload["count"], 3, 0.8,
                 send, strict=True, progress=progress,
-                summarize_questions=self.summarize_knowledge_questions if send else None,
+                summarize_questions=self.summarize_knowledge_questions if (send or deep_preview) else None,
                 knowledge_data=self.load_workbench_knowledge(),
             )
             if result["reason"]:
@@ -869,7 +884,7 @@ class Workbench:
                                   "unread_filter_not_switched": "沟通页无法切换到未读"}.get(
                                       result["reason"], "知识库回复工作流未能完成"))
             return {
-                **{key: result[key] for key in ("dryRun", "snapshotCount", "successCount")},
+                **{key: result[key] for key in ("dryRun", "snapshotCount", "successCount", "previewMode")},
                 "results": [{"candidate": row["target"].get("candidateName"),
                              "question": row["latestMessage"], "reply": row["reply"], "faq": row["matchedFaq"],
                              "folder": row["jobFolder"], "sent": row["success"], "reason": row["reason"]}

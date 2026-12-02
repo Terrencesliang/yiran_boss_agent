@@ -1,23 +1,11 @@
 # 招聘工作台
 
-## Windows 一键配置和启动
-
-在仓库根目录双击 `Start-Workbench.cmd`。工作台首次启动时会检查 Python 3.12+、项目依赖、Chrome 和 Tesseract。缺少软件时使用 Windows Package Manager（Winget）安装，缺少中文简体或英文 OCR 数据时下载到项目虚拟环境。首次安装需要联网，系统可能弹出安装授权。
-
-先配置环境而不启动服务，可以在仓库根目录运行：
-
-```powershell
-.\Start-Workbench.cmd -SetupOnly
-```
-
-模型配置从仓库根目录的 `.env` 读取。脚本会提示缺少的模型名称或 API 密钥，密钥需要自行配置。Chrome 安装后，在工作台「系统设置」打开 BOSS 并登录。使用 `-Demo` 启动离线演示时，只需 Python 和项目依赖。
-
 ## 离线演示
 
-在仓库根目录启动，打开 [离线招聘工作台](http://127.0.0.1:8767/)。
+在 `D:\BOSS直聘` 启动，打开 [离线招聘工作台](http://127.0.0.1:8767/)。
 
 ```powershell
-.\Start-Workbench.cmd -Demo
+.\boss-agent\.venv\Scripts\python.exe .\recruitment-workbench\server.py --demo --port 8767
 ```
 
 演示数据取自现有 30 人合成夹具，复用本地解析、确认快照、Worker、预览报告和人工复核接口。演示模式固定使用本地规则，独立存储于 `.demo-runtime`，不需要真实账号、浏览器连接或模型密钥。
@@ -34,7 +22,7 @@
 在工作区根目录启动本地服务。
 
 ```powershell
-.\Start-Workbench.cmd
+.\boss-agent\.venv\Scripts\python.exe .\recruitment-workbench\server.py --port 8766
 ```
 
 打开 [本地工作台](http://127.0.0.1:8766/)。

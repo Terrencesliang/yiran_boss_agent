@@ -119,10 +119,12 @@ function renderRun(item=selectedRun(), inline=false) {
     const {dryRun,snapshotCount,successCount,results}=item.result;
     const reasons={knowledge_not_matched:"知识库无法完整回答，待人工处理",
       question_context_unavailable:"未能确认上下文中的全部问题，待人工处理",
-      no_pending_questions:"候选人暂无待回答问题",conversation_changed:"会话内容已变化，待人工处理",
+      no_pending_questions:"候选人暂无待回答问题",resume_attachment_pending:"简历附件待人工确认",
+      conversation_changed:"会话内容已变化，待人工处理",
       conversation_not_ready:"会话身份未核实",latest_message_not_inbound:"最后一条业务消息来自招聘方",
       dry_run:"拟回复",send_failed:"发送未确认",fill_failed:"未填入消息"};
-    body='<p>检查 '+snapshotCount+' 条'+(dryRun?' · 基于会话列表摘要预览':' · 已发送 '+successCount+' 条')+'</p>'+
+    body='<p>检查 '+snapshotCount+' 条'+(dryRun?(item.result.previewMode==="merged"?
+      ' · 已打开会话、合并问题后预览':' · 基于会话列表摘要预览'):' · 已发送 '+successCount+' 条')+'</p>'+
       (results.length?'<div class="table-wrap"><table><thead><tr><th>候选人</th><th>汇总问题／消息摘要</th><th>回复正文</th>'+
         '<th>知识库来源</th><th>状态</th></tr></thead><tbody>'+results.map(row=>'<tr>'+
         [row.candidate||"候选人",row.question||"—",row.reply||"—",[row.folder,row.faq].filter(Boolean).join(" · ")||"—",
@@ -280,9 +282,12 @@ operationPages["knowledge-reply"]=()=>{
   return title("沟通知识库回复","按岗位查找未读问题，使用已维护的知识库答复。")+
     actionPanel("批量回复",workspace.mode==="mock"?'<p>请在连接模式使用知识库回复。</p>':
       jobs?'<form class="form" id="knowledge-reply-form">'+
-      '<p>工作台会自动打开 BOSS 沟通页，切到「沟通中」，再筛选下方岗位的未读会话。预览使用列表摘要，执行时会读取会话上下文，汇总候选人待回答的问题，再逐条检索知识库。</p>'+
+      '<p>工作台会自动打开 BOSS 沟通页，切到「沟通中」，再筛选下方岗位的未读会话。普通预览只看会话列表摘要；勾选深度预览会逐个打开会话，合并候选人待回答的问题后再检索知识库，只读不发送。</p>'+
       '<label>BOSS 岗位<select name="job" required><option value="">请选择</option>'+jobs+'</select></label>'+
       '<label>本批最多检查<input name="count" type="number" min="1" max="10" required value="'+escape(draft.count??5)+'"></label>'+
+      '<div class="check"><input id="knowledge-deep" name="deep" type="checkbox" value="1"'+
+      (draft.deep==="1"?" checked":"")+'><label for="knowledge-deep">深度预览</label></div>'+
+      '<p class="muted">勾选后逐个打开会话、合并候选人问题再检索，只读不发送；较慢，且会把会话标记为已读。</p>'+
       '<div class="controls">'+button("打开 BOSS 沟通中","launch-page","knowledge-chat")+button("维护知识库","go","knowledge-faq")+
       '<button type="submit" class="button" value="preview">预览知识库回复</button>'+
       '<button type="submit" class="button is-primary" value="send">确认后批量回复</button></div></form>':
@@ -476,12 +481,13 @@ content.addEventListener("submit",async event=>{
       }finally{faqEditor.busy=false;render();}
     }
     if(form.id==="knowledge-reply-form"){
-      const {job,count}=Object.fromEntries(new FormData(form));
-      workspace.knowledgeReplyDraft={job,count};
+      const data=new FormData(form),job=data.get("job"),count=data.get("count"),deep=data.get("deep")==="1";
+      workspace.knowledgeReplyDraft={job,count,deep:deep?"1":""};
       const send=event.submitter?.value==="send";
       if(send && !await confirmAction("确认处理「"+job+"」最多 "+count+
         " 条未读会话，并发送明确命中的知识库回复？","确认执行并回复"))return;
-      await queue(send?"knowledge-reply-send":"knowledge-reply-preview",{job,count:Number(count),confirmed:send});
+      await queue(send?"knowledge-reply-send":"knowledge-reply-preview",
+        send?{job,count:Number(count),confirmed:true}:{job,count:Number(count),deep});
     }
     if(form.id==="new-greeting-form"){
       const fields=Object.fromEntries(new FormData(form));

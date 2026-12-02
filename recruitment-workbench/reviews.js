@@ -428,15 +428,20 @@ function switches(group,options) {
 function experienceItem(group,fragments) {
   const {row,parts}=group;
   const sources=[...new Set(parts.map(ref=>ref.source_type))];
-  const period=[row.start_date,row.end_date].map(value=>value || "未提取").join(" 至 ");
-  return '<article class="proof-employment"><header><strong>'+(group.pending?"任职信息（待补充）":"任职信息")+'</strong>'+
+  const period=[row.start_date,row.end_date].filter(Boolean).join(" – ");
+  const company=row.company || "";
+  const position=row.position || "";
+  const head=[
+    company?'<strong class="emp-company">'+escape(company)+'</strong>':'<strong class="emp-company missing">公司未提取</strong>',
+    position?'<span class="emp-meta">'+escape(position)+'</span>':"",
+    period?'<span class="emp-meta">'+escape(period)+'</span>':"",
+  ].filter(Boolean).join("");
+  return '<article class="proof-employment'+(group.pending?" is-pending":"")+'"><header>'+
+    '<div class="emp-head">'+head+'</div>'+
     (sources.length?'<span class="proof-chip">来源 · '+escape(sources.map(sourceLabel).join(" / "))+'</span>':'')+'</header>'+
-    '<dl><div><dt>公司</dt><dd>'+escape(row.company || "未提取")+'</dd></div><div><dt>岗位</dt><dd>'+
-    escape(row.position || "未提取")+'</dd></div><div><dt>时间</dt><dd>'+
-    escape(row.start_date || row.end_date?period:"未提取")+'</dd></div></dl>'+
     (row.responsibilities?.length && !group.pending?'<h4>提取的职责</h4><ul class="proof-duties">'+
       row.responsibilities.map(text=>'<li>'+escape(text)+'</li>').join("")+'</ul>':'')+
-    (parts.length?'<details class="proof-disclosure" open><summary>工作相关原文（'+parts.length+' 段）</summary>'+
+    (parts.length?'<details class="proof-disclosure"><summary>工作相关原文（'+parts.length+' 段）</summary>'+
       parts.map(ref=>'<div class="work-quote"><p>'+escape(ref.quote)+'</p>'+
         refLinks([ref.ids[0]],fragments)+'</div>').join("")+'</details>':'')+'</article>';
 }
@@ -560,16 +565,24 @@ function resumePanel(row,fragments) {
     (sources.length?'<button class="button" type="button" data-resume-download>下载简历文本</button>':'')+'</div></div>'+
     (sources.length?
       (row.candidate_evidence.capture_status==="partial"?'<p class="muted">本次采集不完整，以下为已取得的正文。</p>':'')+
-      '<p class="muted">页面摘要来自 BOSS 详情页可见内容（已去掉按钮文字）；附件识别来自简历图片，质量以标注为准。</p>'+
-      sources.map(([source,text],index)=>{
-        const kind=source.toUpperCase();
-        const display=kind==="DOM"?cleanResumeText(text):text;
-        const bad=kind==="OCR" && ocrLooksBad(display);
-        return '<details class="proof-disclosure"'+(index===0?' open':'')+'><summary>'+
-          escape(sourceLabel(kind))+(bad?' <small class="warn">识别质量较差，仅供参考</small>':"")+
-          ' <small>（'+String(display).length+' 字）</small></summary><div class="proof-text">'+
-          formatResumeHtml(display.replace(/█+/g,"［已隐藏］"))+'</div></details>';
-      }).join(""):
+      (()=>{
+        let bestIndex=0;
+        sources.forEach(([source,text],index)=>{
+          if(source.toUpperCase()==="OCR" && !ocrLooksBad(text)
+             && String(text).length > String(sources[bestIndex][1]||"").length*1.2) bestIndex=index;
+        });
+        return '<p class="muted resume-note">页面摘要来自列表页；附件识别来自简历图片，读不出来的会标注质量。</p>'+
+          sources.map(([source,text],index)=>{
+            const kind=source.toUpperCase();
+            const display=kind==="DOM"?cleanResumeText(text):text;
+            const bad=kind==="OCR" && ocrLooksBad(display);
+            return '<details class="proof-disclosure"'+(index===bestIndex?' open':'')+'><summary>'+
+              escape(sourceLabel(kind))+(index===bestIndex?' <small class="pick">建议查看</small>':'')+
+              (bad?' <small class="warn">识别质量较差</small>':"")+
+              ' <small class="muted">'+String(display).length+' 字</small></summary><div class="proof-text">'+
+              formatResumeHtml(display.replace(/█+/g,"［已隐藏］"))+'</div></details>';
+          }).join("");
+      })():
       '<p class="muted">'+(fragments.length?"此批次仅保存了用于筛选和复核的原文片段。":"此批次没有可显示的简历正文。")+'</p>')+
     (fragments.length?'<details class="proof-disclosure" id="candidate-section-evidence"'+(sources.length?'':' open')+
       '><summary>查看已保存的简历片段 <small>（'+fragments.length+' 段 · 已去重）</small></summary>'+
@@ -580,6 +593,20 @@ function resumePanel(row,fragments) {
           ' 段）</small></summary>'+(refs.length?refs.map(ref=>resumeFragment(ref,true)).join(""):'<p class="muted">本批次无此来源的引用片段。</p>')+'</details>';
       }).join("")+'</div><div data-proof-pane="offset" hidden>'+fragments.map(ref=>resumeFragment(ref,false)).join("")+
       '</div></details>':'');
+}
+const shadowLabels={MATCH:"可确认满足",NOT_MATCH:"可确认不符",UNKNOWN:"证据不足",CONFLICT:"证据冲突",NOT_EVALUABLE:"暂不可判"};
+const shadowClasses={MATCH:"pass",NOT_MATCH:"fail",UNKNOWN:"unknown",CONFLICT:"conflict",NOT_EVALUABLE:"none"};
+function shadowPanel(row) {
+  const items=row.shadow_conditions || [];
+  if(!items.length) return "";
+  return '<section class="candidate-card candidate-shadow"><h3>影子判定 <small class="muted">（仅内部对比，不影响筛选结果）</small></h3>'+
+    '<ul class="shadow-list">'+items.map(item=>{
+      const state=item.state || "UNKNOWN";
+      return '<li><span class="shadow-state is-'+(shadowClasses[state] || "none")+'">'+
+        escape(shadowLabels[state] || state)+'</span><b>'+escape(item.source || "")+'</b>'+
+        '<span>'+escape(item.reason || "")+'</span>'+
+        (item.quotes && item.quotes.length?'<p class="muted">原文：'+escape(item.quotes[0])+'</p>':"")+'</li>';
+    }).join("")+'</ul></section>';
 }
 function reasonLines(row) {
   const items=[...(row.official_criteria || []),...(row.preference_criteria || [])];
@@ -649,6 +676,7 @@ function renderReviewDetail() {
     '<div class="candidate-actions"><button class="button is-primary" type="button" data-candidate-section="resume">查看简历</button>'+
     '<button class="button" type="button" data-candidate-section="review">人工复核</button></div></section>'+
     reasonLines(row)+
+    shadowPanel(row)+
     '<div class="candidate-layout"><div class="candidate-main">'+
     '<section class="candidate-card candidate-education">'+educationPanel(raw,evidence,row,educationHistory)+'</section>'+
     '</div><div class="candidate-side">'+

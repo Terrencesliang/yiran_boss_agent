@@ -16,7 +16,9 @@ from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-AGENT = ROOT / "src"
+# 兼容两种部署：仓库内（ROOT 即 boss-agent）与并列部署（ROOT/boss-agent）
+AGENT_ROOT = ROOT / "boss-agent" if (ROOT / "boss-agent" / "src").is_dir() else ROOT
+AGENT = AGENT_ROOT / "src"
 sys.path.insert(0, str(AGENT))
 
 from boss_agent.semantic_task_parser import execution_matches, parse_task_with_metadata
@@ -278,7 +280,7 @@ class Handler(BaseHTTPRequestHandler):
             if task.job and task.job != job:
                 raise ValueError("所选岗位与招聘指令中的岗位不一致。")
             task = replace(task, job=job, boss_page_filters=validate_boss_page_filters(payload.get("boss_page_filters", {})))
-            task = workspace.absorb_unresolved(task, payload.get("bonus_lines") or ())
+            task = workspace.absorb_unresolved(task, payload.get("bonus_lines") or (), payload.get("core_lines") or ())
             # 勾选“筛选后自动打招呼”时，按工作台开关补足联系意图与人数上限
             task = workspace.auto_greet_task(task, payload.get("auto_greet") is True)
             # 按岗位配置的判定规则（核心全满足 / 核心达标+加分项补足 / 智能矩阵权重）
@@ -403,17 +405,17 @@ if __name__ == "__main__":
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.model_only = args.model_only
     # 始终以本地 .env 为准：系统环境里可能有失效的旧密钥
-    load_local_llm_env(ROOT / ".env", override=True)
+    load_local_llm_env(AGENT_ROOT / ".env", override=True)
     if args.model_only:
         os.environ["BOSS_TASK_AI_ENABLED"] = "1"
         os.environ.setdefault("BOSS_TASK_AI_TIMEOUT_SECONDS", "30")
     os.environ["NO_PROXY"] = ",".join(filter(None, [os.environ.get("NO_PROXY"), "127.0.0.1", "localhost"]))
-    server.workbench = Workbench(args.data_dir, ROOT,
+    server.workbench = Workbench(args.data_dir, AGENT_ROOT,
                                  f"http://127.0.0.1:{args.debug_port}", args.mock_dir,
                                  shadow_preview=args.shadow_preview or args.demo, demo=args.demo, model_only=args.model_only)
     if args.review_study:
         server.review_study = BlindStudy(server.workbench.reviews,
-                                         ROOT / "tests/fixtures/phase5_shadow_cases.json",
+                                         AGENT_ROOT / "tests/fixtures/phase5_shadow_cases.json",
                                          ROOT / "phase5-evidence/synthetic-assessment.json",
                                          os.environ.get("BOSS_REVIEW_ADJUDICATION_KEY"))
     print(f"Local: http://127.0.0.1:{server.server_port}", flush=True)

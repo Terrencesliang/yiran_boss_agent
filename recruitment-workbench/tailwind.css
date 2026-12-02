@@ -840,11 +840,36 @@
 #review-body .candidate-result > p { grid-column:1; margin:0; font-size:.94rem; line-height:1.6; }
 #review-body .candidate-actions { grid-area:1/2/span 2; align-self:center; display:flex; flex-wrap:wrap; gap:.5rem; }
 #review-body .candidate-reasons { margin: 0 0 16px; }
+#review-body .proof-disclosure > summary { @apply rounded-lg; }
+#review-body .proof-disclosure > summary:focus { outline: none; }
+#review-body .proof-disclosure > summary:focus-visible { outline: 2px solid #9db8f0; outline-offset: 2px; }
+#review-body .resume-note { @apply mb-1.5 text-[11.5px]; }
+#review-body .pick { @apply ml-1 rounded bg-[#eaf1ff] px-1.5 py-0.5 text-[10.5px] text-[#2a5bd7]; }
+
+#review-body .proof-employment header { @apply flex flex-wrap items-start justify-between gap-2; }
+#review-body .proof-employment .emp-head { @apply flex flex-wrap items-baseline gap-x-2 gap-y-1; }
+#review-body .proof-employment .emp-company { @apply text-[13.5px] font-semibold text-ink; }
+#review-body .proof-employment .emp-company.missing { @apply font-normal text-ink-faint; }
+#review-body .proof-employment .emp-meta { @apply text-[12px] text-ink-mute; }
+#review-body .proof-employment .emp-meta + .emp-meta::before { content: "·"; @apply mr-1.5 text-ink-faint; }
+#review-body .proof-employment.is-pending { @apply bg-[#fbfaf6]; }
+
 #review-body .proof-text h4 { @apply mt-3 mb-1 text-[13px] font-semibold text-ink; }
 #review-body .proof-text h4:first-child { @apply mt-0; }
 #review-body .proof-text p { @apply my-1 leading-7; }
 #review-body .proof-text ul { @apply my-1 list-disc pl-5; }
 #review-body .proof-text li { @apply my-0.5 leading-7; }
+
+#review-body .candidate-shadow { @apply border-[#dbe4f3] bg-[#f7f9fd]; }
+#review-body .shadow-list { @apply mt-2 grid gap-1.5; }
+#review-body .shadow-list li { @apply grid grid-cols-[auto_auto_minmax(0,1fr)] items-baseline gap-2 text-[12.5px]; }
+#review-body .shadow-state { @apply rounded px-1.5 py-0.5 text-[10.5px] font-medium; }
+#review-body .shadow-state.is-pass { @apply bg-[#e8f5ee] text-[#127a52]; }
+#review-body .shadow-state.is-fail { @apply bg-[#fdecef] text-[#b3324b]; }
+#review-body .shadow-state.is-unknown { @apply bg-[#fdf3e3] text-[#8a5a10]; }
+#review-body .shadow-state.is-conflict { @apply bg-[#efe9fb] text-[#5b3f9e]; }
+#review-body .shadow-state.is-none { @apply bg-[#eef1f6] text-[#5b6b82]; }
+#review-body .shadow-list p { @apply col-start-3 mt-0.5 text-[11.5px]; }
 
 #review-body .reason-brief {
   margin: .2rem 0 .55rem; padding: .55rem .7rem; border-radius: 8px;

@@ -215,6 +215,7 @@ class ReviewStore:
                            total_conditions=total_conditions,
                            decision_mode=report.get("decision_mode") or ("strict_all" if report.get("strict_all_conditions") else None),
                            min_core_percent=report.get("min_core_percent"), min_bonus_count=report.get("min_bonus_count"),
+                           shadow_conditions=row.get("shadow_conditions") or [],
                            min_bonus_percent=report.get("min_bonus_percent"),
                            match_tier=row.get("match_tier"), core_ratio=row.get("core_ratio"),
                            bonus_ratio=row.get("bonus_ratio"), core_circuit_broken=row.get("core_circuit_broken"),
