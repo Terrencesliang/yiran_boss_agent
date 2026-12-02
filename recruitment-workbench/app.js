@@ -267,7 +267,7 @@ function renderMatrixSection(kind) {
         '<span class="matrix-switch" aria-hidden="true"></span><span>必须满足</span>'+
         (mustPass?'<em class="matrix-veto-chip">一票否决</em>':'')+'</label>':'')+
       (mustPass?'<div class="matrix-locked">硬红线（不占权重）</div>':
-        '<div class="matrix-weight-wrap"><input class="matrix-weight" type="number" min="0" max="10" step="1" data-matrix-field="weight" value="'+
+        '<div class="matrix-weight-wrap"><input class="matrix-weight" type="number" min="1" max="10" step="1" data-matrix-field="weight" value="'+
         escape(row.weight ?? 1)+'"><span>分</span><span class="matrix-pct">'+pct+'%</span></div>')+
       '<button type="button" class="matrix-del" data-matrix-remove="'+kind+':'+index+'" aria-label="删除">×</button>'+
     '</div>';
@@ -821,14 +821,21 @@ content.addEventListener("input",event=>{
       persistTask();
       scheduleTaskParse(!event.isComposing);
     } else if(list[index] && field==="weight") {
-      // 输入过程中不改写输入框文本、不重建 DOM，仅同步状态并局部刷新统计
+      // 输入过程中不改写输入框文本、不重建 DOM，仅同步状态并在填 0 或小于 1 时给出即时提示
       const rawText=event.target.value.trim();
       if(rawText==="") {
-        list[index].weight=0;
+        event.target.setCustomValidity("");
+        list[index].weight=1;
       } else {
         const parsed=Number(rawText);
-        if(Number.isFinite(parsed)) {
-          list[index].weight=Math.max(0,Math.min(10,Math.round(parsed)));
+        if(Number.isFinite(parsed) && parsed<1) {
+          // 用户输入 0 或小于 1 时弹出校验提示
+          event.target.setCustomValidity("权重最低为 1 分");
+          event.target.reportValidity();
+          list[index].weight=1;
+        } else if(Number.isFinite(parsed)) {
+          event.target.setCustomValidity("");
+          list[index].weight=Math.min(10,Math.round(parsed));
         }
       }
       refreshMatrixMetrics(kind);
@@ -862,14 +869,15 @@ content.addEventListener("change",event=>{
     return;
   }
   if(matrixRow && event.target.dataset.matrixField==="weight") {
-    // 失焦或提交修改时将权重归一化为 0~10 的整数并回写输入框
+    // 失焦或提交修改时将权重归一化为 1~10 的整数并清除校验提示
     ensureMatrixRows();
     const kind=matrixRow.dataset.matrixKind, index=Number(matrixRow.dataset.matrixIndex);
     const list=kind==="core"?state.matrixCore:state.matrixBonus;
     if(list[index]) {
-      const val=Math.max(0,Math.min(10,Math.round(Number(event.target.value) || 0)));
+      const val=Math.max(1,Math.min(10,Math.round(Number(event.target.value) || 1)));
       list[index].weight=val;
       event.target.value=String(val);
+      event.target.setCustomValidity("");
       refreshMatrixMetrics(kind);
       persistTask();
       scheduleTaskParse(false);
@@ -902,8 +910,9 @@ content.addEventListener("click",event=>{
   if(addBtn) {
     ensureMatrixRows();
     const kind=addBtn.dataset.matrixAdd;
-    if(kind==="core")state.matrixCore.push({text:"",must_pass:false,weight:2});
-    else state.matrixBonus.push({text:"",weight:2});
+    // 新增矩阵条件时默认权重设为 1 分
+    if(kind==="core")state.matrixCore.push({text:"",must_pass:false,weight:1});
+    else state.matrixBonus.push({text:"",weight:1});
     const slot=document.querySelector("#requirements-slot");
     if(slot)slot.innerHTML=requirementsEditor("matrix");
     persistTask();
@@ -915,7 +924,8 @@ content.addEventListener("click",event=>{
     const [kind,rawIdx]=delBtn.dataset.matrixRemove.split(":");
     const list=kind==="core"?state.matrixCore:state.matrixBonus;
     list.splice(Number(rawIdx),1);
-    if(!list.length)list.push(kind==="core"?{text:"",must_pass:false,weight:5}:{text:"",weight:5});
+    // 删空最后一行自动补行时默认权重同样设为 1 分
+    if(!list.length)list.push(kind==="core"?{text:"",must_pass:false,weight:1}:{text:"",weight:1});
     syncMatrixToLines();
     const slot=document.querySelector("#requirements-slot");
     if(slot)slot.innerHTML=requirementsEditor("matrix");
