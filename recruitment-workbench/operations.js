@@ -70,7 +70,7 @@ function greetingProgress(run) {
     '<progress aria-label="新招呼运行进度" '+(total?'value="'+checked+'" max="'+total+'"':'')+'></progress></div>';
 }
 function newGreetingResults(rows, reasons, dryRun) {
-  const findingStatus={PASS:"符合",FAIL:"不符合",UNKNOWN:"证据不足"};
+  const findingStatus={PASS:"符合",PARTIAL:"部分符合",FAIL:"不符合",UNKNOWN:"证据不足"};
   const html=rows.map((row,index)=>{
     const decision=row.decision;
     const total=decision ? decision.core_total+decision.bonus_total : 0;
@@ -138,7 +138,7 @@ function renderRun(item=selectedRun(), inline=false) {
       resume_already_requested_or_present:"已沟通过简历",online_resume_not_found:"没有在线简历入口",resume_not_captured:"未读到简历",resume_panel_not_reset:"上一份简历未关闭，无法确认当前简历",
       llm_error_no_auto_send:"模型未给出有效结果",criteria_low_confidence:"匹配证据不足",criteria_not_met:"未满足要求",
       reply_not_prepared:"未能核实会话或填写回复",already_replied:"已发送相同回复",send_failed:"发送未确认"};
-    const ruleLabels={strict_all:"全部条件满足",strict_core:"核心要求全部满足",weighted:"核心达标＋加分项补足"};
+    const ruleLabels={strict_all:"全部条件满足",strict_core:"核心要求全部满足",weighted:"核心达标＋加分项补足",matrix:"智能矩阵权重"};
     const metrics=[["本批会话",result.snapshotCount]];
     if(!result.dryRun)metrics.push(["已发送",result.successCount],["未发送",Math.max(0,result.snapshotCount-result.successCount)]);
     body='<dl class="greeting-metrics">'+metrics.map(([label,value])=>'<div><dt>'+label+'</dt><dd>'+escape(String(value))+

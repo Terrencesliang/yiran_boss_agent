@@ -138,17 +138,23 @@ class Workbench:
         if not job_id:
             raise ValueError("请选择岗位后再设置判定规则")
         mode = payload.get("decision_mode") or "strict_all"
-        if mode not in {"strict_all", "strict_core", "weighted"}:
+        if mode not in {"strict_all", "strict_core", "weighted", "matrix"}:
             raise ValueError("判定规则不支持")
-        min_core = payload.get("min_core_percent", 100)
+        min_core = payload.get("min_core_percent", 60 if mode == "matrix" else 100)
         min_bonus = payload.get("min_bonus_count", 0)
+        min_bonus_percent = payload.get("min_bonus_percent", 80)
         if type(min_core) is not int or not 0 <= min_core <= 100:
-            raise ValueError("核心要求最低满足比例需在 0–100 之间")
+            raise ValueError("核心最低达标率需在 0–100 之间")
         if type(min_bonus) is not int or not 0 <= min_bonus <= 20:
             raise ValueError("加分项最低数量需在 0–20 之间")
+        if type(min_bonus_percent) is not int or not 0 <= min_bonus_percent <= 100:
+            raise ValueError("加分补足达标率需在 0–100 之间")
         with self.lock:
             self.state["job_policies"][job_id] = {
-                "decision_mode": mode, "min_core_percent": min_core, "min_bonus_count": min_bonus,
+                "decision_mode": mode,
+                "min_core_percent": min_core,
+                "min_bonus_count": min_bonus,
+                "min_bonus_percent": min_bonus_percent,
             }
             self.persist()
             return {"job_id": job_id, "policy": dict(self.state["job_policies"][job_id])}

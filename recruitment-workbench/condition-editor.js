@@ -55,6 +55,19 @@ function conditionEditor() {
     } else {
       controls='<p>'+escape(condition(item))+' <small>可在高级编辑中调整</small></p>';
     }
+    // 仅在智能矩阵权重模式下展示必须满足开关与 10 分制权重分
+    if(state.plan?.task?.decision_mode==="matrix") {
+      const isHard=path.startsWith("hard.");
+      const mustPass=Boolean(item.must_pass);
+      if(isHard) {
+        controls+='<label class="check"><input type="checkbox" data-editor-path="'+path+'" data-property="must_pass"'+
+          (mustPass?" checked":"")+'><span>必须满足</span></label>';
+      }
+      if(!isHard || !mustPass) {
+        controls+='<label>权重分<input data-editor-path="'+path+'" data-property="weight" type="number" min="1" max="10" step="1" value="'+
+          escape(item.weight ?? 1)+'" required></label>';
+      }
+    }
     return '<div class="condition-row"><strong>'+escape(editorFields[item.field] || fields[item.field] || "条件")+
       '</strong><div class="editor-fields">'+controls+'</div>'+outer+'</div>';
   };
@@ -91,7 +104,14 @@ function syncEditor(event) {
     if(event.type==="change" && !item.conditions)updatePlanResult();
   } else if(property==="number")item.value=target.value===""?null:Number(target.value);
   else if(property==="lower" || property==="upper")item.value[property==="lower"?0:1]=target.value===""?null:Number(target.value);
-  else item.value=target.value;
+  else if(property==="must_pass") {
+    item.must_pass=Boolean(target.checked);
+    if(item.must_pass)item.weight=1;
+    updatePlanResult();
+  } else if(property==="weight") {
+    const val=Number(target.value);
+    item.weight=Number.isFinite(val) && val>=1 ? Math.round(val) : 1;
+  } else item.value=target.value;
 }
 function handleEditorClick(data) {
   const edit=state.editPlan;

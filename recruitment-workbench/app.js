@@ -1,7 +1,7 @@
 const $ = selector => document.querySelector(selector);
 const content = $("#content");
 const labels = {overview:"工作总览", tasks:"招聘任务", candidates:"已导入的报告", catalog:"专业目录"};
-const statusText = {PASS:"符合", FAIL:"不符合", UNKNOWN:"不符合", CAPTURE_FAILED:"采集失败"};
+const statusText = {PASS:"符合", PARTIAL:"部分符合", FAIL:"不符合", UNKNOWN:"不符合", CAPTURE_FAILED:"采集失败"};
 const fields = {education_level:"学历", education_mode:"学习形式", graduation_year:"毕业届别",
   graduate_status:"应届身份", major:"专业", major_group:"专业类", hr_experience_months:"人力经历（月）",
   hands_on_tools:"实操工具", OR:"满足任一专业条件", AND:"全部满足"};
@@ -154,12 +154,18 @@ function planResult() {
       ref.field===leaf.field && ref.operator===leaf.operator && JSON.stringify(ref.value)===JSON.stringify(leaf.value)));
     const quotes=[...new Set(matching.flatMap(ref=>ref.sources.map(s=>s.source_text)))];
     if(!quotes.length && source && source!=="人工修订")quotes.push(source);
-    return '<li><strong>'+escape(condition(item))+'</strong>'+
+    // 智能矩阵模式下在确认条件页标注必须满足红线或权重分
+    let metaBadge="";
+    if(t.decision_mode==="matrix") {
+      if(item.must_pass) metaBadge=' <span class="matrix-tag is-veto">必须满足 · 一票否决</span>';
+      else if(item.weight) metaBadge=' <span class="matrix-tag is-weight">权重 '+escape(item.weight)+' 分</span>';
+    }
+    return '<li><strong>'+escape(condition(item))+'</strong>'+metaBadge+
       (quotes.length?'<details><summary>原文依据</summary>'+renderList(quotes)+'</details>':'')+'</li>';
   }).join("")+'</ul>':'<p class="subtitle">暂无</p>';
   return '<section class="condition-summary"><div class="section-heading"><div><h2>确认筛选条件</h2>'+modeNotice+
     '<p class="subtitle">'+t.hard_filters.length+' 项核心要求 · '+t.soft_preferences.length+' 项加分项 · 判定：'+
-      escape(policyLabel({decision_mode:t.decision_mode,min_core_percent:t.min_core_percent,min_bonus_count:t.min_bonus_count}))+'</p>'+
+      escape(policyLabel({decision_mode:t.decision_mode,min_core_percent:t.min_core_percent,min_bonus_count:t.min_bonus_count,min_bonus_percent:t.min_bonus_percent}))+'</p>'+
     '</div><span class="pill '+(pendingList.length?"UNKNOWN":"PASS")+'">'+(pendingList.length?"需要补充信息":"解析完成")+'</span></div>'+
     (Object.keys(t.boss_page_filters || {}).length?'<div class="plan-filter-row"><span>BOSS 页面筛选</span>'+
       Object.entries(t.boss_page_filters).map(([key,value])=>'<b>'+escape(key+" "+value)+'</b>').join("")+'</div>':"")+
@@ -217,33 +223,108 @@ function bossPageFilterEditor() {
     '<input type="checkbox" data-boss-first-degree '+(state.bossPageFilters["只看第一学历"]==="是"?"checked":"")+
     '><span>只看第一学历（第一学历为全日制本科）</span></label>'+majorEditor+'</details>';
 }
+function activePolicyMode() {
+  const select=document.querySelector("#policy-mode");
+  if(select)return select.value || "strict_all";
+  if(typeof workspace!=="undefined" && state.job) {
+    return (workspace.job_policies || {})[state.job]?.decision_mode || "strict_all";
+  }
+  return "strict_all";
+}
+function ensureMatrixRows() {
+  if(!Array.isArray(state.matrixCore)) {
+    const lines=String(state.coreLines || "").split("\n").map(item=>item.trim()).filter(Boolean);
+    state.matrixCore=lines.length?lines.map((text,idx)=>({text,must_pass:idx===0,weight:idx===0?1:5})):
+      [{text:"",must_pass:false,weight:5}];
+  }
+  if(!Array.isArray(state.matrixBonus)) {
+    const lines=String(state.bonusLines || "").split("\n").map(item=>item.trim()).filter(Boolean);
+    state.matrixBonus=lines.length?lines.map(text=>({text,weight:5})):[{text:"",weight:5}];
+  }
+}
+function syncMatrixToLines() {
+  state.coreLines=(state.matrixCore || []).map(item=>String(item.text || "").trim()).filter(Boolean).join("\n");
+  state.bonusLines=(state.matrixBonus || []).map(item=>String(item.text || "").trim()).filter(Boolean).join("\n");
+}
+function renderMatrixSection(kind) {
+  ensureMatrixRows();
+  const isCore=kind==="core";
+  const rows=isCore?state.matrixCore:state.matrixBonus;
+  const weightedRows=rows.filter(row=>String(row.text || "").trim() && !(isCore && row.must_pass));
+  const totalWeight=weightedRows.reduce((sum,row)=>sum+(Number(row.weight) || 0),0);
+  const progressPct=Math.min(100,Math.round(totalWeight*10));
+  const badgeTone=totalWeight===10?"is-ok":totalWeight>10?"is-warn":"is-info";
+  const badgeText=totalWeight===10?"✓ 已分配 10 / 10 分":totalWeight>10?"已超出 "+totalWeight+" / 10 分":"已分配 "+totalWeight+" / 10 分";
+  const rowHtml=rows.map((row,index)=>{
+    const mustPass=isCore && Boolean(row.must_pass);
+    const weightVal=Number(row.weight) || 0;
+    const pct=totalWeight>0 && !mustPass && String(row.text || "").trim()?Math.round(weightVal*100/totalWeight):0;
+    return '<div class="matrix-row'+(mustPass?' is-veto':'')+'" data-matrix-kind="'+kind+'" data-matrix-index="'+index+'">'+
+      '<span class="matrix-idx">'+(index+1)+'</span>'+
+      '<input class="matrix-text" type="text" data-matrix-field="text" placeholder="'+
+        (isCore?'例如：本科及以上、熟悉 LangGraph 框架':'例如：做过 RAG 项目、有大厂 AI 团队背景')+'" value="'+escape(row.text || "")+'">'+
+      (isCore?'<label class="matrix-toggle"><input type="checkbox" data-matrix-field="must_pass"'+(mustPass?' checked':'')+'>'+
+        '<span class="matrix-switch" aria-hidden="true"></span><span>必须满足</span>'+
+        (mustPass?'<em class="matrix-veto-chip">一票否决</em>':'')+'</label>':'')+
+      (mustPass?'<div class="matrix-locked">硬红线（不占权重）</div>':
+        '<div class="matrix-weight-wrap"><input class="matrix-weight" type="number" min="1" max="10" step="1" data-matrix-field="weight" value="'+
+        escape(row.weight ?? 1)+'"><span>分</span><span class="matrix-pct">'+pct+'%</span></div>')+
+      '<button type="button" class="matrix-del" data-matrix-remove="'+kind+':'+index+'" aria-label="删除">×</button>'+
+    '</div>';
+  }).join("");
+  return '<div class="matrix-section" data-matrix-section="'+kind+'">'+
+    '<div class="matrix-head"><div class="matrix-title"><span class="matrix-dot '+(isCore?'is-core':'is-bonus')+'"></span>'+
+      '<strong>'+(isCore?'核心要求':'加分项（优先考虑）')+'</strong>'+
+      (isCore?'<span class="matrix-sub">“必须满足”项为硬红线，不占 10 分权重</span>':'')+
+    '</div><div class="matrix-meter"><div class="matrix-bar"><i class="'+(isCore?'is-core':'is-bonus')+'" style="width:'+progressPct+'%"></i></div>'+
+      '<span class="matrix-badge '+badgeTone+'">'+badgeText+'</span></div></div>'+
+    '<div class="matrix-list">'+rowHtml+'</div>'+
+    '<button type="button" class="matrix-add" data-matrix-add="'+kind+'">+ 添加'+(isCore?'核心要求':'加分项')+'</button>'+
+  '</div>';
+}
+function requirementsEditor(mode) {
+  if(mode==="matrix") {
+    return renderMatrixSection("core")+renderMatrixSection("bonus");
+  }
+  return '<label>核心要求（每行一条，必须满足）<textarea id="core-lines" rows="3" placeholder="例如：本科及以上\n1 年以上电商行业经验">'+
+      escape(state.coreLines)+'</textarea></label>'+
+    '<label>加分项（每行一条，优先考虑）<textarea id="bonus-lines" rows="2" placeholder="例如：会 WorkBuddy 或 Agent\n做过 RAG 项目">'+
+      escape(state.bonusLines)+'</textarea></label>';
+}
 function policyLabel(policy) {
   const mode=policy?.decision_mode || "strict_all";
+  if(mode==="matrix")return "智能矩阵权重（核心最低 "+(policy.min_core_percent ?? 60)+"%，加分补足 "+(policy.min_bonus_percent ?? 80)+"%）";
   if(mode==="strict_core")return "核心要求全部满足就判为符合";
   if(mode==="weighted")return "核心满足 "+(policy.min_core_percent ?? 60)+"%、加分项 "+(policy.min_bonus_count ?? 1)+" 项即可";
   return "所有条件都满足才判为符合";
 }
 function policyHint(mode) {
+  if(mode==="matrix")return "核心全满足直接符合；核心达标但未全满时，加分项达标也可符合；勾选“必须满足”的项若不符则直接淘汰。";
   if(mode==="strict_core")return "核心要求全部满足就通过；加分项只影响排序，不卡通过。";
   if(mode==="weighted")return "核心要求可以差一点，用加分项补：达到下面的门槛就通过。";
   return "核心和加分项都要满足，最严格。";
 }
 function jobPolicyPanel() {
   if(typeof workspace==="undefined" || !state.job)return "";
-  const policy=(workspace.job_policies || {})[state.job] || {decision_mode:"strict_all",min_core_percent:100,min_bonus_count:0};
+  const policy=(workspace.job_policies || {})[state.job] || {decision_mode:"strict_all",min_core_percent:100,min_bonus_count:0,min_bonus_percent:80};
   const mode=policy.decision_mode || "strict_all";
-  const core=policy.min_core_percent ?? 100;
+  const core=policy.min_core_percent ?? (mode==="matrix"?60:100);
   const bonus=policy.min_bonus_count ?? 0;
+  const bonusPct=policy.min_bonus_percent ?? 80;
   return '<details class="job-policy" id="job-policy"><summary>判定规则：'+escape(policyLabel(policy))+'</summary>'+
     '<div class="policy-body">'+
       '<label class="policy-mode">哪些人算符合？<select id="policy-mode">'+
-        [["strict_core","核心要求全部满足（推荐）"],["strict_all","所有条件都满足（最严）"],["weighted","核心差一点，加分项补足"]]
+        [["strict_core","核心要求全部满足（推荐）"],["strict_all","所有条件都满足（最严）"],["weighted","核心差一点，加分项补足"],["matrix","智能矩阵权重（推荐）"]]
           .map(([value,text])=>'<option value="'+value+'"'+(mode===value?' selected':'')+'>'+escape(text)+'</option>').join("")+
       '</select></label>'+
       '<p class="policy-hint" id="policy-hint">'+escape(policyHint(mode))+'</p>'+
       '<div class="policy-weighted"'+(mode==="weighted"?"":" hidden")+' id="policy-weighted">'+
         '<label>核心至少满足 <input id="min-core" type="number" min="0" max="100" value="'+escape(core)+'"> %</label>'+
         '<label>加分项至少 <input id="min-bonus" type="number" min="0" max="20" value="'+escape(bonus)+'"> 项</label>'+
+      '</div>'+
+      '<div class="policy-matrix"'+(mode==="matrix"?"":" hidden")+' id="policy-matrix">'+
+        '<div class="matrix-param"><label>核心最低达标率 <span class="matrix-unit"><input id="matrix-min-core" type="number" min="0" max="100" value="'+escape(mode==="matrix"?core:60)+'">%</span></label><small>低于此比例直接不合适，不再看加分项</small></div>'+
+        '<div class="matrix-param"><label>加分补足达标率 <span class="matrix-unit"><input id="matrix-min-bonus" type="number" min="0" max="100" value="'+escape(bonusPct)+'">%</span></label><small>核心未全满时，加分项需达到此比例</small></div>'+
       '</div>'+
       '<div class="policy-actions"><button type="button" class="button is-primary" data-save-policy>保存规则</button>'+
       '<span id="policy-status" role="status"></span></div>'+
@@ -265,10 +346,7 @@ function tasks() {
     '</p></div><button type="button" class="button" data-sync-task>同步岗位</button></div>'+
     '<form class="form" id="plan"><label>招聘岗位<select id="job" required><option value="">请先选择岗位</option>'+
     options+'</select></label><div id="job-policy-slot">'+jobPolicyPanel()+'</div>'+(jobs.length?'':'<p class="notice">暂无岗位。请先点击「同步岗位」。</p>')+
-    '<label>核心要求（每行一条，必须满足）<textarea id="core-lines" rows="3" placeholder="例如：本科及以上\n1 年以上电商行业经验">'+
-      escape(state.coreLines)+'</textarea></label>'+
-    '<label>加分项（每行一条，优先考虑）<textarea id="bonus-lines" rows="2" placeholder="例如：会 WorkBuddy 或 Agent\n做过 RAG 项目">'+
-      escape(state.bonusLines)+'</textarea></label>'+
+    '<div id="requirements-slot">'+requirementsEditor(activePolicyMode())+'</div>'+
     '<input type="hidden" id="request" value="'+escape(state.request)+'">'+
     '<p class="muted">逐条填写会分别标注「必须满足 / 优先考虑」；暂时无法识别的条件会列在下方参考条件里，不会卡住流程。</p>'+
     '<details class="task-example"><summary>查看填写示例</summary><p>'+escape(example)+'</p>'+
@@ -460,6 +538,8 @@ state.job=typeof restoredTask.job==="string"?restoredTask.job:"";
 state.request=typeof restoredTask.request==="string"?restoredTask.request:"";
 state.coreLines=typeof restoredTask.coreLines==="string"?restoredTask.coreLines:"";
 state.bonusLines=typeof restoredTask.bonusLines==="string"?restoredTask.bonusLines:"";
+state.matrixCore=Array.isArray(restoredTask.matrixCore)?restoredTask.matrixCore:null;
+state.matrixBonus=Array.isArray(restoredTask.matrixBonus)?restoredTask.matrixBonus:null;
 state.previewRun=typeof restoredTask.run==="string"?restoredTask.run:"";
 try{const savedAuto=sessionStorage.getItem("workbench-auto-greet");if(savedAuto!==null)state.autoGreet=savedAuto==="1";}catch{}
 state.bossPageFilters=restoredTask.bossPageFilters && typeof restoredTask.bossPageFilters==="object"?restoredTask.bossPageFilters:{};
@@ -472,7 +552,8 @@ function combinedRequest() {
 }
 function persistTask() {
   try {sessionStorage.setItem(taskStorageKey,JSON.stringify({tab:parseTab,version:parseVersion,job:state.job,
-    request:state.request,coreLines:state.coreLines,bonusLines:state.bonusLines,run:state.previewRun,snapshot:state.plan?.snapshot?.plan_id,bossPageFilters:state.bossPageFilters}));} catch {}
+    request:state.request,coreLines:state.coreLines,bonusLines:state.bonusLines,matrixCore:state.matrixCore,matrixBonus:state.matrixBonus,
+    run:state.previewRun,snapshot:state.plan?.snapshot?.plan_id,bossPageFilters:state.bossPageFilters}));} catch {}
 }
 async function restoreSnapshot() {
   if(!/^[a-f0-9]{32}$/.test(restoredTask.snapshot || ""))return;
@@ -570,10 +651,17 @@ async function parseTask() {
   persistTask();
   updatePlanResult();
   let result;
-  try{result=await api("/api/plan",{method:"POST",headers:planHeaders,
-    body:JSON.stringify({request,job_id:job,tab:parseTab,generation:version,boss_page_filters:state.bossPageFilters,auto_greet:state.autoGreet!==false,force_rule:state.forceRule===true,
+  const isMatrix=activePolicyMode()==="matrix";
+  if(isMatrix)syncMatrixToLines();
+  const bodyPayload={request,job_id:job,tab:parseTab,generation:version,boss_page_filters:state.bossPageFilters,auto_greet:state.autoGreet!==false,force_rule:state.forceRule===true,
     core_lines:String(state.coreLines||"").split("\n").map(item=>item.trim()).filter(Boolean),
-    bonus_lines:String(state.bonusLines||"").split("\n").map(item=>item.trim()).filter(Boolean)}),signal:parseController?.signal});}
+    bonus_lines:String(state.bonusLines||"").split("\n").map(item=>item.trim()).filter(Boolean)};
+  if(isMatrix) {
+    bodyPayload.core_weights=(state.matrixCore || []).filter(item=>String(item.text || "").trim());
+    bodyPayload.bonus_weights=(state.matrixBonus || []).filter(item=>String(item.text || "").trim());
+  }
+  try{result=await api("/api/plan",{method:"POST",headers:planHeaders,
+    body:JSON.stringify(bodyPayload),signal:parseController?.signal});}
   catch(error){result={error:error.message};}
   if(version!==parseVersion || state.job!==job || combinedRequest()!==request)return;
   state.plan=result;
@@ -668,8 +756,11 @@ content.addEventListener("click",async event=>{
   if(!state.job){state.message="请先选择岗位";render();return;}
   const mode=document.querySelector("#policy-mode")?.value || "strict_all";
   const body={job_id:state.job, decision_mode:mode,
-    min_core_percent:Number(document.querySelector("#min-core")?.value ?? 100) || 0,
-    min_bonus_count:Number(document.querySelector("#min-bonus")?.value ?? 0) || 0};
+    min_core_percent:mode==="matrix"
+      ?(Number(document.querySelector("#matrix-min-core")?.value ?? 60) || 0)
+      :(Number(document.querySelector("#min-core")?.value ?? 100) || 0),
+    min_bonus_count:Number(document.querySelector("#min-bonus")?.value ?? 0) || 0,
+    min_bonus_percent:Number(document.querySelector("#matrix-min-bonus")?.value ?? 80) || 0};
   button.disabled=true;
   try {
     await post("/api/job-policy",body);
@@ -686,29 +777,103 @@ content.addEventListener("click",async event=>{
 });
 
 content.addEventListener("input",event=>{
+  const matrixRow=event.target.closest?.("[data-matrix-kind]");
+  if(matrixRow) {
+    ensureMatrixRows();
+    const kind=matrixRow.dataset.matrixKind, index=Number(matrixRow.dataset.matrixIndex);
+    const list=kind==="core"?state.matrixCore:state.matrixBonus;
+    const field=event.target.dataset.matrixField;
+    if(list[index] && field==="text") {
+      list[index].text=event.target.value;
+      syncMatrixToLines();
+      persistTask();
+      scheduleTaskParse(!event.isComposing);
+    } else if(list[index] && field==="weight") {
+      const val=Math.max(0,Math.min(10,Number(event.target.value) || 0));
+      list[index].weight=val;
+      const slot=document.querySelector("#requirements-slot");
+      if(slot) {
+        const activePos=event.target.selectionStart;
+        slot.innerHTML=requirementsEditor("matrix");
+        const nextInput=slot.querySelector('[data-matrix-kind="'+kind+'"][data-matrix-index="'+index+'"] [data-matrix-field="weight"]');
+        if(nextInput){nextInput.focus();if(activePos!==null)try{nextInput.setSelectionRange(activePos,activePos);}catch{}}
+      }
+      persistTask();
+      scheduleTaskParse(false);
+    }
+    return;
+  }
   if(event.target.id!=="core-lines" && event.target.id!=="bonus-lines")return;
   if(event.target.id==="core-lines")state.coreLines=event.target.value;
   else state.bonusLines=event.target.value;
+  state.matrixCore=null;
+  state.matrixBonus=null;
   state.rewriteCount=0;
   persistTask();
   scheduleTaskParse(!event.isComposing);
 });
 
 content.addEventListener("change",event=>{
+  const matrixRow=event.target.closest?.("[data-matrix-kind]");
+  if(matrixRow && event.target.dataset.matrixField==="must_pass") {
+    ensureMatrixRows();
+    const index=Number(matrixRow.dataset.matrixIndex);
+    if(state.matrixCore[index]) {
+      state.matrixCore[index].must_pass=Boolean(event.target.checked);
+      const slot=document.querySelector("#requirements-slot");
+      if(slot)slot.innerHTML=requirementsEditor("matrix");
+      persistTask();
+      scheduleTaskParse(true);
+    }
+    return;
+  }
   if(event.target.id!=="policy-mode")return;
   const mode=event.target.value;
   const hint=document.querySelector("#policy-hint");
   if(hint)hint.textContent=policyHint(mode);
   const row=document.querySelector("#policy-weighted");
   if(row)row.hidden=mode!=="weighted";
+  const matrixPanel=document.querySelector("#policy-matrix");
+  if(matrixPanel)matrixPanel.hidden=mode!=="matrix";
   if(mode==="weighted") {
     const core=document.querySelector("#min-core"), bonus=document.querySelector("#min-bonus");
     if(core && Number(core.value)===100)core.value="60";
     if(bonus && Number(bonus.value)===0)bonus.value="1";
   }
+  const slot=document.querySelector("#requirements-slot");
+  if(slot) {
+    if(mode==="matrix")ensureMatrixRows();
+    else syncMatrixToLines();
+    slot.innerHTML=requirementsEditor(mode);
+  }
 });
 
 content.addEventListener("click",event=>{
+  const addBtn=event.target.closest("[data-matrix-add]");
+  if(addBtn) {
+    ensureMatrixRows();
+    const kind=addBtn.dataset.matrixAdd;
+    if(kind==="core")state.matrixCore.push({text:"",must_pass:false,weight:2});
+    else state.matrixBonus.push({text:"",weight:2});
+    const slot=document.querySelector("#requirements-slot");
+    if(slot)slot.innerHTML=requirementsEditor("matrix");
+    persistTask();
+    return;
+  }
+  const delBtn=event.target.closest("[data-matrix-remove]");
+  if(delBtn) {
+    ensureMatrixRows();
+    const [kind,rawIdx]=delBtn.dataset.matrixRemove.split(":");
+    const list=kind==="core"?state.matrixCore:state.matrixBonus;
+    list.splice(Number(rawIdx),1);
+    if(!list.length)list.push(kind==="core"?{text:"",must_pass:false,weight:5}:{text:"",weight:5});
+    syncMatrixToLines();
+    const slot=document.querySelector("#requirements-slot");
+    if(slot)slot.innerHTML=requirementsEditor("matrix");
+    persistTask();
+    scheduleTaskParse(true);
+    return;
+  }
   if(event.target.closest("[data-rewrite-refs]")) {
     state.rewriteCount=0;
     state.rewriteNote="";
