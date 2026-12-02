@@ -267,7 +267,7 @@ function renderMatrixSection(kind) {
         '<span class="matrix-switch" aria-hidden="true"></span><span>必须满足</span>'+
         (mustPass?'<em class="matrix-veto-chip">一票否决</em>':'')+'</label>':'')+
       (mustPass?'<div class="matrix-locked">硬红线（不占权重）</div>':
-        '<div class="matrix-weight-wrap"><input class="matrix-weight" type="number" min="1" max="10" step="1" data-matrix-field="weight" value="'+
+        '<div class="matrix-weight-wrap"><input class="matrix-weight" type="number" min="0" max="10" step="1" data-matrix-field="weight" value="'+
         escape(row.weight ?? 1)+'"><span>分</span><span class="matrix-pct">'+pct+'%</span></div>')+
       '<button type="button" class="matrix-del" data-matrix-remove="'+kind+':'+index+'" aria-label="删除">×</button>'+
     '</div>';
@@ -281,6 +281,36 @@ function renderMatrixSection(kind) {
     '<div class="matrix-list">'+rowHtml+'</div>'+
     '<button type="button" class="matrix-add" data-matrix-add="'+kind+'">+ 添加'+(isCore?'核心要求':'加分项')+'</button>'+
   '</div>';
+}
+// 局部刷新指定矩阵分组的总分进度条、徽章与各行占比，避免重建输入框导致光标丢失
+function refreshMatrixMetrics(kind) {
+  // 定位当前分组对应的容器节点
+  const section=document.querySelector('[data-matrix-section="'+kind+'"]');
+  if(!section)return;
+  // 读取当前分组的数据行并计算有效项总权重
+  const isCore=kind==="core";
+  const rows=isCore?state.matrixCore:state.matrixBonus;
+  const weightedRows=rows.filter(row=>String(row.text || "").trim() && !(isCore && row.must_pass));
+  const totalWeight=weightedRows.reduce((sum,row)=>sum+(Number(row.weight) || 0),0);
+  // 计算进度条宽度与总分状态文案
+  const progressPct=Math.min(100,Math.round(totalWeight*10));
+  const badgeTone=totalWeight===10?"is-ok":totalWeight>10?"is-warn":"is-info";
+  const badgeText=totalWeight===10?"✓ 已分配 10 / 10 分":totalWeight>10?"已超出 "+totalWeight+" / 10 分":"已分配 "+totalWeight+" / 10 分";
+  // 更新顶部进度条宽度
+  const bar=section.querySelector(".matrix-bar i");
+  if(bar)bar.style.width=progressPct+"%";
+  // 更新总分状态徽章的样式与文本
+  const badge=section.querySelector(".matrix-badge");
+  if(badge){badge.className="matrix-badge "+badgeTone;badge.textContent=badgeText;}
+  // 逐行更新每条条件的权重占比百分比
+  rows.forEach((row,index)=>{
+    const pctEl=section.querySelector('[data-matrix-kind="'+kind+'"][data-matrix-index="'+index+'"] .matrix-pct');
+    if(!pctEl)return;
+    const mustPass=isCore && Boolean(row.must_pass);
+    const weightVal=Number(row.weight) || 0;
+    const pct=totalWeight>0 && !mustPass && String(row.text || "").trim()?Math.round(weightVal*100/totalWeight):0;
+    pctEl.textContent=pct+"%";
+  });
 }
 function requirementsEditor(mode) {
   if(mode==="matrix") {
@@ -786,18 +816,22 @@ content.addEventListener("input",event=>{
     if(list[index] && field==="text") {
       list[index].text=event.target.value;
       syncMatrixToLines();
+      // 文本从空变非空或清空时同步刷新总分与占比
+      refreshMatrixMetrics(kind);
       persistTask();
       scheduleTaskParse(!event.isComposing);
     } else if(list[index] && field==="weight") {
-      const val=Math.max(0,Math.min(10,Number(event.target.value) || 0));
-      list[index].weight=val;
-      const slot=document.querySelector("#requirements-slot");
-      if(slot) {
-        const activePos=event.target.selectionStart;
-        slot.innerHTML=requirementsEditor("matrix");
-        const nextInput=slot.querySelector('[data-matrix-kind="'+kind+'"][data-matrix-index="'+index+'"] [data-matrix-field="weight"]');
-        if(nextInput){nextInput.focus();if(activePos!==null)try{nextInput.setSelectionRange(activePos,activePos);}catch{}}
+      // 输入过程中不改写输入框文本、不重建 DOM，仅同步状态并局部刷新统计
+      const rawText=event.target.value.trim();
+      if(rawText==="") {
+        list[index].weight=0;
+      } else {
+        const parsed=Number(rawText);
+        if(Number.isFinite(parsed)) {
+          list[index].weight=Math.max(0,Math.min(10,Math.round(parsed)));
+        }
       }
+      refreshMatrixMetrics(kind);
       persistTask();
       scheduleTaskParse(false);
     }
@@ -824,6 +858,21 @@ content.addEventListener("change",event=>{
       if(slot)slot.innerHTML=requirementsEditor("matrix");
       persistTask();
       scheduleTaskParse(true);
+    }
+    return;
+  }
+  if(matrixRow && event.target.dataset.matrixField==="weight") {
+    // 失焦或提交修改时将权重归一化为 0~10 的整数并回写输入框
+    ensureMatrixRows();
+    const kind=matrixRow.dataset.matrixKind, index=Number(matrixRow.dataset.matrixIndex);
+    const list=kind==="core"?state.matrixCore:state.matrixBonus;
+    if(list[index]) {
+      const val=Math.max(0,Math.min(10,Math.round(Number(event.target.value) || 0)));
+      list[index].weight=val;
+      event.target.value=String(val);
+      refreshMatrixMetrics(kind);
+      persistTask();
+      scheduleTaskParse(false);
     }
     return;
   }
