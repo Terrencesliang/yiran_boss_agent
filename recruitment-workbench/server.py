@@ -29,6 +29,7 @@ from boss_agent.task_snapshot import anchors_complete, public_snapshot
 from boss_agent.task_schema import BOSS_PAGE_FILTERS, validate_boss_page_filters
 from boss_agent.boss_major_filters import BOSS_MAJOR_GROUPS, BOSS_MAJOR_SHORTCUTS
 from integration import Workbench
+from matrix_weights import apply_matrix_weights
 from reviews import BlindStudy, ReviewAccessError, ReviewConflict
 
 
@@ -296,7 +297,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
             # 仅在智能矩阵权重模式下，将前端逐行配置的必须满足标记与 10 分制权重回写到解析条件
             if task.decision_mode == "matrix":
-                task = _apply_matrix_weights(task, payload.get("core_weights"), payload.get("bonus_weights"))
+                task = apply_matrix_weights(task, payload.get("core_weights"), payload.get("bonus_weights"))
             task = load_preview_task(task.to_dict())
             plan = plan_recruitment_task(task, preview_only=True)
             result = {"task": task.to_dict(), "plan": plan, "parsing_metadata": parsed.metadata}
@@ -340,43 +341,6 @@ class Handler(BaseHTTPRequestHandler):
             plan["status"] = "needs_clarification"
         return {"snapshot": public_snapshot(row), "task": row["task"],
                 "parsing_metadata": row["metadata"], "plan": plan}
-
-
-def _apply_condition_meta(condition, weight: int, must_pass: bool):
-    """递归将权重与必须满足标记写回叶子条件。"""
-    if hasattr(condition, "conditions"):
-        return replace(condition, conditions=[_apply_condition_meta(child, weight, must_pass) for child in condition.conditions])
-    return replace(condition, weight=weight, must_pass=must_pass)
-
-
-def _apply_matrix_weights(task, core_weights, bonus_weights):
-    """将智能矩阵权重表单中的逐行权重与必选标记绑定到任务条件上。"""
-    def bind(conditions, items, *, allow_must: bool):
-        if not isinstance(items, list) or not items:
-            return conditions
-        valid_items = [item for item in items if isinstance(item, dict) and str(item.get("text") or "").strip()]
-        if not valid_items:
-            return conditions
-        updated = []
-        for index, cond in enumerate(conditions):
-            source = getattr(cond, "source", "") or ""
-            matched = next((item for item in valid_items if source and str(item["text"]).strip() in source), None)
-            if matched is None and index < len(valid_items):
-                matched = valid_items[index]
-            if matched is None:
-                updated.append(cond)
-                continue
-            must_pass = bool(matched.get("must_pass")) if allow_must else False
-            raw_weight = matched.get("weight", 1)
-            weight = int(raw_weight) if isinstance(raw_weight, (int, float)) and int(raw_weight) >= 1 else 1
-            updated.append(_apply_condition_meta(cond, 1 if must_pass else weight, must_pass))
-        return updated
-
-    return replace(
-        task,
-        hard_filters=bind(task.hard_filters, core_weights, allow_must=True),
-        soft_preferences=bind(task.soft_preferences, bonus_weights, allow_must=False),
-    )
 
 
 if __name__ == "__main__":

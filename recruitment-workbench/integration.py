@@ -34,6 +34,7 @@ from boss_agent.scoring import score_conversation
 from boss_agent.task_parser import parse_recruitment_task
 from boss_agent.task_schema import Criterion, iter_criteria
 from boss_agent.task_snapshot import TaskSnapshots, digest
+from matrix_weights import apply_matrix_weights
 from reviews import ReviewStore
 
 
@@ -674,9 +675,36 @@ class Workbench:
             prompt,
             json.dumps(payload, ensure_ascii=False), model, timeout=40, disable_deepseek_thinking=True)
 
+    DECISION_MODES = {"strict_all", "strict_core", "weighted", "matrix"}
+
+    @classmethod
+    def greeting_policy_overrides(cls, payload):
+        """新招呼表单里的判定规则；未提交的字段继续沿用岗位默认规则。"""
+        overrides = {}
+        mode = payload.get("decision_mode")
+        if mode is not None:
+            if mode not in cls.DECISION_MODES:
+                raise ValueError("判定规则不支持")
+            overrides["decision_mode"] = mode
+        limits = (("min_core_percent", 100, "核心最低达标率需在 0–100 之间"),
+                  ("min_bonus_percent", 100, "加分补足达标率需在 0–100 之间"),
+                  ("min_bonus_count", 20, "加分项最低数量需在 0–20 之间"))
+        for key, upper, message in limits:
+            if key not in payload or payload[key] is None:
+                continue
+            value = payload[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value:
+                raise ValueError(message)
+            if not 0 <= int(value) <= upper:
+                raise ValueError(message)
+            overrides[key] = int(value)
+        return overrides
+
     def new_greeting_task(self, payload):
         core = [line.strip() for line in payload["criteria"].splitlines() if line.strip()]
         bonus = [line.strip() for line in payload.get("preferences", "").splitlines() if line.strip()]
+        if not core:
+            raise ValueError("请至少填写一条核心要求")
         raw = "\n".join([*core, *(f"优先考虑：{line}" for line in bonus)])
         parsed = parse_task_with_metadata(raw, enabled=True, select=True)
         if parsed.metadata["mode"] != "ai":
@@ -690,7 +718,12 @@ class Workbench:
             raise ValueError("存在同名岗位，无法确认使用哪套判定规则")
         policy = self.job_policy(records[0]["job_id"]) if records else {}
         settings = {key: policy[key] for key in ("decision_mode", "min_core_percent", "min_bonus_count", "min_bonus_percent") if key in policy}
+        # 本页表单的判定规则优先于岗位默认规则
+        settings.update(self.greeting_policy_overrides(payload))
         task = replace(self.absorb_unresolved(task, bonus), job=job, **settings)
+        if task.decision_mode == "matrix":
+            # 智能矩阵权重：逐行权重与「必须满足」标记来自本页提交的表单
+            task = apply_matrix_weights(task, payload.get("core_weights"), payload.get("bonus_weights"))
         if task.reference_conditions:
             pending = "、".join(task.reference_conditions)[:240]
             raise ValueError(f"以下条件未能自动判定，请明确后再执行：{pending}")
