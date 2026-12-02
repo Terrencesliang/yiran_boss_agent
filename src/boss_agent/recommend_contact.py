@@ -11,7 +11,7 @@ from boss_agent.candidate_adapter import adapt_recommend_candidate
 from boss_agent.chrome_debug import ChromeDebugClient
 from boss_agent.recommend_preview import load_preview_task
 from boss_agent.recommendation import prepare_recruitment_preview, rank_recruitment_preview
-from boss_agent.resume_model import with_recognized_resume
+from boss_agent.resume_model import with_recognized_resume, with_recognized_resume_for_task
 from boss_agent.task_schema import iter_criteria
 
 
@@ -160,8 +160,14 @@ def run_recruitment_contacts(
             or len(set(candidate_ids)) != len(candidate_ids)
             or len(candidate_ids) > (task.target_success_count or 0)):
         raise ValueError("invalid_contact_shortlist")
-    qualified = {row["candidate_id"] for row in report.get("ranked_candidates", [])
-                 if row.get("hard_filter_status") == "PASS" and row.get("capture_status", "complete") == "complete"}
+    # matrix 模式下允许补偿通过（eligibility_status == PASS），其余模式保持原硬过滤通过要求
+    qualified = {
+        row["candidate_id"] for row in report.get("ranked_candidates", [])
+        if row.get("capture_status", "complete") == "complete" and (
+            row.get("hard_filter_status") == "PASS"
+            or (row.get("decision_mode") == "matrix" and row.get("eligibility_status") == "PASS")
+        )
+    }
     allowed = set(report.get("contact_preview", [])) & qualified
     if not set(candidate_ids) <= allowed:
         raise ValueError("shortlist_not_qualified_in_preview")
@@ -216,8 +222,14 @@ def run_recruitment_contacts(
                     candidate = adapt_recommend_candidate(card, opened, detail, job_id=job_id)
                     ranking_input = candidate.to_ranking_input()
                     if resume_model is not None:
-                        resume, findings, _ = with_recognized_resume(candidate.structured_evidence, candidate_id,
-                                                                    resume_model, requirements)
+                        # 实时复验与预览保持一致：matrix 模式下启用两阶段识别
+                        if getattr(task, "decision_mode", "strict_all") == "matrix":
+                            resume, findings, _ = with_recognized_resume_for_task(
+                                candidate.structured_evidence, candidate_id, resume_model, task
+                            )
+                        else:
+                            resume, findings, _ = with_recognized_resume(candidate.structured_evidence, candidate_id,
+                                                                        resume_model, requirements)
                         ranking_input.update(structured_evidence=resume, model_findings=findings)
                     current = rank_recruitment_preview(task, [ranking_input], judge=judge)
                 except ValueError:

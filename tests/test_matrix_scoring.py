@@ -7,6 +7,8 @@ import unittest
 
 from boss_agent.recommend_preview import load_preview_task
 from boss_agent.recommendation import evaluate_matrix_scoring, rank_recruitment_preview
+from boss_agent.resume_model import recognize_resume, requirement_key, with_recognized_resume_for_task
+from boss_agent.rule_engine import extract_resume_evidence
 from boss_agent.task_schema import Criterion, RecruitmentTask
 
 
@@ -175,6 +177,102 @@ class TestMatrixScoring(unittest.TestCase):
         self.assertEqual(rejected_ids, ["cand_broken"])
         self.assertTrue(report["rejected_candidates"][0]["core_circuit_broken"])
         self.assertNotIn("cand_broken", bonus_called_for)
+
+    def test_recognize_resume_accepts_partial_with_verified_evidence(self) -> None:
+        # 验证 recognize_resume 接受 PARTIAL 并核验原文引用
+        rule = Criterion("skill_sql", "verify", "熟悉SQL调优", "核心SQL")
+        sources = {"ocr_text": "参与过基础MySQL查询编写与报表统计"}
+
+        def fake_model(payload):
+            return json.dumps({
+                "education": [],
+                "work": [],
+                "decisions": [{
+                    "id": 0,
+                    "status": "PARTIAL",
+                    "reason": "具备基础SQL能力，但缺少调优经验",
+                    "evidence": [{"source": "ocr_text", "quote": "参与过基础MySQL查询编写"}],
+                }],
+            }, ensure_ascii=False)
+
+        _, _, decisions, status = recognize_resume(sources, fake_model, [rule])
+        self.assertEqual(status, "completed")
+        finding = decisions[requirement_key(rule)]
+        self.assertEqual(finding.status, "PARTIAL")
+        self.assertEqual(len(finding.evidence), 1)
+        self.assertEqual(finding.evidence[0].quote, "参与过基础MySQL查询编写")
+
+    def test_staged_recognition_skips_bonus_model_call_on_circuit_break(self) -> None:
+        # 构造矩阵任务：2 项核心 + 1 项高权加分
+        core_py = Criterion("skill_python", "verify", "熟悉Python", "核心Python")
+        core_sql = Criterion("skill_sql", "verify", "熟悉SQL", "核心SQL")
+        bonus_k8s = Criterion("bonus_k8s", "verify", "熟悉K8s", "加分K8s", weight=3)
+        task = RecruitmentTask(
+            job="后端工程师",
+            hard_filters=[core_py, core_sql],
+            soft_preferences=[bonus_k8s],
+            max_checks=5,
+            target_success_count=2,
+            action="screen",
+            decision_mode="matrix",
+            min_core_percent=60,
+            min_bonus_percent=80,
+        )
+
+        # 场景 1：核心仅 50%（PASS + FAIL）确定熔断，模型只应被调用 1 次且不含加分项
+        broken_calls: list[list[str]] = []
+
+        def broken_model(payload):
+            fields = [item["field"] for item in payload["requirements"]]
+            broken_calls.append(fields)
+            decisions = []
+            for item in payload["requirements"]:
+                st = "PASS" if item["field"] == "skill_python" else "FAIL"
+                decisions.append({
+                    "id": item["id"],
+                    "status": st,
+                    "reason": "核验原文",
+                    "evidence": [{"source": "ocr_text", "quote": "三年Python开发，未接触数据库"}],
+                })
+            return json.dumps({"education": [], "work": [], "decisions": decisions}, ensure_ascii=False)
+
+        broken_sources = {"ocr_text": "三年Python开发，未接触数据库"}
+        broken_resume = extract_resume_evidence(broken_sources, candidate_id="c_broken")
+        _, broken_findings, status = with_recognized_resume_for_task(broken_resume, "c_broken", broken_model, task)
+        self.assertEqual(status, "completed")
+        self.assertEqual(broken_calls, [["skill_python", "skill_sql"]])
+        self.assertNotIn(requirement_key(bonus_k8s), broken_findings)
+
+        # 场景 2：核心 75%（PASS + PARTIAL）未熔断，模型按两阶段调用 2 次并最终 A2 补偿通过
+        passed_calls: list[list[str]] = []
+
+        def passed_model(payload):
+            fields = [item["field"] for item in payload["requirements"]]
+            passed_calls.append(fields)
+            status_map = {"skill_python": "PASS", "skill_sql": "PARTIAL", "bonus_k8s": "PASS"}
+            decisions = [{
+                "id": item["id"],
+                "status": status_map[item["field"]],
+                "reason": "核验原文",
+                "evidence": [{"source": "ocr_text", "quote": "熟悉Python与基础SQL，有K8s生产经验"}],
+            } for item in payload["requirements"]]
+            return json.dumps({"education": [], "work": [], "decisions": decisions}, ensure_ascii=False)
+
+        passed_sources = {"ocr_text": "熟悉Python与基础SQL，有K8s生产经验"}
+        passed_resume = extract_resume_evidence(passed_sources, candidate_id="c_pass")
+        updated_resume, passed_findings, status = with_recognized_resume_for_task(passed_resume, "c_pass", passed_model, task)
+        self.assertEqual(status, "completed")
+        self.assertEqual(passed_calls, [["skill_python", "skill_sql"], ["bonus_k8s"]])
+        report = rank_recruitment_preview(task, [{
+            "candidate_id": "c_pass",
+            "sources": passed_sources,
+            "capture_status": "complete",
+            "structured_evidence": updated_resume,
+            "model_findings": passed_findings,
+        }])
+        self.assertEqual(len(report["ranked_candidates"]), 1)
+        self.assertEqual(report["ranked_candidates"][0]["match_tier"], "A2")
+        self.assertTrue(75 <= report["ranked_candidates"][0]["match_percent"] <= 79)
 
 
 if __name__ == "__main__":

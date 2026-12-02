@@ -15,7 +15,7 @@ from boss_agent.chrome_debug import ChromeDebugClient
 from boss_agent.job_profile import JobProfile, load_condition
 from boss_agent.recommendation import _scoring_dimensions, prepare_recruitment_preview, rank_recruitment_preview
 from boss_agent.rule_engine import SemanticJudge
-from boss_agent.resume_model import with_recognized_resume
+from boss_agent.resume_model import with_recognized_resume, with_recognized_resume_for_task
 from boss_agent.task_parser import DEGREES
 from boss_agent.task_planner import plan_recruitment_task
 from boss_agent.task_schema import ConditionGroup, Criterion, RecruitmentTask, iter_criteria, validate_boss_page_filters
@@ -247,9 +247,19 @@ def run_recommend_preview(
                     *(item.condition for item in _scoring_dimensions(planned_task, dimensions))]
                     for rule in iter_criteria(condition)] if resume_model is not None else []
 
+    extra_requirements = [
+        rule for item in _scoring_dimensions(planned_task, dimensions) for rule in iter_criteria(item.condition)
+    ] if resume_model is not None else []
+
     def apply_model(candidate):
-        resume, findings, status = with_recognized_resume(candidate["structured_evidence"], candidate["candidate_id"],
-                                                          resume_model, requirements)
+        # matrix 模式下启用两阶段识别，核心熔断时跳过加分项模型调用
+        if getattr(planned_task, "decision_mode", "strict_all") == "matrix":
+            resume, findings, status = with_recognized_resume_for_task(
+                candidate["structured_evidence"], candidate["candidate_id"], resume_model, planned_task, extra_requirements
+            )
+        else:
+            resume, findings, status = with_recognized_resume(candidate["structured_evidence"], candidate["candidate_id"],
+                                                              resume_model, requirements)
         candidate.update(structured_evidence=resume, resume_model_status=status, model_findings=findings)
     if planned_task.job and SENSITIVE.search(planned_task.job):
         raise ValueError("invalid_job")

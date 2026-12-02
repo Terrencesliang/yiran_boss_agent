@@ -13,12 +13,15 @@ def requirement_key(rule):
     return json.dumps(asdict(rule), sort_keys=True, ensure_ascii=False)
 
 
-def recognize_resume(sources, request_model, requirements=()):
+def recognize_resume(sources, request_model, requirements=(), *, allow_partial: bool = False):
     prompt_sources = {key: re.sub(r"(?<!\d)\d{1,3}\s*岁", lambda match: "█"*len(match[0]), value[:16000])
                       for key, value in sources.items()}
     try:
         payload = {"resume": prompt_sources,
                    "requirements": [{"id": index, **asdict(rule)} for index, rule in enumerate(requirements)]}
+        # 仅在智能矩阵权重模式下允许大模型返回 PARTIAL 部分满足状态
+        if allow_partial:
+            payload["allow_partial"] = True
         result = json.loads(request_model(payload))
         education, work = result["education"], result["work"]
         if not isinstance(education, list) or not isinstance(work, list) or len(education) + len(work) > 100:
@@ -98,10 +101,12 @@ def recognize_resume(sources, request_model, requirements=()):
     return list(dict.fromkeys(observations)), list(dict.fromkeys(records)), decisions, "completed"
 
 
-def with_recognized_resume(resume, candidate_id, request_model, requirements=()):
+def with_recognized_resume(resume, candidate_id, request_model, requirements=(), *, allow_partial: bool = False):
     from boss_agent.rule_engine import extract_resume_evidence
 
-    observations, work, decisions, status = recognize_resume(resume.sources, request_model, requirements)
+    observations, work, decisions, status = recognize_resume(
+        resume.sources, request_model, requirements, allow_partial=allow_partial
+    )
     # Reuse the existing source-bound fact conversion and discard heuristic education and HR claims.
     converted = extract_resume_evidence(resume.sources, as_of=resume.as_of, candidate_id=candidate_id,
                                         capture_status=resume.capture_status, education_observations=observations)
@@ -110,3 +115,60 @@ def with_recognized_resume(resume, candidate_id, request_model, requirements=())
     facts.update({field: values for field, values in converted.facts.items() if field in EDUCATION_FIELDS | {"school"}})
     other = [item for item in resume.observations if item.field not in EDUCATION_FIELDS | {"graduate_status"}]
     return replace(resume, facts=facts, observations=tuple(other+observations), work_records=work), decisions, status
+
+
+def _dedupe_requirements(requirements):
+    # 按条件键去重并保留原始顺序，避免重复让大模型评估同一叶子条件
+    seen = set()
+    ordered = []
+    for rule in requirements:
+        key = requirement_key(rule)
+        if key not in seen:
+            seen.add(key)
+            ordered.append(rule)
+    return ordered
+
+
+def with_recognized_resume_for_task(resume, candidate_id, request_model, task, extra_requirements=()):
+    """按任务模式执行 AI 简历识别；matrix 模式下先评核心项，核心确定熔断时跳过加分项调用。"""
+    from boss_agent.recommendation import _status_score
+    from boss_agent.rule_engine import evaluate_condition
+    from boss_agent.task_schema import iter_criteria
+
+    core_reqs = _dedupe_requirements(rule for condition in task.hard_filters for rule in iter_criteria(condition))
+    core_keys = {requirement_key(rule) for rule in core_reqs}
+    bonus_reqs = _dedupe_requirements(
+        rule for rule in (
+            *(leaf for condition in task.soft_preferences for leaf in iter_criteria(condition)),
+            *extra_requirements,
+        )
+        if requirement_key(rule) not in core_keys
+    )
+
+    # 非 matrix 模式或无独立加分项时，保持单次模型调用；仅 matrix 模式允许 PARTIAL
+    is_matrix = getattr(task, "decision_mode", "strict_all") == "matrix"
+    if not is_matrix or not task.hard_filters or not bonus_reqs:
+        return with_recognized_resume(resume, candidate_id, request_model, [*core_reqs, *bonus_reqs],
+                                      allow_partial=is_matrix)
+
+    # 阶段 1：先识别核心条件，若模型失败直接返回
+    updated_resume, core_findings, core_status = with_recognized_resume(
+        resume, candidate_id, request_model, core_reqs, allow_partial=True
+    )
+    if core_status != "completed":
+        return updated_resume, core_findings, core_status
+
+    # 计算核心项最大可能满足率，确定低于熔断线时直接跳过加分项模型调用
+    evaluated_core = [evaluate_condition(rule, updated_resume, model_findings=core_findings) for rule in task.hard_filters]
+    core_max_earned = sum(1.0 if item.status == "UNKNOWN" else _status_score(item.status) for item in evaluated_core)
+    core_max_ratio = core_max_earned / len(evaluated_core)
+    if core_max_ratio < getattr(task, "min_core_percent", 60) / 100.0:
+        return updated_resume, core_findings, core_status
+
+    # 阶段 2：核心未熔断，再请求大模型评估加分项并合并判定结果
+    _, _, bonus_findings, bonus_status = recognize_resume(
+        updated_resume.sources, request_model, bonus_reqs, allow_partial=True
+    )
+    if bonus_status != "completed":
+        return updated_resume, core_findings, bonus_status
+    return updated_resume, {**core_findings, **bonus_findings}, "completed"
