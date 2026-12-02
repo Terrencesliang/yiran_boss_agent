@@ -212,9 +212,9 @@ function greetingMatrixStore() {
   const draft=workspace.newGreetingDraft||{};
   const core=(draft.criteria||"").split("\n").map(line=>line.trim()).filter(Boolean);
   const bonus=(draft.preferences||"").split("\n").map(line=>line.trim()).filter(Boolean);
-  const share=count=>Math.max(1,Math.min(10,Math.round(10/Math.max(1,count))));
+  const share=count=>count>0?Math.max(1,Math.min(10,Math.round(10/count))):5;
   return workspace.greetingMatrix={
-    core:(core.length?core:[""]).map(text=>({text,weight:share(core.length||1),must_pass:false})),
+    core:(core.length?core:[""]).map(text=>({text,weight:share(core.length),must_pass:false})),
     bonus:bonus.map(text=>({text,weight:5}))
   };
 }
