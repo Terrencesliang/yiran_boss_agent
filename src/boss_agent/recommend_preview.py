@@ -45,10 +45,16 @@ def load_preview_task(payload: object) -> RecruitmentTask:
     reference = data.get("reference_conditions", [])
     if type(reference) is not list or any(type(item) is not str or not item.strip() for item in reference):
         raise ValueError("invalid_reference_conditions")
-    if data.get("decision_mode", "strict_all") not in ("strict_all", "strict_core", "weighted"):
+    # 允许 strict_all / strict_core / weighted / matrix 四种判定模式
+    if data.get("decision_mode", "strict_all") not in ("strict_all", "strict_core", "weighted", "matrix"):
         raise ValueError("invalid_decision_mode")
-    for field, low, high in (("min_core_percent", 0, 100), ("min_bonus_count", 0, 50)):
-        value = data.get(field, 0)
+    # 校验核心最低占比、加分最少条数与矩阵强加分占比阈值
+    for field, low, high, default in (
+        ("min_core_percent", 0, 100, 0),
+        ("min_bonus_count", 0, 50, 0),
+        ("min_bonus_percent", 0, 100, 80),
+    ):
+        value = data.get(field, default)
         if type(value) is not int or not low <= value <= high:
             raise ValueError(f"invalid_{field}")
     for field in ("max_checks", "target_success_count"):

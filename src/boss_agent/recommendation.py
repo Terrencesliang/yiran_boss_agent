@@ -280,6 +280,163 @@ def _finding_has_source_support(finding, sources: dict[str, str]) -> bool:
     )
 
 
+def _status_score(status: str) -> float:
+    # 将单项四态评估结果映射为数值得分：完全满足 1.0、部分满足 0.5、其余 0.0
+    if status == "PASS":
+        return 1.0
+    if status == "PARTIAL":
+        return 0.5
+    return 0.0
+
+
+def _condition_weight(condition) -> int:
+    # 提取顶层条件权重，组合条件取子条件中的最大权重，默认为 1
+    weights = [getattr(rule, "weight", 1) for rule in iter_criteria(condition)]
+    return max(weights) if weights else 1
+
+
+def evaluate_matrix_scoring(
+    core_statuses: list[str],
+    bonus_items: list[tuple[str, int]],
+    min_core_percent: int = 60,
+    min_bonus_percent: int = 80,
+) -> dict[str, Any]:
+    """按矩阵分档与核心熔断规则计算三态结论、档位及前端匹配度百分比。"""
+    # 将百分比配置归一化到 0~1 区间
+    c_min = min_core_percent / 100.0
+    b_high = min_bonus_percent / 100.0
+
+    # 计算核心项当前确认满足率与补齐未知证据后的最大可能满足率
+    core_total = len(core_statuses)
+    if core_total > 0:
+        core_earned = sum(_status_score(item) for item in core_statuses)
+        core_max_earned = sum(1.0 if item == "UNKNOWN" else _status_score(item) for item in core_statuses)
+        core_ratio = core_earned / core_total
+        core_max_ratio = core_max_earned / core_total
+    else:
+        core_ratio = 1.0
+        core_max_ratio = 1.0
+
+    # 核心最大可能满足率仍低于熔断线时，直接熔断不看加分项
+    if core_max_ratio < c_min:
+        percent = min(45, round(45 * core_ratio / c_min)) if c_min > 0 else 0
+        return {
+            "verdict": "FAIL",
+            "match_tier": "C",
+            "match_percent": percent,
+            "core_ratio": round(core_ratio, 4),
+            "bonus_ratio": None,
+            "core_circuit_broken": True,
+        }
+
+    # 统计加分项总权重，为 0 时进入无加分项动态归一化分支
+    bonus_total_weight = sum(weight for _, weight in bonus_items)
+    if bonus_total_weight == 0:
+        # 无加分项岗位：核心全满直接给 100%
+        if core_ratio >= 1.0:
+            return {
+                "verdict": "PASS",
+                "match_tier": "S",
+                "match_percent": 100,
+                "core_ratio": round(core_ratio, 4),
+                "bonus_ratio": None,
+                "core_circuit_broken": False,
+            }
+        # 无加分项且核心基本满足：不直接熔断，归为待定复核并映射到 60%~74%
+        if core_ratio >= c_min:
+            span = 1.0 - c_min
+            percent = min(74, round(60 + 14 * (core_ratio - c_min) / span)) if span > 0 else 74
+            return {
+                "verdict": "UNKNOWN",
+                "match_tier": "B",
+                "match_percent": percent,
+                "core_ratio": round(core_ratio, 4),
+                "bonus_ratio": None,
+                "core_circuit_broken": False,
+            }
+        # 核心暂低于熔断线但存在 UNKNOWN 证据缺口，待补充核实
+        percent = min(45, round(45 * core_ratio / c_min)) if c_min > 0 else 0
+        return {
+            "verdict": "UNKNOWN",
+            "match_tier": "C",
+            "match_percent": percent,
+            "core_ratio": round(core_ratio, 4),
+            "bonus_ratio": None,
+            "core_circuit_broken": False,
+        }
+
+    # 有加分项模式：按条目权重计算加分当前命中率与最大可能命中率
+    bonus_earned_weight = sum(weight * _status_score(status) for status, weight in bonus_items)
+    bonus_max_weight = sum(weight * (1.0 if status == "UNKNOWN" else _status_score(status)) for status, weight in bonus_items)
+    bonus_ratio = bonus_earned_weight / bonus_total_weight
+    bonus_max_ratio = bonus_max_weight / bonus_total_weight
+
+    # 核心当前低于熔断线但补齐 UNKNOWN 后可能达标，先归入待定
+    if core_ratio < c_min:
+        percent = min(45, round(45 * core_ratio / c_min)) if c_min > 0 else 0
+        return {
+            "verdict": "UNKNOWN",
+            "match_tier": "C",
+            "match_percent": percent,
+            "core_ratio": round(core_ratio, 4),
+            "bonus_ratio": round(bonus_ratio, 4),
+            "core_circuit_broken": False,
+        }
+
+    # S 档：核心全满 + 强加分，映射到 90%~100%
+    if core_ratio >= 1.0 and bonus_ratio >= b_high:
+        b_span = 1.0 - b_high
+        percent = 100 if b_span <= 0 else min(100, round(90 + 10 * (bonus_ratio - b_high) / b_span))
+        return {
+            "verdict": "PASS",
+            "match_tier": "S",
+            "match_percent": percent,
+            "core_ratio": round(core_ratio, 4),
+            "bonus_ratio": round(bonus_ratio, 4),
+            "core_circuit_broken": False,
+        }
+
+    # A1 档：核心全满 + 加分一般或无加分，映射到 80%~89%
+    if core_ratio >= 1.0:
+        percent = 80 if b_high <= 0 else min(89, round(80 + 9 * (bonus_ratio / b_high)))
+        return {
+            "verdict": "PASS",
+            "match_tier": "A1",
+            "match_percent": percent,
+            "core_ratio": round(core_ratio, 4),
+            "bonus_ratio": round(bonus_ratio, 4),
+            "core_circuit_broken": False,
+        }
+
+    # A2 档：核心基本满足 + 强加分补偿通过，映射到 75%~79%（略低于 A1 的 80%）
+    if bonus_ratio >= b_high:
+        c_norm = (core_ratio - c_min) / (1.0 - c_min) if c_min < 1.0 else 1.0
+        b_norm = (bonus_ratio - b_high) / (1.0 - b_high) if b_high < 1.0 else 1.0
+        percent = min(79, round(75 + 4 * (0.7 * c_norm + 0.3 * b_norm)))
+        return {
+            "verdict": "PASS",
+            "match_tier": "A2",
+            "match_percent": percent,
+            "core_ratio": round(core_ratio, 4),
+            "bonus_ratio": round(bonus_ratio, 4),
+            "core_circuit_broken": False,
+        }
+
+    # B 档：核心基本满足但加分不够，映射到 50%~69%；若补齐未知证据仍可能达标则判 UNKNOWN
+    c_norm = (core_ratio - c_min) / (1.0 - c_min) if c_min < 1.0 else 0.0
+    b_norm = (bonus_ratio / b_high) if b_high > 0 else 0.0
+    percent = min(69, round(50 + 19 * (0.6 * c_norm + 0.4 * b_norm)))
+    verdict = "UNKNOWN" if (core_max_ratio >= 1.0 or bonus_max_ratio >= b_high) else "FAIL"
+    return {
+        "verdict": verdict,
+        "match_tier": "B",
+        "match_percent": percent,
+        "core_ratio": round(core_ratio, 4),
+        "bonus_ratio": round(bonus_ratio, 4),
+        "core_circuit_broken": False,
+    }
+
+
 def decide_verdict(mode: str, core_pass: int, core_unknown: int, core_total: int,
                    bonus_pass: int, bonus_unknown: int, bonus_total: int,
                    min_core: int, min_bonus: int) -> str:
@@ -349,18 +506,42 @@ def rank_recruitment_preview(
             resume = scope_education_evidence(resume, task.hard_filters)
         findings = [evaluate_condition(rule, resume, judge, model_findings=model_findings) for rule in task.hard_filters]
         status = combine_status("AND", [finding.status for finding in findings])
-        preferences = [evaluate_condition(rule, resume, judge, model_findings=model_findings)
-                       for rule in task.soft_preferences]
         mode = getattr(task, "decision_mode", "strict_all")
-        min_core = getattr(task, "min_core_percent", 100)
+        min_core = getattr(task, "min_core_percent", 60 if mode == "matrix" else 100)
         min_bonus = getattr(task, "min_bonus_count", 0)
+        min_bonus_percent = getattr(task, "min_bonus_percent", 80)
+
+        # 矩阵模式下先判定核心是否确定熔断，熔断时直接跳过加分项评估
+        core_statuses = [item.status for item in findings]
+        core_total = len(findings)
+        matrix_result: dict[str, Any] | None = None
+        if mode == "matrix":
+            core_max_ratio = (
+                sum(1.0 if item == "UNKNOWN" else _status_score(item) for item in core_statuses) / core_total
+                if core_total > 0 else 1.0
+            )
+            if core_max_ratio < min_core / 100.0:
+                preferences = []
+            else:
+                preferences = [evaluate_condition(rule, resume, judge, model_findings=model_findings)
+                               for rule in task.soft_preferences]
+            bonus_items = [
+                (finding.status, _condition_weight(rule))
+                for rule, finding in zip(task.soft_preferences, preferences)
+            ]
+            matrix_result = evaluate_matrix_scoring(core_statuses, bonus_items, min_core, min_bonus_percent)
+        else:
+            preferences = [evaluate_condition(rule, resume, judge, model_findings=model_findings)
+                           for rule in task.soft_preferences]
+
         core_pass = sum(1 for item in findings if item.status == "PASS")
         core_unknown = sum(1 for item in findings if item.status == "UNKNOWN")
-        core_total = len(findings)
         bonus_pass = sum(1 for item in preferences if item.status == "PASS")
         bonus_unknown = sum(1 for item in preferences if item.status == "UNKNOWN")
-        bonus_total = len(preferences)
-        if mode == "strict_all":
+        bonus_total = len(task.soft_preferences)
+        if mode == "matrix":
+            verdict = matrix_result["verdict"]
+        elif mode == "strict_all":
             verdict = combine_status("AND", [status, *[item.status for item in preferences]]) if preferences else status
         else:
             verdict = decide_verdict(mode, core_pass, core_unknown, core_total,
@@ -368,8 +549,15 @@ def rank_recruitment_preview(
         conditions = [*findings, *preferences]
         matched = sum(1 for item in conditions if item.status == "PASS")
         total = len(conditions)
-        match_percent = round(100 * matched / total) if total else 100
-        supported = bool(findings) and all(_finding_has_source_support(item, sources) for item in findings)
+        match_percent = matrix_result["match_percent"] if matrix_result is not None else (
+            round(100 * matched / total) if total else 100
+        )
+        # 矩阵补偿通过允许部分核心未满，仅校验已判定满足/部分满足的核心项具备原文证据
+        if mode == "matrix":
+            positive_core = [item for item in findings if item.status in ("PASS", "PARTIAL")]
+            supported = bool(positive_core) and all(_finding_has_source_support(item, sources) for item in positive_core)
+        else:
+            supported = bool(findings) and all(_finding_has_source_support(item, sources) for item in findings)
         unsupported_pass = verdict == "PASS" and bool(findings) and not supported
         shadow_conditions = []
         for line in getattr(task, "reference_conditions", []) or []:
@@ -385,6 +573,11 @@ def rank_recruitment_preview(
                "decision_mode": mode, "core_pass": core_pass, "core_total": core_total,
                "bonus_pass": bonus_pass, "bonus_total": bonus_total,
                "score": None, "score_breakdown": {}}
+        if matrix_result is not None:
+            row["match_tier"] = matrix_result["match_tier"]
+            row["core_ratio"] = matrix_result["core_ratio"]
+            row["bonus_ratio"] = matrix_result["bonus_ratio"]
+            row["core_circuit_broken"] = matrix_result["core_circuit_broken"]
         if "capture_status" in candidate:
             row["capture_status"] = candidate["capture_status"]
             row["capture_warnings"] = candidate.get("capture_warnings", [])
@@ -417,7 +610,11 @@ def rank_recruitment_preview(
                     "points": round(100 * earned / total_weight, 2),
                     "finding": finding.to_dict(),
                 }
-            row["score"] = round(100 * earned_weight / total_weight, 2) if total_weight else 0
+            # 矩阵模式直接使用区间映射后的 match_percent 作为排序分，确保与前端展示一致
+            if mode == "matrix":
+                row["score"] = float(match_percent)
+            else:
+                row["score"] = round(100 * earned_weight / total_weight, 2) if total_weight else 0
             qualified.append(row)
     qualified.sort(key=lambda row: (-row["score"], row["candidate_id"]))
     return {
@@ -426,6 +623,7 @@ def rank_recruitment_preview(
         "decision_mode": task.decision_mode,
         "min_core_percent": task.min_core_percent,
         "min_bonus_count": task.min_bonus_count,
+        "min_bonus_percent": getattr(task, "min_bonus_percent", 80),
         "template": template,
         "execution_mode": "dry_run",
         "as_of": as_of.isoformat(),

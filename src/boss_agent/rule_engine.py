@@ -20,7 +20,8 @@ from boss_agent.task_validator import is_sensitive
 from boss_agent.work_timeline import HR_DURATION_POLICY, WorkRecord, extract_work_records, measure_hr_days, measure_work_months
 
 
-type Status = Literal["PASS", "FAIL", "UNKNOWN"]
+# 单项评估状态：支持完全满足、部分满足(0.5)、不满足与证据不足
+type Status = Literal["PASS", "PARTIAL", "FAIL", "UNKNOWN"]
 type SemanticJudge = Callable[[Criterion, dict[str, str]], str]
 
 
@@ -359,7 +360,8 @@ def scope_education_evidence(resume: ResumeEvidence, conditions: list[Condition]
 
 def _read_model_finding(raw: str, provided: dict[str, tuple[str, int, str]]) -> tuple[Status, list[Evidence]]:
     data = json.loads(raw)
-    if type(data) is not dict or set(data) != {"status", "evidence"} or data["status"] not in ("PASS", "FAIL", "UNKNOWN"):
+    # 允许大模型输出 PASS / PARTIAL / FAIL / UNKNOWN 四态结果
+    if type(data) is not dict or set(data) != {"status", "evidence"} or data["status"] not in ("PASS", "PARTIAL", "FAIL", "UNKNOWN"):
         raise ValueError("invalid_model_output")
     if type(data["evidence"]) is not list:
         raise ValueError("invalid_model_evidence")
@@ -421,12 +423,27 @@ def _semantic(rule: Criterion, resume: ResumeEvidence, judge: SemanticJudge | No
 
 
 def combine_status(operator: str, statuses: list[Status]) -> Status:
+    # NOT 运算保持 PARTIAL 与 UNKNOWN 不变，仅翻转 PASS 与 FAIL
     if operator == "NOT" and len(statuses) == 1:
-        return {"PASS": "FAIL", "FAIL": "PASS", "UNKNOWN": "UNKNOWN"}[statuses[0]]
+        return {"PASS": "FAIL", "FAIL": "PASS", "PARTIAL": "PARTIAL", "UNKNOWN": "UNKNOWN"}[statuses[0]]
+    # AND 运算按 FAIL > UNKNOWN > PARTIAL > PASS 聚合
     if operator == "AND":
-        return "FAIL" if "FAIL" in statuses else "UNKNOWN" if "UNKNOWN" in statuses else "PASS"
+        if "FAIL" in statuses:
+            return "FAIL"
+        if "UNKNOWN" in statuses:
+            return "UNKNOWN"
+        if "PARTIAL" in statuses:
+            return "PARTIAL"
+        return "PASS"
+    # OR 运算按 PASS > PARTIAL > UNKNOWN > FAIL 聚合
     if operator == "OR":
-        return "PASS" if "PASS" in statuses else "UNKNOWN" if "UNKNOWN" in statuses else "FAIL"
+        if "PASS" in statuses:
+            return "PASS"
+        if "PARTIAL" in statuses:
+            return "PARTIAL"
+        if "UNKNOWN" in statuses:
+            return "UNKNOWN"
+        return "FAIL"
     return "UNKNOWN"
 
 

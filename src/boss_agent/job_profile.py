@@ -49,7 +49,7 @@ def load_condition(value: Any, depth: int = 0) -> Condition:
             raise ValueError("invalid_condition_group")
         return ConditionGroup(operator, [load_condition(child, depth + 1) for child in children])
     required = {"field", "operator", "value", "source"}
-    optional = {"condition_type", "evidence_scope", "capability", "rule_version"}
+    optional = {"condition_type", "evidence_scope", "capability", "rule_version", "weight"}
     if not required <= set(value) or set(value) - required - optional:
         raise ValueError("invalid_condition")
     name, operator, expected, source = (value[key] for key in ("field", "operator", "value", "source"))
@@ -81,11 +81,16 @@ def load_condition(value: Any, depth: int = 0) -> Condition:
         years = expected if type(expected) is list else [expected]
         if operator not in {"equals", "one_of"} or any(type(year) is not int or not 1900 <= year <= 2099 for year in years):
             raise ValueError("invalid_graduation_year")
+    # 校验可选条件权重，仅允许正整数（默认 1，支持低=1 / 中=2 / 高=3）
+    weight = value.get("weight", 1)
+    if type(weight) is not int or weight < 1:
+        raise ValueError("invalid_condition_weight")
     return Criterion(name, operator, expected, source,
                      str(value.get("condition_type") or "structured_field"),
                      str(value.get("evidence_scope") or ""),
                      str(value.get("capability") or "auto"),
-                     str(value.get("rule_version") or "v2"))
+                     str(value.get("rule_version") or "v2"),
+                     weight)
 
 
 def _condition_list(items: Any) -> list[Condition]:

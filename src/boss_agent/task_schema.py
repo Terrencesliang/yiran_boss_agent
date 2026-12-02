@@ -15,11 +15,13 @@ class Criterion:
     operator: Literal["equals", "one_of", "between", "has_any", "gt", "gte", "lte", "verify"]
     value: str | int | list[str] | list[int]
     source: str
-    # 判定协议（可选）：类型、证据范围、能力状态、规则版本；默认值兼容旧任务
+    # 判定协议（可选）：类型、证据范围、能力状态、规则版本、条目权重；默认值兼容旧任务
     condition_type: str = "structured_field"
     evidence_scope: str = ""
     capability: str = "auto"
     rule_version: str = "v2"
+    # 加分项或条件权重，默认 1（支持低=1 / 中=2 / 高=3）
+    weight: int = 1
 
 
 @dataclass(frozen=True)
@@ -103,16 +105,21 @@ class RecruitmentTask:
     dry_run: bool = True
     contact_limit_only: bool = False
     boss_page_filters: dict[str, str] = field(default_factory=dict)
-    # 判定规则：strict_all=全部条件 100%；strict_core=核心全满足；weighted=核心达标 + 加分项补足
+    # 判定规则：strict_all=全部条件 100%；strict_core=核心全满足；weighted=核心达标 + 加分项补足；matrix=矩阵分档与核心熔断补偿
     reference_conditions: list[str] = field(default_factory=list)
     decision_mode: str = "strict_all"
     min_core_percent: int = 100
     min_bonus_count: int = 0
+    # 矩阵模式下的强加分加权占比门槛（百分比，默认 80%）
+    min_bonus_percent: int = 80
 
     def to_dict(self) -> dict:
         result = asdict(self)
         if not self.boss_page_filters:
             result.pop("boss_page_filters")
+        # 非 matrix 模式且为默认值时不写入快照，保持旧任务哈希字节级兼容
+        if self.decision_mode != "matrix" and self.min_bonus_percent == 80:
+            result.pop("min_bonus_percent")
         _strip_condition_defaults(result)
         return result
 
@@ -120,7 +127,7 @@ class RecruitmentTask:
 def _strip_condition_defaults(value) -> None:
     """默认的判定协议字段不写进快照，保持旧任务字节级兼容。"""
     defaults = {"condition_type": "structured_field", "evidence_scope": "", "capability": "auto",
-                "rule_version": "v2"}
+                "rule_version": "v2", "weight": 1}
     if isinstance(value, dict):
         if {"field", "operator", "value", "source"} <= set(value):
             for key, default in defaults.items():
