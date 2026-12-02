@@ -241,6 +241,9 @@ function ensureMatrixRows() {
     const lines=String(state.bonusLines || "").split("\n").map(item=>item.trim()).filter(Boolean);
     state.matrixBonus=lines.length?lines.map(text=>({text,weight:5})):[{text:"",weight:5}];
   }
+  // 兼容旧缓存中可能残留的小于 1 的权重，统一归一化到 1~10
+  state.matrixCore.forEach(row=>{row.weight=Math.max(1,Math.min(10,Math.round(Number(row.weight) || 1)));});
+  state.matrixBonus.forEach(row=>{row.weight=Math.max(1,Math.min(10,Math.round(Number(row.weight) || 1)));});
 }
 function syncMatrixToLines() {
   state.coreLines=(state.matrixCore || []).map(item=>String(item.text || "").trim()).filter(Boolean).join("\n");
@@ -250,7 +253,8 @@ function renderMatrixSection(kind) {
   ensureMatrixRows();
   const isCore=kind==="core";
   const rows=isCore?state.matrixCore:state.matrixBonus;
-  const weightedRows=rows.filter(row=>String(row.text || "").trim() && !(isCore && row.must_pass));
+  // 统计所有非“必须满足”行（含刚新增的空行），实时反映已分配总分
+  const weightedRows=rows.filter(row=>!(isCore && row.must_pass));
   const totalWeight=weightedRows.reduce((sum,row)=>sum+(Number(row.weight) || 0),0);
   const progressPct=Math.min(100,Math.round(totalWeight*10));
   const badgeTone=totalWeight===10?"is-ok":totalWeight>10?"is-warn":"is-info";
@@ -258,7 +262,8 @@ function renderMatrixSection(kind) {
   const rowHtml=rows.map((row,index)=>{
     const mustPass=isCore && Boolean(row.must_pass);
     const weightVal=Number(row.weight) || 0;
-    const pct=totalWeight>0 && !mustPass && String(row.text || "").trim()?Math.round(weightVal*100/totalWeight):0;
+    // 所有非红线行均实时展示当前权重占比
+    const pct=totalWeight>0 && !mustPass?Math.round(weightVal*100/totalWeight):0;
     return '<div class="matrix-row'+(mustPass?' is-veto':'')+'" data-matrix-kind="'+kind+'" data-matrix-index="'+index+'">'+
       '<span class="matrix-idx">'+(index+1)+'</span>'+
       '<input class="matrix-text" type="text" data-matrix-field="text" placeholder="'+
@@ -287,10 +292,10 @@ function refreshMatrixMetrics(kind) {
   // 定位当前分组对应的容器节点
   const section=document.querySelector('[data-matrix-section="'+kind+'"]');
   if(!section)return;
-  // 读取当前分组的数据行并计算有效项总权重
+  // 读取当前分组的数据行并计算所有非红线项的总权重
   const isCore=kind==="core";
   const rows=isCore?state.matrixCore:state.matrixBonus;
-  const weightedRows=rows.filter(row=>String(row.text || "").trim() && !(isCore && row.must_pass));
+  const weightedRows=rows.filter(row=>!(isCore && row.must_pass));
   const totalWeight=weightedRows.reduce((sum,row)=>sum+(Number(row.weight) || 0),0);
   // 计算进度条宽度与总分状态文案
   const progressPct=Math.min(100,Math.round(totalWeight*10));
@@ -308,7 +313,7 @@ function refreshMatrixMetrics(kind) {
     if(!pctEl)return;
     const mustPass=isCore && Boolean(row.must_pass);
     const weightVal=Number(row.weight) || 0;
-    const pct=totalWeight>0 && !mustPass && String(row.text || "").trim()?Math.round(weightVal*100/totalWeight):0;
+    const pct=totalWeight>0 && !mustPass?Math.round(weightVal*100/totalWeight):0;
     pctEl.textContent=pct+"%";
   });
 }
