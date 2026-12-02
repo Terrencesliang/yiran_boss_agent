@@ -131,7 +131,7 @@ def _dedupe_requirements(requirements):
 
 def with_recognized_resume_for_task(resume, candidate_id, request_model, task, extra_requirements=()):
     """按任务模式执行 AI 简历识别；matrix 模式下先评核心项，核心确定熔断时跳过加分项调用。"""
-    from boss_agent.recommendation import _status_score
+    from boss_agent.recommendation import _condition_must_pass, _condition_weight, _status_score
     from boss_agent.rule_engine import evaluate_condition
     from boss_agent.task_schema import iter_criteria
 
@@ -158,10 +158,26 @@ def with_recognized_resume_for_task(resume, candidate_id, request_model, task, e
     if core_status != "completed":
         return updated_resume, core_findings, core_status
 
-    # 计算核心项最大可能满足率，确定低于熔断线时直接跳过加分项模型调用
+    # 先校验必选红线是否失败，再按非必选核心权重计算最大可能满足率，确定熔断时跳过加分项调用
     evaluated_core = [evaluate_condition(rule, updated_resume, model_findings=core_findings) for rule in task.hard_filters]
-    core_max_earned = sum(1.0 if item.status == "UNKNOWN" else _status_score(item.status) for item in evaluated_core)
-    core_max_ratio = core_max_earned / len(evaluated_core)
+    must_failed = any(
+        finding.status in ("FAIL", "PARTIAL")
+        for rule, finding in zip(task.hard_filters, evaluated_core)
+        if _condition_must_pass(rule)
+    )
+    if must_failed:
+        return updated_resume, core_findings, core_status
+    weighted_core = [
+        (finding.status, _condition_weight(rule))
+        for rule, finding in zip(task.hard_filters, evaluated_core)
+        if not _condition_must_pass(rule)
+    ]
+    core_total_weight = sum(weight for _, weight in weighted_core)
+    core_max_ratio = (
+        sum(weight * (1.0 if status == "UNKNOWN" else _status_score(status)) for status, weight in weighted_core)
+        / core_total_weight
+        if core_total_weight > 0 else 1.0
+    )
     if core_max_ratio < getattr(task, "min_core_percent", 60) / 100.0:
         return updated_resume, core_findings, core_status
 

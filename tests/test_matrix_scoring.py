@@ -274,6 +274,92 @@ class TestMatrixScoring(unittest.TestCase):
         self.assertEqual(report["ranked_candidates"][0]["match_tier"], "A2")
         self.assertTrue(75 <= report["ranked_candidates"][0]["match_percent"] <= 79)
 
+    def test_must_pass_veto_and_weighted_core_ratio(self) -> None:
+        # 必选项不满足时，即便非必选核心(6+4=10分)与加分全满，仍一票否决且不看加分
+        vetoed = evaluate_matrix_scoring(
+            [("FAIL", 1, True), ("PASS", 6, False), ("PASS", 4, False)],
+            [("PASS", 5), ("PASS", 5)],
+            min_core_percent=60,
+            min_bonus_percent=80,
+        )
+        self.assertEqual(vetoed["verdict"], "FAIL")
+        self.assertTrue(vetoed["must_pass_failed"])
+        self.assertTrue(vetoed["core_circuit_broken"])
+        self.assertIsNone(vetoed["bonus_ratio"])
+        self.assertTrue(0 <= vetoed["match_percent"] <= 30)
+
+        # 必选项通过且不占核心权重：仅非必选核心 6/10 = 60% 达标 + 加分满 -> A2 补偿通过
+        weighted_pass = evaluate_matrix_scoring(
+            [("PASS", 1, True), ("PASS", 6, False), ("FAIL", 4, False)],
+            [("PASS", 5), ("PASS", 5)],
+            min_core_percent=60,
+            min_bonus_percent=80,
+        )
+        self.assertEqual(weighted_pass["verdict"], "PASS")
+        self.assertEqual(weighted_pass["match_tier"], "A2")
+        self.assertAlmostEqual(weighted_pass["core_ratio"], 0.6)
+
+        # 非必选核心仅命中 4/10 = 40% < 60% -> 熔断（说明必选项未计入核心占比分母）
+        weighted_broken = evaluate_matrix_scoring(
+            [("PASS", 1, True), ("FAIL", 6, False), ("PASS", 4, False)],
+            [("PASS", 5), ("PASS", 5)],
+            min_core_percent=60,
+            min_bonus_percent=80,
+        )
+        self.assertEqual(weighted_broken["verdict"], "FAIL")
+        self.assertTrue(weighted_broken["core_circuit_broken"])
+        self.assertFalse(weighted_broken["must_pass_failed"])
+        self.assertAlmostEqual(weighted_broken["core_ratio"], 0.4)
+
+        # 所有核心项均为必选项且全部 PASS -> 视为核心 100% 满足
+        all_must = evaluate_matrix_scoring(
+            [("PASS", 1, True), ("PASS", 1, True)],
+            [],
+            min_core_percent=60,
+        )
+        self.assertEqual(all_must["verdict"], "PASS")
+        self.assertEqual(all_must["match_tier"], "S")
+        self.assertEqual(all_must["match_percent"], 100)
+
+    def test_staged_recognition_skips_bonus_on_must_pass_failure(self) -> None:
+        # 必选项失败时，两阶段识别应在第 1 阶段直接停止，不调用大模型评加分项
+        must_edu = Criterion("edu", "verify", "本科及以上", "本科", must_pass=True)
+        core_lg = Criterion("langgraph", "verify", "会LangGraph", "LangGraph", weight=6)
+        core_py = Criterion("python", "verify", "Python经验", "Python", weight=4)
+        bonus_rag = Criterion("rag", "verify", "RAG经验", "RAG", weight=10)
+        task = RecruitmentTask(
+            job="AI工程师",
+            hard_filters=[must_edu, core_lg, core_py],
+            soft_preferences=[bonus_rag],
+            max_checks=5,
+            target_success_count=2,
+            action="screen",
+            decision_mode="matrix",
+            min_core_percent=60,
+            min_bonus_percent=80,
+        )
+        self.assertEqual(load_preview_task(task.to_dict()), task)
+
+        calls: list[list[str]] = []
+
+        def fake_model(payload):
+            calls.append([item["field"] for item in payload["requirements"]])
+            status_map = {"edu": "FAIL", "langgraph": "PASS", "python": "PASS"}
+            decisions = [{
+                "id": item["id"],
+                "status": status_map[item["field"]],
+                "reason": "核验原文",
+                "evidence": [{"source": "ocr_text", "quote": "大专学历，精通LangGraph与Python"}],
+            } for item in payload["requirements"]]
+            return json.dumps({"education": [], "work": [], "decisions": decisions}, ensure_ascii=False)
+
+        sources = {"ocr_text": "大专学历，精通LangGraph与Python"}
+        resume = extract_resume_evidence(sources, candidate_id="c_must_fail")
+        _, findings, status = with_recognized_resume_for_task(resume, "c_must_fail", fake_model, task)
+        self.assertEqual(status, "completed")
+        self.assertEqual(calls, [["edu", "langgraph", "python"]])
+        self.assertNotIn(requirement_key(bonus_rag), findings)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,8 +20,10 @@ class Criterion:
     evidence_scope: str = ""
     capability: str = "auto"
     rule_version: str = "v2"
-    # 加分项或条件权重，默认 1（支持低=1 / 中=2 / 高=3）
+    # 加分项或条件权重，默认 1（10 分制权重分）
     weight: int = 1
+    # 矩阵模式下的硬红线标记：为 True 时不参与权重占比计算，不满足则一票否决
+    must_pass: bool = False
 
 
 @dataclass(frozen=True)
@@ -127,7 +129,7 @@ class RecruitmentTask:
 def _strip_condition_defaults(value) -> None:
     """默认的判定协议字段不写进快照，保持旧任务字节级兼容。"""
     defaults = {"condition_type": "structured_field", "evidence_scope": "", "capability": "auto",
-                "rule_version": "v2", "weight": 1}
+                "rule_version": "v2", "weight": 1, "must_pass": False}
     if isinstance(value, dict):
         if {"field", "operator", "value", "source"} <= set(value):
             for key, default in defaults.items():
