@@ -124,6 +124,17 @@ function runProgress(run, offline) {
     (Number.isFinite(progress.greeted)?" · 已打招呼 "+escape(progress.greeted)+" 位":"")+'</span><span>'+
     escape(elapsed)+'</span></div><progress class="run-progress-bar" max="100" value="'+percent+'" aria-label="筛选进度"></progress></div>';
 }
+function friendlyRunError(raw) {
+  const text=String(raw || "").trim();
+  if(!text)return {text:"本轮未能完成，请检查条件或连接后重试。",needSettings:false,raw:""};
+  if(/Connection refused|Errno 61|WinError 10061|urlopen error|Failed to establish a new connection/i.test(text)) {
+    return {text:"未连接到 BOSS 调试浏览器，请先在「系统设置」中一键打开并连接 BOSS 页面后重试。",needSettings:true,raw:text};
+  }
+  if(/timed out|timeout/i.test(text)) {
+    return {text:"连接 BOSS 页面超时，请确认浏览器窗口已登录且未卡死后重试。",needSettings:true,raw:text};
+  }
+  return {text,needSettings:false,raw:""};
+}
 function taskRunPanel() {
   const run=workspace.runs.find(item=>item.id===state.previewRun);
   if(!run)return state.previewRun?'<p class="subtitle">正在读取本次运行状态…</p>':"";
@@ -133,19 +144,47 @@ function taskRunPanel() {
     existing_page_filters_require_reset:"BOSS 页面仍有上次的筛选条件。请在「推荐牛人」清空后再筛一轮。",
     page_filters_unverified:"BOSS 筛选条件未通过核验，本轮已停止。请检查账号权限、页面选项和已有筛选条件。",
   }[run.result?.reason];
-  const message=run.status==="completed"?(filterMessage || "本次检查了 "+(summary?.checked ?? "—")+" 位候选人。"):
-    offline&&["queued","running"].includes(run.status)?"本地服务已断开，无法确认本轮是否仍在执行。":
-    run.status==="running"?"本轮正在执行，可以随时中断。":
-    run.status==="queued"?"任务已提交，正在等待执行。":run.error || "请重新解析并确认条件后重试。";
-  const type=filterMessage?"UNKNOWN":run.status==="completed"?"PASS":run.status==="failed"?"FAIL":"UNKNOWN";
-  const repeat=["completed","failed","interrupted"].includes(run.status) && state.job && state.request.trim()?
+  const isRunning=["queued","running"].includes(run.status);
+  const isCompleted=run.status==="completed" && !filterMessage;
+  const isFailed=run.status==="failed";
+  const errInfo=isFailed || run.status==="interrupted"?friendlyRunError(run.error):{text:"",needSettings:false,raw:""};
+  const message=run.status==="completed"?(filterMessage || "本轮筛选已完成，可点击下方按钮查看候选人名单。"):
+    offline && isRunning?"本地服务已断开，无法确认本轮是否仍在执行。":
+    run.status==="running"?"正在 BOSS 推荐牛人页面逐位核验候选人，可随时中断。":
+    run.status==="queued"?"任务已提交，正在排队等待执行。":errInfo.text;
+  const type=filterMessage?"UNKNOWN":isCompleted?"PASS":isFailed?"FAIL":"UNKNOWN";
+  const toneClass=isCompleted?"is-pass":isFailed?"is-fail":isRunning?"is-running":"is-warn";
+  const hasReq=Boolean(state.job && (typeof combinedRequest==="function"?combinedRequest().trim():state.request.trim()));
+  const repeat=["completed","failed","interrupted"].includes(run.status) && hasReq?
     '<button type="button" class="button" data-repeat-preview'+(state.plan?.pending?' disabled':'')+'>再筛一轮</button>':"";
-  return '<section class="panel task-panel"><div class="panel-top"><div><h2>筛选预览</h2><p>'+escape(run.job || "")+
-    '</p></div><span class="pill '+type+'">'+escape(filterMessage?"已停止":phases[run.status] || run.status)+'</span></div><div class="task-run-body" role="status">'+
-    (offline?'<div class="notice"><strong>本地服务已断开</strong><p>下面的状态可能已经过期。恢复连接后工作台会重新核对这一轮。</p></div>':"")+
-    '<p>'+escape(message)+'</p>'+runProgress(run,offline)+'<div class="controls">'+(run.status==="completed" && !filterMessage?button("查看结果","review-run",run.id,true):"")+
-    (run.status==="running" && !offline?'<button type="button" class="button" data-cancel-run="'+escape(run.id)+'">中断本轮</button>':"")+repeat+'</div>'+
-    (run.status==="completed" && !filterMessage?greetPanel(run):"")+
+  const settingsBtn=errInfo.needSettings?'<button type="button" class="button is-primary" data-go="settings">前往系统设置</button>':"";
+  const dismissBtn=!isRunning?'<button type="button" class="task-run-close" data-dismiss-run aria-label="收起">×</button>':"";
+  const metrics=isCompleted && summary?'<div class="task-run-metrics">'+
+    '<span>已检查 <strong>'+escape(summary.checked ?? 0)+'</strong> 位</span>'+
+    '<span>符合要求 <strong class="is-pass">'+escape(summary.qualified ?? 0)+'</strong> 位</span>'+
+    (Number.isFinite(summary.actual_successful_contacts)?'<span>已打招呼 <strong>'+escape(summary.actual_successful_contacts)+'</strong> 位</span>':'')+
+  '</div>':"";
+  const techDetail=errInfo.raw?'<details class="run-tech-detail"><summary>查看技术详情</summary><code>'+escape(errInfo.raw)+'</code></details>':"";
+  const timeText=run.created?" · "+productDate(run.created):"";
+  return '<section class="task-run-card '+toneClass+'" role="status">'+
+    '<div class="task-run-head">'+
+      '<div class="task-run-meta"><span class="task-run-dot" aria-hidden="true"></span><div><h2>筛选执行状态</h2><p>'+
+        escape((run.job || "当前岗位")+timeText)+'</p></div></div>'+
+      '<div class="task-run-right"><span class="pill '+type+'">'+escape(filterMessage?"已停止":phases[run.status] || run.status)+'</span>'+dismissBtn+'</div>'+
+    '</div>'+
+    '<div class="task-run-body">'+
+      (offline?'<div class="notice"><strong>本地服务已断开</strong><p>下面的状态可能已经过期。恢复连接后工作台会重新核对这一轮。</p></div>':"")+
+      metrics+
+      '<p class="task-run-msg">'+escape(message)+'</p>'+
+      techDetail+
+      runProgress(run,offline)+
+      '<div class="controls task-run-actions">'+
+        (isCompleted?button("查看结果","review-run",run.id,true):"")+
+        settingsBtn+
+        (run.status==="running" && !offline?'<button type="button" class="button" data-cancel-run="'+escape(run.id)+'">中断本轮</button>':"")+
+        repeat+
+      '</div>'+
+      (isCompleted?greetPanel(run):"")+
     '</div></section>';
 }
 function updateTaskStatus() {
@@ -265,6 +304,13 @@ operationPages.settings=()=>{
       button(workspace.scheduler?"暂停调度":"启动调度","schedule",workspace.scheduler?"off":"on")+button("岗位管理","go","jobs")+'</div>':"")+
       (browser?output(browser):"")+'</details>');
 };
+content.addEventListener("click",event=>{
+  if(!event.target.closest("[data-dismiss-run]"))return;
+  state.previewRun="";
+  persistTask();
+  updateTaskStatus();
+  if(typeof updatePlanResult==="function")updatePlanResult();
+});
 content.addEventListener("click",async event=>{
   const target=event.target.closest("[data-sync-task]");
   if(!target || state.syncSubmitting || target.disabled)return;

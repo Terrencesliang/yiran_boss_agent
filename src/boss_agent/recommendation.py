@@ -315,8 +315,8 @@ def _normalize_core_items(core_items: list[str] | list[tuple[str, int, bool]]) -
 def evaluate_matrix_scoring(
     core_items: list[str] | list[tuple[str, int, bool]],
     bonus_items: list[tuple[str, int]],
-    min_core_percent: int = 60,
-    min_bonus_percent: int = 80,
+    min_core_percent: int = 70,
+    min_bonus_percent: int = 40,
 ) -> dict[str, Any]:
     """按矩阵分档、必选红线一票否决与核心权重占比计算三态结论、档位及前端匹配度百分比。"""
     # 将百分比配置归一化到 0~1 区间
@@ -379,7 +379,7 @@ def evaluate_matrix_scoring(
             result["match_percent"] = min(74, result["match_percent"])
         return result
 
-    # 统计加分项总权重，为 0 时进入无加分项动态归一化分支
+    # 统计加分项总权重，为 0 时进入无加分项分支（加分项少于 3 条，核心达标即直接通过）
     bonus_total_weight = sum(weight for _, weight in bonus_items)
     if bonus_total_weight == 0:
         # 无加分项岗位：核心全满直接给 100%
@@ -392,13 +392,13 @@ def evaluate_matrix_scoring(
                 "bonus_ratio": None,
                 "core_circuit_broken": False,
             })
-        # 无加分项且核心基本满足：不直接熔断，归为待定复核并映射到 60%~74%
+        # 无加分项且核心达到最低达标率：直接通过并映射到 A2 档 75%~79%
         if core_ratio >= c_min:
             span = 1.0 - c_min
-            percent = min(74, round(60 + 14 * (core_ratio - c_min) / span)) if span > 0 else 74
+            percent = min(79, round(75 + 4 * (core_ratio - c_min) / span)) if span > 0 else 79
             return _finalize({
-                "verdict": "UNKNOWN",
-                "match_tier": "B",
+                "verdict": "PASS",
+                "match_tier": "A2",
                 "match_percent": percent,
                 "core_ratio": round(core_ratio, 4),
                 "bonus_ratio": None,
@@ -458,7 +458,20 @@ def evaluate_matrix_scoring(
             "core_circuit_broken": False,
         })
 
-    # A2 档：核心基本满足 + 强加分补偿通过，映射到 75%~79%（略低于 A1 的 80%）
+    # 加分项少于 3 条时仅作为加分排序项，不设加分门槛，核心达标即直接进 A2 档通过
+    if len(bonus_items) < 3:
+        c_norm = (core_ratio - c_min) / (1.0 - c_min) if c_min < 1.0 else 1.0
+        percent = min(79, round(75 + 4 * (0.7 * c_norm + 0.3 * bonus_ratio)))
+        return _finalize({
+            "verdict": "PASS",
+            "match_tier": "A2",
+            "match_percent": percent,
+            "core_ratio": round(core_ratio, 4),
+            "bonus_ratio": round(bonus_ratio, 4),
+            "core_circuit_broken": False,
+        })
+
+    # 加分项不少于 3 条时启用加分补足门槛：达到强加分线进 A2 档通过，否则落入 B 档
     if bonus_ratio >= b_high:
         c_norm = (core_ratio - c_min) / (1.0 - c_min) if c_min < 1.0 else 1.0
         b_norm = (bonus_ratio - b_high) / (1.0 - b_high) if b_high < 1.0 else 1.0
@@ -557,9 +570,9 @@ def rank_recruitment_preview(
         findings = [evaluate_condition(rule, resume, judge, model_findings=model_findings) for rule in task.hard_filters]
         status = combine_status("AND", [finding.status for finding in findings])
         mode = getattr(task, "decision_mode", "strict_all")
-        min_core = getattr(task, "min_core_percent", 60 if mode == "matrix" else 100)
+        min_core = getattr(task, "min_core_percent", 70 if mode == "matrix" else 100)
         min_bonus = getattr(task, "min_bonus_count", 0)
-        min_bonus_percent = getattr(task, "min_bonus_percent", 80)
+        min_bonus_percent = getattr(task, "min_bonus_percent", 40)
 
         # 矩阵模式下先判定必选项红线与核心加权是否熔断，熔断时直接跳过加分项评估
         core_items = [
@@ -681,7 +694,7 @@ def rank_recruitment_preview(
         "decision_mode": task.decision_mode,
         "min_core_percent": task.min_core_percent,
         "min_bonus_count": task.min_bonus_count,
-        "min_bonus_percent": getattr(task, "min_bonus_percent", 80),
+        "min_bonus_percent": getattr(task, "min_bonus_percent", 40),
         "template": template,
         "execution_mode": "dry_run",
         "as_of": as_of.isoformat(),

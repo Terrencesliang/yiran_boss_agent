@@ -6,7 +6,7 @@ const fields = {education_level:"学历", education_mode:"学习形式", graduat
   graduate_status:"应届身份", major:"专业", major_group:"专业类", hr_experience_months:"人力经历（月）",
   hands_on_tools:"实操工具", OR:"满足任一专业条件", AND:"全部满足"};
 const state = {autoGreet:true, bossFilterOpen:false, page:"tasks", reports:[], report:0, catalog:null, status:"", query:"", discipline:"",
-  catalogPage:0, request:"",
+  catalogPage:0, request:"", jdImporting:false, jdImportNote:"", jdImportError:false,
   job:"", plan:null, message:""};
 
 function escape(value) {
@@ -187,20 +187,128 @@ function planResult() {
     (expired?'<p class="danger">规则快照已过期，请重新解析。</p>':'')+
     (state.editPlan?editor:actionBar)+'</section>';
 }
-function taskSteps() {
+function isPolicyDirty() {
+  if(typeof workspace==="undefined" || !state.job) return false;
+  const select=document.querySelector("#policy-mode");
+  if(!select) return false;
+  const saved=(workspace.job_policies || {})[state.job] || {decision_mode:"strict_core",min_core_percent:100,min_bonus_count:0,min_bonus_percent:40};
+  const savedMode=saved.decision_mode || "strict_core";
+  if(select.value!==savedMode) return true;
+  if(savedMode==="matrix") {
+    const coreEl=document.querySelector("#matrix-min-core");
+    const bonusEl=document.querySelector("#matrix-min-bonus");
+    if(coreEl && Number(coreEl.value)!==(saved.min_core_percent ?? 70)) return true;
+    if(bonusEl && Number(bonusEl.value)!==(saved.min_bonus_percent ?? 40)) return true;
+  } else if(savedMode==="weighted") {
+    const coreEl=document.querySelector("#min-core");
+    const bonusEl=document.querySelector("#min-bonus");
+    if(coreEl && Number(coreEl.value)!==(saved.min_core_percent ?? 60)) return true;
+    if(bonusEl && Number(bonusEl.value)!==(saved.min_bonus_count ?? 1)) return true;
+  }
+  return false;
+}
+function refreshTaskSteps() {
+  const steps=document.querySelector("#task-steps");
+  if(steps)steps.innerHTML=taskSteps();
+}
+function planRunState() {
   const snapshot=state.plan?.snapshot;
+  const expired=Boolean(snapshot && snapshot.expires_at*1000<=Date.now());
+  const blockers=state.plan?.plan?.blockers || [];
+  const hasBlockers=Boolean(state.plan?.task && blockers.length>0);
+  const activeRun=state.previewRun && typeof workspace!=="undefined" &&
+    workspace.runs.find(item=>item.id===state.previewRun);
+  const isRunning=Boolean(activeRun && ["queued","running"].includes(activeRun.status));
+  const canRun=Boolean(snapshot && !expired && !blockers.length && !state.editPlan && !isRunning && state.job && combinedRequest().trim());
+  return {canRun,hasBlockers,expired,blockers};
+}
+function renderSideActions() {
+  const {canRun,hasBlockers,expired,blockers}=planRunState();
+  const pending=Boolean(state.plan?.pending);
+  let note="";
+  if(state.plan?.error) {
+    note='<p class="task-side-alert is-danger" role="alert">'+escape(state.plan.error)+'</p>';
+  } else if(hasBlockers) {
+    const first=blockers[0] || "";
+    const text=first==="unsupported_conditions"?"包含暂不支持的筛选条件，请修改后重新解析":
+      first.startsWith("unresolved_condition:")?"请明确条件："+first.slice("unresolved_condition:".length):
+      "部分条件需补充后方可开始筛选";
+    note='<p class="task-side-alert" role="status">'+escape(text)+'</p>';
+  } else if(expired) {
+    note='<p class="task-side-alert" role="status">规则快照已过期，请重新解析</p>';
+  }
+  if(canRun) {
+    const busy=Boolean(state.plan?.changing || state.previewSubmitting);
+    return '<button type="button" class="button is-primary task-parse-btn" data-run-plan="1"'+(busy?' disabled':'')+'>'+
+        (state.previewSubmitting?"正在提交…":"开始筛选")+'</button>'+
+      '<button class="button task-reparse-btn" id="parse-button" type="submit"'+((!state.job || pending)?' disabled':'')+'>'+
+        (pending?"正在解析…":"重新解析")+'</button>'+note;
+  }
+  const label=!state.job?"请先选择招聘岗位":pending?"正在解析…":"解析招聘要求";
+  return '<button class="button is-primary task-parse-btn" id="parse-button" type="submit"'+((!state.job || pending)?' disabled':'')+'>'+
+    label+'</button>'+note;
+}
+function taskSteps() {
+  const hasJob=Boolean(state.job);
+  const policyDirty=isPolicyDirty();
+  const hasCriteria=Boolean(combinedRequest().trim());
+  const {canRun,hasBlockers,expired}=planRunState();
   const run=typeof workspace==="undefined"?null:workspace.runs.find(item=>item.id===state.previewRun);
-  const greeted=run && workspace.runs.some(item=>item.action==="greet" && item.preview_id===run.id);
-  const current=greeted?5:run?(run.status==="completed"?4:3):snapshot?.status==="confirmed" && snapshot.expires_at*1000>Date.now()?3:state.plan?.task?2:1;
-  return ["填写需求","确认条件","运行预览","查看结果","打招呼"].map((label,i)=>
-    '<li class="'+(i+1===current?"current":i+1<current?"complete":"")+'"'+(i+1===current?' aria-current="step"':'')+
-    '><span>'+(i+1)+'</span>'+label+'</li>').join("");
+  const showGreet=(typeof workspace==="undefined" || workspace.mode!=="mock") && state.autoGreet!==false;
+  const greeted=Boolean(run && (
+    workspace.runs.some(item=>item.action==="greet" && item.preview_id===run.id) ||
+    (Array.isArray(run.result?.inline_greetings) && run.result.inline_greetings.length)
+  ));
+  const configSub=run?"已完成岗位与筛选条件配置":
+    !hasJob?"请先在左侧选择招聘岗位":
+    policyDirty?"判定规则已调整，待点击保存":
+    !hasCriteria?"请填写核心要求或加分项":
+    state.plan?.pending?"正在解析筛选条件…":
+    hasBlockers?"部分条件需补充，请修改后重新解析":
+    expired?"条件快照已过期，请点击重新解析":
+    canRun?"条件已就绪，点击上方「开始筛选」":"填完条件后点击「解析招聘要求」";
+  const runSub=run && ["queued","running"].includes(run.status)?"正在 BOSS 页面核验候选人…":
+    run && run.status==="completed"?"本轮候选人核验已完成":
+    run && ["failed","interrupted"].includes(run.status)?"本轮已中断，可调整后重试":"确认条件后点击「开始筛选」";
+  const stepItems=[
+    {label:"配置任务",sub:configSub},
+    {label:"执行筛选",sub:runSub},
+    {label:"查看结果",sub:run && run.status==="completed"?"本轮已完成，可查看候选人名单":"筛选完成后查看匹配名单"},
+  ];
+  if(showGreet) {
+    stepItems.push({
+      label:"打招呼",
+      sub:greeted?"已向符合条件的候选人发送招呼":"符合条件且证据完整时自动发送",
+    });
+  }
+  const current=(showGreet && greeted)?4:
+    (run && run.status==="completed")?3:
+    run?2:1;
+  return stepItems.map((step,i)=>{
+    const idx=i+1;
+    const cls=idx===current?"current":idx<current?"complete":"";
+    return '<li class="'+cls+'"'+(idx===current?' aria-current="step"':'')+
+      '><span class="step-dot">'+(idx<current?"✓":idx)+'</span>'+
+      '<span class="step-info"><strong class="step-title">'+step.label+'</strong>'+
+      '<small class="step-sub">'+escape(step.sub)+'</small></span></li>';
+  }).join("");
+}
+function bossFilterCount() {
+  return Object.values(state.bossPageFilters || {}).filter(v=>String(v || "").trim()).length;
+}
+function updateBossFilterBadge() {
+  const badge=document.querySelector("#boss-filter-badge");
+  if(!badge)return;
+  const count=bossFilterCount();
+  badge.textContent=count?"已选 "+count+" 项":"未设置";
+  badge.classList.toggle("is-active",count>0);
 }
 function bossPageFilterEditor() {
   const options=Object.entries(workspace.boss_page_filter_options || {});
   if(!options.length)return "";
   const selectedMajors=(state.bossPageFilters["专业"] || "").split(",").filter(Boolean);
   const majorGroups=Object.entries(workspace.boss_major_groups || {});
+  const count=bossFilterCount();
   const majorEditor=majorGroups.length?'<details class="boss-major-editor"><summary>专业 · <span id="boss-major-count">'+
     (selectedMajors.length?"已选 "+selectedMajors.length+" / 5":"不限")+'</span></summary>'+
     '<p>最多选 5 项。若选项还未出现在 BOSS 快捷列表，筛选时会更新当前岗位的专业快捷项。</p><p id="boss-major-selection" role="status">'+
@@ -210,10 +318,13 @@ function bossPageFilterEditor() {
       '<details><summary>'+escape(group)+'</summary><div class="boss-major-options">'+names.map(name=>
         '<label><input type="checkbox" data-boss-major value="'+escape(name)+'"'+
         (selectedMajors.includes(name)?' checked':'')+'>'+escape(name)+'</label>').join("")+'</div></details>').join("")+'</details>':"";
-  return '<details class="task-example boss-page-filters"'+
-    (state.bossFilterOpen || Object.keys(state.bossPageFilters).length?' open':'')+
-    '><summary>BOSS 页面筛选</summary><p>选项需要 BOSS 账号具备相应权限。开始筛选前会核验所选条件。</p>'+
-    '<div class="requirements-grid">'+options.filter(([key])=>(key!=="专业" || !majorEditor) && key!=="只看第一学历").map(([key,values])=>'<label>'+escape(key)+
+  return '<details class="boss-page-filters"'+
+    (state.bossFilterOpen || count?' open':'')+
+    '><summary class="task-filter-summary"><span>BOSS 页面筛选</span><span class="task-filter-right">'+
+    '<span id="boss-filter-badge" class="task-filter-badge'+(count?' is-active':'')+'">'+(count?'已选 '+count+' 项':'未设置')+
+    '</span><i class="task-chevron" aria-hidden="true"></i></span></summary>'+
+    '<div class="task-filter-body"><p class="task-filter-note">选项需要 BOSS 账号具备相应权限，开始筛选前会核验所选条件。</p>'+
+    '<div class="task-filter-grid">'+options.filter(([key])=>(key!=="专业" || !majorEditor) && key!=="只看第一学历").map(([key,values])=>'<label>'+escape(key)+
       (key==="年龄"?'<input data-boss-page-filter="年龄" type="text" maxlength="5" pattern="[0-9]{2}-[0-9]{2}" '+
         'placeholder="不限，例如 25-35" value="'+escape(state.bossPageFilters[key] || "")+'"></label>':
       '<select data-boss-page-filter="'+escape(key)+'"><option value="">不限</option>'+
@@ -221,7 +332,7 @@ function bossPageFilterEditor() {
         escape(value)+'</option>').join("")+'</select></label>')).join("")+'</div>'+
     '<label class="check boss-first-degree"'+(state.bossPageFilters["院校"]==="公办本科"?"":" hidden")+'>'+
     '<input type="checkbox" data-boss-first-degree '+(state.bossPageFilters["只看第一学历"]==="是"?"checked":"")+
-    '><span>只看第一学历（第一学历为全日制本科）</span></label>'+majorEditor+'</details>';
+    '><span>只看第一学历（全日制本科）</span></label>'+majorEditor+'</div></details>';
 }
 function activePolicyMode() {
   const select=document.querySelector("#policy-mode");
@@ -253,12 +364,9 @@ function renderMatrixSection(kind) {
   ensureMatrixRows();
   const isCore=kind==="core";
   const rows=isCore?state.matrixCore:state.matrixBonus;
-  // 统计所有非“必须满足”行（含刚新增的空行），实时反映已分配总分
+  // 统计所有非“必须满足”行的权重之和，用于计算各条占比
   const weightedRows=rows.filter(row=>!(isCore && row.must_pass));
   const totalWeight=weightedRows.reduce((sum,row)=>sum+(Number(row.weight) || 0),0);
-  const progressPct=Math.min(100,Math.round(totalWeight*10));
-  const badgeTone=totalWeight===10?"is-ok":totalWeight>10?"is-warn":"is-info";
-  const badgeText=totalWeight===10?"✓ 已分配 10 / 10 分":totalWeight>10?"已超出 "+totalWeight+" / 10 分":"已分配 "+totalWeight+" / 10 分";
   const rowHtml=rows.map((row,index)=>{
     const mustPass=isCore && Boolean(row.must_pass);
     const weightVal=Number(row.weight) || 0;
@@ -269,9 +377,8 @@ function renderMatrixSection(kind) {
       '<input class="matrix-text" type="text" data-matrix-field="text" placeholder="'+
         (isCore?'例如：本科及以上、熟悉 LangGraph 框架':'例如：做过 RAG 项目、有大厂 AI 团队背景')+'" value="'+escape(row.text || "")+'">'+
       (isCore?'<label class="matrix-toggle"><input type="checkbox" data-matrix-field="must_pass"'+(mustPass?' checked':'')+'>'+
-        '<span class="matrix-switch" aria-hidden="true"></span><span>必须满足</span>'+
-        (mustPass?'<em class="matrix-veto-chip">一票否决</em>':'')+'</label>':'')+
-      (mustPass?'<div class="matrix-locked">硬红线（不占权重）</div>':
+        '<span class="matrix-switch" aria-hidden="true"></span><span>必须满足</span></label>':'')+
+      (mustPass?'<div class="matrix-locked">硬性必选 · 不计权重</div>':
         '<div class="matrix-weight-wrap"><input class="matrix-weight" type="number" min="1" max="10" step="1" data-matrix-field="weight" value="'+
         escape(row.weight ?? 1)+'"><span>分</span><span class="matrix-pct">'+pct+'%</span></div>')+
       '<button type="button" class="matrix-del" data-matrix-remove="'+kind+':'+index+'" aria-label="删除">×</button>'+
@@ -280,14 +387,13 @@ function renderMatrixSection(kind) {
   return '<div class="matrix-section" data-matrix-section="'+kind+'">'+
     '<div class="matrix-head"><div class="matrix-title"><span class="matrix-dot '+(isCore?'is-core':'is-bonus')+'"></span>'+
       '<strong>'+(isCore?'核心要求':'加分项（优先考虑）')+'</strong>'+
-      (isCore?'<span class="matrix-sub">“必须满足”项为硬红线，不占 10 分权重</span>':'')+
-    '</div><div class="matrix-meter"><div class="matrix-bar"><i class="'+(isCore?'is-core':'is-bonus')+'" style="width:'+progressPct+'%"></i></div>'+
-      '<span class="matrix-badge '+badgeTone+'">'+badgeText+'</span></div></div>'+
+      (isCore?'<span class="matrix-sub">“必须满足”项为硬红线，不参与权重打分；单条分值范围 1-10</span>':'<span class="matrix-sub">单条分值范围 1-10</span>')+
+    '</div></div>'+
     '<div class="matrix-list">'+rowHtml+'</div>'+
     '<button type="button" class="matrix-add" data-matrix-add="'+kind+'">+ 添加'+(isCore?'核心要求':'加分项')+'</button>'+
   '</div>';
 }
-// 局部刷新指定矩阵分组的总分进度条、徽章与各行占比，避免重建输入框导致光标丢失
+// 局部刷新指定矩阵分组的各行权重占比，避免重建输入框导致光标丢失
 function refreshMatrixMetrics(kind) {
   // 定位当前分组对应的容器节点
   const section=document.querySelector('[data-matrix-section="'+kind+'"]');
@@ -297,16 +403,6 @@ function refreshMatrixMetrics(kind) {
   const rows=isCore?state.matrixCore:state.matrixBonus;
   const weightedRows=rows.filter(row=>!(isCore && row.must_pass));
   const totalWeight=weightedRows.reduce((sum,row)=>sum+(Number(row.weight) || 0),0);
-  // 计算进度条宽度与总分状态文案
-  const progressPct=Math.min(100,Math.round(totalWeight*10));
-  const badgeTone=totalWeight===10?"is-ok":totalWeight>10?"is-warn":"is-info";
-  const badgeText=totalWeight===10?"✓ 已分配 10 / 10 分":totalWeight>10?"已超出 "+totalWeight+" / 10 分":"已分配 "+totalWeight+" / 10 分";
-  // 更新顶部进度条宽度
-  const bar=section.querySelector(".matrix-bar i");
-  if(bar)bar.style.width=progressPct+"%";
-  // 更新总分状态徽章的样式与文本
-  const badge=section.querySelector(".matrix-badge");
-  if(badge){badge.className="matrix-badge "+badgeTone;badge.textContent=badgeText;}
   // 逐行更新每条条件的权重占比百分比
   rows.forEach((row,index)=>{
     const pctEl=section.querySelector('[data-matrix-kind="'+kind+'"][data-matrix-index="'+index+'"] .matrix-pct');
@@ -321,21 +417,31 @@ function requirementsEditor(mode) {
   if(mode==="matrix") {
     return renderMatrixSection("core")+renderMatrixSection("bonus");
   }
-  return '<label>核心要求（每行一条，必须满足）<textarea id="core-lines" rows="3" placeholder="例如：本科及以上\n1 年以上电商行业经验">'+
-      escape(state.coreLines)+'</textarea></label>'+
-    '<label>加分项（每行一条，优先考虑）<textarea id="bonus-lines" rows="2" placeholder="例如：会 WorkBuddy 或 Agent\n做过 RAG 项目">'+
-      escape(state.bonusLines)+'</textarea></label>';
+  return '<div class="req-group"><label class="req-field" for="core-lines">'+
+      '<span class="req-label"><span>1. 核心要求</span><span class="req-badge is-core">必须满足</span></span>'+
+      '<textarea id="core-lines" rows="4" placeholder="每行一条，例如：\n本科及以上\n1 年以上电商行业经验">'+
+      escape(state.coreLines)+'</textarea></label></div>'+
+    '<div class="req-group"><label class="req-field" for="bonus-lines">'+
+      '<span class="req-label"><span>2. 加分项</span><span class="req-badge is-bonus">优先考虑</span></span>'+
+      '<textarea id="bonus-lines" rows="3" placeholder="每行一条，例如：\n会 WorkBuddy 或 Agent\n做过 RAG 项目">'+
+      escape(state.bonusLines)+'</textarea></label></div>';
 }
 function policyLabel(policy) {
   const mode=policy?.decision_mode || "strict_core";
-  if(mode==="matrix")return "智能矩阵权重（核心最低 "+(policy.min_core_percent ?? 60)+"%，加分补足 "+(policy.min_bonus_percent ?? 80)+"%）";
+  if(mode==="matrix")return "智能矩阵权重（核心最低 "+(policy.min_core_percent ?? 70)+"%，加分补足 "+(policy.min_bonus_percent ?? 40)+"%）";
   if(mode==="strict_core")return "核心要求全部满足就判为符合";
   if(mode==="weighted")return "核心满足 "+(policy.min_core_percent ?? 60)+"%、加分项 "+(policy.min_bonus_count ?? 1)+" 项即可";
   return "所有条件都满足才判为符合";
 }
 // 只保留两种常用规则；历史岗位若存的是旧模式，仍把它显示出来，避免选项对不上
-const decisionModeLabels={strict_core:"核心要求全部满足（推荐）",strict_all:"所有条件都满足（最严）",
+const decisionModeLabels={strict_core:"核心要求全部满足",strict_all:"所有条件都满足（最严）",
   weighted:"核心差一点，加分项补足",matrix:"智能矩阵权重"};
+const decisionModeDesc={
+  strict_core:"核心全满即通过，加分项仅影响排序",
+  matrix:"自定义权重与达标阈值",
+  weighted:"核心达标后用加分项补足",
+  strict_all:"核心与加分项全部满足才通过",
+};
 function decisionModeOptions(mode) {
   const visible=["strict_core","matrix"];
   if(!visible.includes(mode))visible.push(mode);
@@ -348,30 +454,41 @@ function policyHint(mode) {
   return "核心和加分项都要满足，最严格。";
 }
 function jobPolicyPanel() {
-  if(typeof workspace==="undefined" || !state.job)return "";
-  const policy=(workspace.job_policies || {})[state.job] || {decision_mode:"strict_core",min_core_percent:100,min_bonus_count:0,min_bonus_percent:80};
+  if(typeof workspace==="undefined" || !state.job) {
+    return '<div class="task-policy-block"><div class="task-policy-head"><span class="task-job-label">判定规则</span>'+
+      '<span class="task-policy-empty-inline">请先在上方选择招聘岗位，即可配置判定规则</span></div></div>';
+  }
+  const policy=(workspace.job_policies || {})[state.job] || {decision_mode:"strict_core",min_core_percent:100,min_bonus_count:0,min_bonus_percent:40};
   const mode=policy.decision_mode || "strict_core";
-  const core=policy.min_core_percent ?? (mode==="matrix"?60:100);
+  const core=policy.min_core_percent ?? (mode==="matrix"?70:100);
   const bonus=policy.min_bonus_count ?? 0;
-  const bonusPct=policy.min_bonus_percent ?? 80;
-  return '<details class="job-policy" id="job-policy"><summary>判定规则：'+escape(policyLabel(policy))+'</summary>'+
-    '<div class="policy-body">'+
-      '<label class="policy-mode">哪些人算符合？<select id="policy-mode">'+
-        decisionModeOptions(mode)
-          .map(([value,text])=>'<option value="'+value+'"'+(mode===value?' selected':'')+'>'+escape(text)+'</option>').join("")+
-      '</select></label>'+
-      '<p class="policy-hint" id="policy-hint">'+escape(policyHint(mode))+'</p>'+
-      '<div class="policy-weighted"'+(mode==="weighted"?"":" hidden")+' id="policy-weighted">'+
-        '<label>核心至少满足 <input id="min-core" type="number" min="0" max="100" value="'+escape(core)+'"> %</label>'+
-        '<label>加分项至少 <input id="min-bonus" type="number" min="0" max="20" value="'+escape(bonus)+'"> 项</label>'+
-      '</div>'+
-      '<div class="policy-matrix"'+(mode==="matrix"?"":" hidden")+' id="policy-matrix">'+
-        '<div class="matrix-param"><label>核心最低达标率 <span class="matrix-unit"><input id="matrix-min-core" type="number" min="0" max="100" value="'+escape(mode==="matrix"?core:60)+'">%</span></label><small>低于此比例直接不合适，不再看加分项</small></div>'+
-        '<div class="matrix-param"><label>加分补足达标率 <span class="matrix-unit"><input id="matrix-min-bonus" type="number" min="0" max="100" value="'+escape(bonusPct)+'">%</span></label><small>核心未全满时，加分项需达到此比例</small></div>'+
-      '</div>'+
-      '<div class="policy-actions"><button type="button" class="button is-primary" data-save-policy>保存规则</button>'+
-      '<span id="policy-status" role="status"></span></div>'+
-    '</div></details>';
+  const bonusPct=policy.min_bonus_percent ?? 40;
+  const options=decisionModeOptions(mode);
+  const cards=options.map(([value,text])=>'<label class="policy-card'+(mode===value?' is-selected':'')+'">'+
+    '<input type="radio" name="policy-mode-radio" value="'+value+'"'+(mode===value?' checked':'')+'>'+
+    '<span class="policy-radio-dot" aria-hidden="true"></span>'+
+    '<span class="policy-card-body"><span class="policy-card-title">'+escape(text)+
+    (value==="strict_core"?'<em class="policy-rec-tag">推荐</em>':'')+
+    '</span><span class="policy-card-desc">'+escape(decisionModeDesc[value] || policyHint(value))+
+    '</span></span></label>').join("");
+  return '<div class="task-policy-block" id="job-policy">'+
+    '<div class="task-policy-head"><span class="task-job-label">判定规则</span>'+
+      '<div class="policy-actions"><span id="policy-status" class="policy-status" role="status">当前规则已生效</span>'+
+      '<button type="button" class="button is-small policy-save-btn" data-save-policy>保存规则</button></div>'+
+    '</div>'+
+    '<select id="policy-mode" hidden aria-hidden="true">'+
+      options.map(([value,text])=>'<option value="'+value+'"'+(mode===value?' selected':'')+'>'+escape(text)+'</option>').join("")+
+    '</select>'+
+    '<div class="policy-cards is-horizontal" role="radiogroup" aria-label="判定规则">'+cards+'</div>'+
+    '<div class="policy-weighted"'+(mode==="weighted"?"":" hidden")+' id="policy-weighted">'+
+      '<label>核心至少满足 <input id="min-core" type="number" min="0" max="100" value="'+escape(core)+'"> %</label>'+
+      '<label>加分项至少 <input id="min-bonus" type="number" min="0" max="20" value="'+escape(bonus)+'"> 项</label>'+
+    '</div>'+
+    '<div class="policy-matrix"'+(mode==="matrix"?"":" hidden")+' id="policy-matrix">'+
+      '<div class="matrix-param"><label>核心最低达标率 <span class="matrix-unit"><input id="matrix-min-core" type="number" min="0" max="100" value="'+escape(mode==="matrix"?core:70)+'">%</span></label><small>低于此比例直接不合适</small></div>'+
+      '<div class="matrix-param"><label>加分补足达标率 <span class="matrix-unit"><input id="matrix-min-bonus" type="number" min="0" max="100" value="'+escape(mode==="matrix"?bonusPct:40)+'">%</span></label><small>核心未全满时的加分门槛（加分项少于 3 条时仅作加分）</small></div>'+
+    '</div>'+
+  '</div>';
 }
 function tasks() {
   const jobs=typeof workspace==="undefined"?[]:workspace.job_records;
@@ -380,27 +497,71 @@ function tasks() {
     return '<option value="'+escape(job.job_id)+'"'+(job.job_id===state.job?' selected':'')+'>'+
       escape(job.job_name+(duplicate?' · '+job.source_identity:''))+'</option>';
   }).join("");
-  const example=typeof workspace!=="undefined" && workspace.example_request
-    ?workspace.example_request:"本科及以上，计算机类专业，人力资源经验不超过一年";
   const sync=typeof syncStatus==="function"?syncStatus():"";
-  return title("招聘任务","填写岗位要求，核对筛选条件，再运行候选人预览。")+
-    '<ol id="task-steps" class="task-steps" aria-label="招聘任务步骤">'+taskSteps()+'</ol>'+
-    '<section class="panel task-panel"><div class="panel-top"><div><h2>填写招聘需求</h2><p id="task-sync" role="status">'+escape(sync)+
-    '</p></div><button type="button" class="button" data-sync-task>同步岗位</button></div>'+
-    '<form class="form" id="plan"><label>招聘岗位<select id="job" required><option value="">请先选择岗位</option>'+
-    options+'</select></label><div id="job-policy-slot">'+jobPolicyPanel()+'</div>'+(jobs.length?'':'<p class="notice">暂无岗位。请先点击「同步岗位」。</p>')+
-    '<div id="requirements-slot">'+requirementsEditor(activePolicyMode())+'</div>'+
-    '<input type="hidden" id="request" value="'+escape(state.request)+'">'+
-    '<p class="muted">逐条填写会分别标注「必须满足 / 优先考虑」；暂时无法识别的条件会列在下方参考条件里，不会卡住流程。</p>'+
-    '<details class="task-example"><summary>查看填写示例</summary><p>'+escape(example)+'</p>'+
-    '<button type="button" class="button" data-use-example>使用示例</button></details>'+
-    bossPageFilterEditor()+
-    (typeof workspace!=="undefined" && workspace.mode!=="mock"
-      ?'<label class="check auto-greet"><input type="checkbox" id="auto-greet" '+(state.autoGreet?'checked':'')+
-       '><span>筛选完成后自动向符合要求的人打招呼</span></label>':"")+
-    '<button class="button is-primary" id="parse-button" type="submit" '+(!state.job || state.plan?.pending?'disabled':'')+'>'+
-    (state.plan?.pending?"正在解析…":state.plan?.task?"重新解析":"解析招聘要求")+'</button></form></section>'+
-    '<div id="plan-result">'+planResult()+'</div><div id="task-run">'+(typeof taskRunPanel==="function"?taskRunPanel():"")+'</div>';
+  const filterHtml=bossPageFilterEditor();
+  const parseLabel=!state.job?"请先选择招聘岗位":state.plan?.pending?"正在解析…":state.plan?.task?"重新解析":"解析招聘要求";
+  const greetOn=state.autoGreet!==false;
+  return '<div class="task-header enter">'+
+      '<div class="task-header-copy"><h1>招聘任务</h1><p class="subtitle">选岗并确定判定规则，填写筛选条件与加分项，解析确认后开始筛选</p></div>'+
+      '<div class="task-jd-import">'+
+        '<div class="task-jd-import-row">'+
+          '<button type="button" class="button task-jd-btn'+(state.jdImporting?' is-loading':'')+'" data-open-jd-import '+(state.jdImporting?'disabled':'')+'>'+
+            '<svg class="icon" aria-hidden="true"><use href="#i-jd"></use></svg>'+
+            '<span>'+(state.jdImporting?'正在解析 JD…':'导入岗位 JD')+'</span>'+
+          '</button>'+
+        '</div>'+
+        (state.jdImportNote?'<p class="task-jd-status'+(state.jdImportError?' is-error':'')+'" role="status">'+escape(state.jdImportNote)+'</p>':'')+
+      '</div>'+
+    '</div>'+
+    '<form class="task-console enter" id="plan">'+
+      '<div class="task-main">'+
+        '<section class="task-card task-job-card">'+
+          '<div class="task-job-row">'+
+            '<label class="task-job-label" for="job">招聘岗位</label>'+
+            '<div class="task-job-controls">'+
+              '<select id="job" required><option value="">请先选择岗位</option>'+options+'</select>'+
+              '<button type="button" class="button task-sync-btn" data-sync-task>同步岗位</button>'+
+            '</div>'+
+          '</div>'+
+          '<p class="task-sync-meta"><span id="task-sync" role="status">'+escape(sync)+'</span></p>'+
+          (jobs.length?'':'<p class="notice">暂无岗位。请先点击「同步岗位」。</p>')+
+          '<hr class="task-card-divider">'+
+          '<div id="job-policy-slot">'+jobPolicyPanel()+'</div>'+
+        '</section>'+
+        '<section class="task-card task-criteria-card">'+
+          '<div class="task-card-head">'+
+            '<h2>填写筛选条件与加分项</h2>'+
+            '<button type="button" class="button is-small task-example-btn" data-use-example>填入示例</button>'+
+          '</div>'+
+          '<div id="requirements-slot">'+requirementsEditor(activePolicyMode())+'</div>'+
+          '<input type="hidden" id="request" value="'+escape(state.request)+'">'+
+          '<p class="task-helper">逐条填写自动区分必选与优先，未识别项会列为参考不阻塞流程。</p>'+
+        '</section>'+
+      '</div>'+
+      '<aside class="task-side-col">'+
+        '<div class="task-side">'+
+          '<h2 class="task-side-title">执行设置</h2>'+
+          (filterHtml?filterHtml+'<hr class="task-side-divider">':'')+
+          (typeof workspace!=="undefined" && workspace.mode!=="mock"
+            ?'<div class="task-greet-setting"><label class="task-switch-row" for="auto-greet">'+
+               '<span>筛选后自动打招呼</span>'+
+               '<span class="task-switch"><input type="checkbox" id="auto-greet" '+(greetOn?'checked':'')+'>'+
+               '<span class="task-switch-track" aria-hidden="true"></span></span></label>'+
+               '<p id="auto-greet-note" class="task-side-note">'+(greetOn?'符合条件且证据完整时自动发送招呼':'关闭后仅筛选并查看结果，不进入打招呼步骤')+'</p></div>'+
+               '<hr class="task-side-divider">':"")+
+          '<label class="task-count-row" for="preview-count-input">'+
+            '<span>计划检查人数</span>'+
+            '<span class="task-count-input"><input id="preview-count-input" type="number" min="1" max="500" step="1" value="'+escape(state.plan?.task?.max_checks ?? 20)+'"><i>人</i></span>'+
+          '</label>'+
+          '<div id="task-side-actions" class="task-side-actions">'+renderSideActions()+'</div>'+
+        '</div>'+
+        '<section class="task-progress-card" aria-label="招聘任务进度">'+
+          '<h2 class="task-progress-title">任务进度</h2>'+
+          '<ol id="task-steps" class="task-steps">'+taskSteps()+'</ol>'+
+        '</section>'+
+      '</aside>'+
+    '</form>'+
+    '<div id="plan-result" hidden></div><div id="task-run">'+(typeof taskRunPanel==="function"?taskRunPanel():"")+'</div>';
 }
 function catalog() {
   return title("专业目录","查找本科专业，查看其专业类和学科门类。")+
@@ -491,15 +652,26 @@ document.addEventListener("click", event=>{
   }
   if(button.dataset.editPlan && !state.plan?.changing && typeof beginConditionEdit==="function") {beginConditionEdit();updatePlanResult();}
   if(Object.hasOwn(button.dataset,"useExample")) {
-    state.request=workspace.example_request || "本科及以上，计算机类专业，人力资源经验不超过一年";
-    state.coreLines="";
+    const exampleText=workspace.example_request || "本科及以上，计算机类专业，人力资源经验不超过一年";
+    state.request="";
+    state.coreLines=exampleText;
     state.bonusLines="";
-    $("#request").value=state.request;
-    if($("#core-lines"))$("#core-lines").value="";
-    if($("#bonus-lines"))$("#bonus-lines").value="";
+    state.matrixCore=null;
+    state.matrixBonus=null;
+    if($("#request"))$("#request").value="";
+    const mode=activePolicyMode();
+    if(mode==="matrix") {
+      ensureMatrixRows();
+      const slot=document.querySelector("#requirements-slot");
+      if(slot)slot.innerHTML=requirementsEditor("matrix");
+    } else {
+      if($("#core-lines"))$("#core-lines").value=state.coreLines;
+      if($("#bonus-lines"))$("#bonus-lines").value="";
+    }
     scheduleTaskParse(true);
-    (state.job?$("#request"):$("#job")).focus();
+    (state.job?($("#core-lines") || $("#request")):$("#job"))?.focus();
   }
+  if(Object.hasOwn(button.dataset,"openJdImport")) {openJdImportDialog();return;}
   if(typeof handleEditorClick==="function")handleEditorClick(button.dataset);
 });
 $("#close-detail").addEventListener("click",()=>$("#detail").close());
@@ -538,6 +710,7 @@ content.addEventListener("change",event=>{
     else delete state.bossPageFilters["专业"];
     $("#boss-major-count").textContent=values.length?"已选 "+values.length+" / 5":"不限";
     $("#boss-major-selection").textContent=values.join("、");
+    updateBossFilterBadge();
     scheduleTaskParse(true);
   }
   const bossFilter=event.target.dataset.bossPageFilter;
@@ -555,17 +728,21 @@ content.addEventListener("change",event=>{
       const box=document.querySelector("[data-boss-first-degree]");
       if(box && !eligible)box.checked=false;
     }
+    updateBossFilterBadge();
     scheduleTaskParse(event.target.reportValidity());
   }
   if(event.target.hasAttribute("data-boss-first-degree")) {
     if(event.target.checked)state.bossPageFilters["只看第一学历"]="是";
     else delete state.bossPageFilters["只看第一学历"];
+    updateBossFilterBadge();
     scheduleTaskParse(true);
   }
   if(event.target.id==="job") {
     state.job=event.target.value;
     const slot=document.querySelector("#job-policy-slot");
     if(slot)slot.innerHTML=jobPolicyPanel();
+    const reqSlot=document.querySelector("#requirements-slot");
+    if(reqSlot)reqSlot.innerHTML=requirementsEditor(activePolicyMode());
     scheduleTaskParse(true);
   }
 });
@@ -581,6 +758,11 @@ state.job=typeof restoredTask.job==="string"?restoredTask.job:"";
 state.request=typeof restoredTask.request==="string"?restoredTask.request:"";
 state.coreLines=typeof restoredTask.coreLines==="string"?restoredTask.coreLines:"";
 state.bonusLines=typeof restoredTask.bonusLines==="string"?restoredTask.bonusLines:"";
+// 兼容旧缓存：若历史隐藏域 request 有值而可见核心要求为空，自动迁入核心要求框做到所见即所得
+if(state.request.trim() && !state.coreLines.trim()) {
+  state.coreLines=state.request.trim();
+  state.request="";
+}
 state.matrixCore=Array.isArray(restoredTask.matrixCore)?restoredTask.matrixCore:null;
 state.matrixBonus=Array.isArray(restoredTask.matrixBonus)?restoredTask.matrixBonus:null;
 state.previewRun=typeof restoredTask.run==="string"?restoredTask.run:"";
@@ -612,14 +794,19 @@ async function restoreSnapshot() {
   }
   updatePlanResult();
 }
-function updatePlanResult() {
-  if($("#plan-result")) $("#plan-result").innerHTML=planResult();
-  if(typeof workspace!=="undefined") {
-    const parse=$("#parse-button");
-    if(parse) {
-      parse.disabled=!state.job || Boolean(state.plan?.pending);
-      parse.textContent=state.plan?.pending?"正在解析…":state.plan?.task?"重新解析":"解析招聘要求";
+function updatePlanResult(preserveStale=false) {
+  const container=$("#plan-result");
+  if(container) {
+    const existing=container.querySelector(".condition-summary");
+    if((preserveStale || state.plan?.pending) && existing && state.job && combinedRequest().trim()) {
+      existing.classList.add("is-stale");
+    } else {
+      container.innerHTML=planResult();
     }
+  }
+  if(typeof workspace!=="undefined") {
+    const actionsEl=$("#task-side-actions");
+    if(actionsEl) actionsEl.innerHTML=renderSideActions();
     if($("#task-steps"))$("#task-steps").innerHTML=taskSteps();
   }
 }
@@ -634,10 +821,11 @@ function scheduleTaskParse(ready) {
   state.forceRule=false;
   if(invalidate) api("/api/plans/invalidate",{method:"POST",headers:planHeaders,
     body:JSON.stringify({tab:parseTab,generation:parseVersion})}).catch(()=>{});
-  updatePlanResult();
+  const willReparse=Boolean(ready && state.job && combinedRequest().trim());
+  updatePlanResult(willReparse);
   if($("#task-run"))$("#task-run").innerHTML="";
   persistTask();
-  if(ready && state.job && combinedRequest().trim()) parseTimer=setTimeout(parseTask,650);
+  if(willReparse) parseTimer=setTimeout(parseTask,650);
 }
 async function runRewrite(lines, auto) {
   const items=(lines || []).filter(Boolean);
@@ -681,6 +869,8 @@ function maybeAutoRewrite(result) {
 }
 async function parseTask() {
   clearTimeout(parseTimer);
+  const isMatrix=activePolicyMode()==="matrix";
+  if(isMatrix)syncMatrixToLines();
   const job=state.job, request=combinedRequest();
   const activeRun=state.previewRun && typeof workspace!=="undefined" &&
     workspace.runs.find(run=>run.id===state.previewRun);
@@ -694,8 +884,6 @@ async function parseTask() {
   persistTask();
   updatePlanResult();
   let result;
-  const isMatrix=activePolicyMode()==="matrix";
-  if(isMatrix)syncMatrixToLines();
   const bodyPayload={request,job_id:job,tab:parseTab,generation:version,boss_page_filters:state.bossPageFilters,auto_greet:state.autoGreet!==false,force_rule:state.forceRule===true,
     core_lines:String(state.coreLines||"").split("\n").map(item=>item.trim()).filter(Boolean),
     bonus_lines:String(state.bonusLines||"").split("\n").map(item=>item.trim()).filter(Boolean)};
@@ -751,18 +939,178 @@ content.addEventListener("submit",event=>{
   event.preventDefault();
   parseTask();
 });
-$("#import").addEventListener("change",async event=>{
+// 统一导入弹窗的本地交互状态（当前 Tab 与已选文件）
+const jdDialogState = {tab:"text", file:null};
+
+// 判断当前表单是否已填写筛选条件，用于决定导入前是否弹出覆盖确认
+function hasExistingCriteria() {
+  const hasCoreLines=Boolean(String(state.coreLines || "").trim());
+  const hasBonusLines=Boolean(String(state.bonusLines || "").trim());
+  const hasMatrixCore=Array.isArray(state.matrixCore) && state.matrixCore.some(item=>String(item.text || "").trim());
+  const hasMatrixBonus=Array.isArray(state.matrixBonus) && state.matrixBonus.some(item=>String(item.text || "").trim());
+  return hasCoreLines || hasBonusLines || hasMatrixCore || hasMatrixBonus;
+}
+// 将浏览器 File 对象读取为纯 Base64 字符串
+function readFileAsBase64(file) {
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>{
+      const result=String(reader.result || "");
+      const commaIndex=result.indexOf(",");
+      resolve(commaIndex>=0?result.slice(commaIndex+1):result);
+    };
+    reader.onerror=()=>reject(new Error("读取本地文件失败，请重试"));
+    reader.readAsDataURL(file);
+  });
+}
+// 切换导入弹窗内的粘贴文本 / 上传文件 Tab
+function switchJdImportTab(tab) {
+  jdDialogState.tab=tab==="file"?"file":"text";
+  document.querySelectorAll("[data-jd-tab]").forEach(btn=>{
+    const active=btn.dataset.jdTab===jdDialogState.tab;
+    btn.classList.toggle("is-active",active);
+    btn.setAttribute("aria-selected",active?"true":"false");
+  });
+  document.querySelectorAll("[data-jd-panel]").forEach(panel=>{
+    panel.hidden=panel.dataset.jdPanel!==jdDialogState.tab;
+  });
+  setJdDialogStatus("",false);
+}
+// 更新导入弹窗内的状态与错误提示
+function setJdDialogStatus(message, isError) {
+  const statusEl=$("#jd-dialog-status");
+  if(!statusEl)return;
+  statusEl.textContent=message || "";
+  statusEl.classList.toggle("is-error",Boolean(isError));
+  statusEl.hidden=!message;
+}
+// 设置弹窗内待上传的文件并刷新展示文案
+function setJdSelectedFile(file) {
+  jdDialogState.file=file || null;
+  const label=$("#jd-file-label");
+  if(label)label.textContent=file?"已选择："+file.name:"点击选择文件，或将 JD 文件拖拽到此处";
+  setJdDialogStatus("",false);
+}
+// 同步弹窗内提交按钮的解析中禁用态
+function setJdDialogBusy(busy) {
+  const submitBtn=$("#jd-import-submit");
+  const cancelBtn=$("#jd-import-cancel");
+  const closeBtn=$("#close-jd-import");
+  if(submitBtn){submitBtn.disabled=busy;submitBtn.textContent=busy?"正在 AI 解析…":"开始 AI 解析";}
+  if(cancelBtn)cancelBtn.disabled=busy;
+  if(closeBtn)closeBtn.disabled=busy;
+}
+// 打开统一岗位 JD 导入弹窗
+function openJdImportDialog() {
+  const dialog=$("#jd-import-dialog");
+  if(!dialog || state.jdImporting)return;
+  setJdDialogStatus("",false);
+  setJdDialogBusy(false);
+  switchJdImportTab(jdDialogState.tab);
+  if(!dialog.open)dialog.showModal();
+  if(jdDialogState.tab==="text")$("#jd-paste-text")?.focus();
+}
+// 提交导入弹窗中的粘贴文本或已选文件给后端解析并回填表单
+async function submitJdImport() {
+  if(state.jdImporting)return;
+  const dialog=$("#jd-import-dialog");
+  let requestBody=null;
+  let sourceLabel="";
+  if(jdDialogState.tab==="text") {
+    const pasted=String($("#jd-paste-text")?.value || "").trim();
+    if(!pasted) {
+      setJdDialogStatus("请先粘贴岗位 JD 文本",true);
+      $("#jd-paste-text")?.focus();
+      return;
+    }
+    requestBody={text:pasted};
+    sourceLabel="粘贴的 JD 文本";
+  } else {
+    const file=jdDialogState.file;
+    if(!file) {
+      setJdDialogStatus("请先选择或拖入岗位 JD 文件",true);
+      return;
+    }
+    if(file.size>7_000_000) {
+      setJdDialogStatus("文件体积超过 7MB，请精简后重试",true);
+      return;
+    }
+    sourceLabel=file.name;
+    requestBody={filename:file.name,content_base64:await readFileAsBase64(file)};
+  }
+  if(hasExistingCriteria() && typeof confirmAction==="function") {
+    dialog?.close();
+    const ok=await confirmAction("当前已填写筛选条件，导入新 JD 将覆盖现有核心要求与加分项，是否继续？","继续覆盖");
+    if(!ok) {
+      if(dialog && !dialog.open)dialog.showModal();
+      return;
+    }
+    if(dialog && !dialog.open)dialog.showModal();
+  }
+  state.jdImporting=true;
+  state.jdImportNote="";
+  state.jdImportError=false;
+  setJdDialogBusy(true);
+  setJdDialogStatus("正在调用大模型拆解核心要求与加分项，请稍候…",false);
   try {
-    const file=event.target.files[0];
-    if(!file)return;
-    const data=JSON.parse((await file.text()).replace(/^\uFEFF/,""));
-    const rows=data.rows || data.anonymous_rows;
-    if(!Array.isArray(rows) || !rows.every(row=>row && typeof row.id==="string"))throw new Error("请选择包含匿名候选人 rows 的筛选报告");
-    state.reports.unshift({stamp:file.name,data});state.report=0;state.status="";state.page="candidates";state.message="";
-  } catch(error) {state.message=error.message;}
-  event.target.value="";
-  render();
-});
+    const data=await api("/api/jd-import",{
+      method:"POST",
+      headers:{"Content-Type":"application/json","X-Workbench":"local-ui"},
+      body:JSON.stringify(requestBody),
+    });
+    const coreList=Array.isArray(data.core_requirements)?data.core_requirements:[];
+    const bonusList=Array.isArray(data.bonus_items)?data.bonus_items:[];
+    state.matrixCore=coreList.length
+      ?coreList.map(item=>({text:String(item.text || "").trim(),must_pass:item.must_pass===true,weight:Number(item.weight) || 1}))
+      :[{text:"",must_pass:false,weight:5}];
+    state.matrixBonus=bonusList.length
+      ?bonusList.map(item=>({text:String(item.text || "").trim(),weight:Number(item.weight) || 1}))
+      :[{text:"",weight:5}];
+    state.request="";
+    syncMatrixToLines();
+    const mustCount=coreList.filter(item=>item.must_pass===true).length;
+    const mustNote=mustCount>0?"（含 "+mustCount+" 条硬性必选，可按需调整）":"（默认非必须满足，可按需勾选）";
+    state.jdImportNote="已从「"+sourceLabel+"」解析出 "+coreList.length+" 条核心要求、"+bonusList.length+" 条加分项"+mustNote;
+    state.jdImportError=false;
+    if($("#jd-paste-text"))$("#jd-paste-text").value="";
+    setJdSelectedFile(null);
+    dialog?.close();
+    scheduleTaskParse(true);
+  } catch(error) {
+    setJdDialogStatus(error.message || "岗位 JD 解析失败",true);
+  } finally {
+    state.jdImporting=false;
+    setJdDialogBusy(false);
+    render();
+  }
+}
+// 绑定导入岗位 JD 弹窗的关闭、Tab 切换、文件选择与拖拽事件
+(function bindJdImportDialog() {
+  const dialog=$("#jd-import-dialog");
+  if(!dialog)return;
+  $("#close-jd-import")?.addEventListener("click",()=>{if(!state.jdImporting)dialog.close();});
+  $("#jd-import-cancel")?.addEventListener("click",()=>{if(!state.jdImporting)dialog.close();});
+  $("#jd-import-submit")?.addEventListener("click",()=>submitJdImport());
+  dialog.querySelectorAll("[data-jd-tab]").forEach(btn=>{
+    btn.addEventListener("click",()=>{if(!state.jdImporting)switchJdImportTab(btn.dataset.jdTab);});
+  });
+  $("#jd-upload-file")?.addEventListener("change",event=>{
+    const file=event.target.files?.[0];
+    event.target.value="";
+    if(file)setJdSelectedFile(file);
+  });
+  const dropzone=$("#jd-dropzone");
+  if(dropzone) {
+    dropzone.addEventListener("dragover",event=>{event.preventDefault();dropzone.classList.add("is-dragover");});
+    dropzone.addEventListener("dragleave",()=>dropzone.classList.remove("is-dragover"));
+    dropzone.addEventListener("drop",event=>{
+      event.preventDefault();
+      dropzone.classList.remove("is-dragover");
+      const file=event.dataTransfer?.files?.[0];
+      if(file)setJdSelectedFile(file);
+    });
+  }
+})();
 window.addEventListener("hashchange",()=>navigate(location.hash.slice(1),false));
 document.addEventListener("DOMContentLoaded",()=>{
   navigate(location.hash.slice(1),false);
@@ -800,10 +1148,10 @@ content.addEventListener("click",async event=>{
   const mode=document.querySelector("#policy-mode")?.value || "strict_all";
   const body={job_id:state.job, decision_mode:mode,
     min_core_percent:mode==="matrix"
-      ?(Number(document.querySelector("#matrix-min-core")?.value ?? 60) || 0)
+      ?(Number(document.querySelector("#matrix-min-core")?.value ?? 70) || 0)
       :(Number(document.querySelector("#min-core")?.value ?? 100) || 0),
     min_bonus_count:Number(document.querySelector("#min-bonus")?.value ?? 0) || 0,
-    min_bonus_percent:Number(document.querySelector("#matrix-min-bonus")?.value ?? 80) || 0};
+    min_bonus_percent:Number(document.querySelector("#matrix-min-bonus")?.value ?? 40) || 0};
   button.disabled=true;
   try {
     await post("/api/job-policy",body);
@@ -834,26 +1182,24 @@ content.addEventListener("input",event=>{
       persistTask();
       scheduleTaskParse(!event.isComposing);
     } else if(list[index] && field==="weight") {
-      // 输入过程中不改写输入框文本、不重建 DOM，仅同步状态并在填 0 或小于 1 时给出即时提示
+      // 校验单条分值范围必须为 1~10 的整数，非法时即时提示“请输入 1-10”
       const rawText=event.target.value.trim();
       if(rawText==="") {
-        event.target.setCustomValidity("");
-        list[index].weight=1;
+        event.target.setCustomValidity("请输入 1-10");
+        event.target.reportValidity();
       } else {
         const parsed=Number(rawText);
-        if(Number.isFinite(parsed) && parsed<1) {
-          // 用户输入 0 或小于 1 时弹出校验提示
-          event.target.setCustomValidity("权重最低为 1 分");
+        if(!Number.isInteger(parsed) || parsed<1 || parsed>10) {
+          event.target.setCustomValidity("请输入 1-10");
           event.target.reportValidity();
-          list[index].weight=1;
-        } else if(Number.isFinite(parsed)) {
+        } else {
           event.target.setCustomValidity("");
-          list[index].weight=Math.min(10,Math.round(parsed));
+          list[index].weight=parsed;
+          refreshMatrixMetrics(kind);
+          persistTask();
+          scheduleTaskParse(false);
         }
       }
-      refreshMatrixMetrics(kind);
-      persistTask();
-      scheduleTaskParse(false);
     }
     return;
   }
@@ -873,32 +1219,90 @@ content.addEventListener("change",event=>{
     ensureMatrixRows();
     const index=Number(matrixRow.dataset.matrixIndex);
     if(state.matrixCore[index]) {
+      const scroller=document.querySelector(".main");
+      const prevTop=scroller?scroller.scrollTop:0;
       state.matrixCore[index].must_pass=Boolean(event.target.checked);
       const slot=document.querySelector("#requirements-slot");
       if(slot)slot.innerHTML=requirementsEditor("matrix");
+      if(scroller)scroller.scrollTop=prevTop;
       persistTask();
       scheduleTaskParse(true);
     }
     return;
   }
   if(matrixRow && event.target.dataset.matrixField==="weight") {
-    // 失焦或提交修改时将权重归一化为 1~10 的整数并清除校验提示
+    // 失焦时校验分值必须为 1~10 整数，非法则提示“请输入 1-10”并回退为原合法分值
     ensureMatrixRows();
     const kind=matrixRow.dataset.matrixKind, index=Number(matrixRow.dataset.matrixIndex);
     const list=kind==="core"?state.matrixCore:state.matrixBonus;
     if(list[index]) {
-      const val=Math.max(1,Math.min(10,Math.round(Number(event.target.value) || 1)));
-      list[index].weight=val;
-      event.target.value=String(val);
-      event.target.setCustomValidity("");
+      const rawText=event.target.value.trim();
+      const parsed=Number(rawText);
+      if(rawText==="" || !Number.isInteger(parsed) || parsed<1 || parsed>10) {
+        event.target.setCustomValidity("请输入 1-10");
+        event.target.reportValidity();
+        const fallback=Math.max(1,Math.min(10,Math.round(Number(list[index].weight) || 1)));
+        event.target.value=String(fallback);
+        list[index].weight=fallback;
+        setTimeout(()=>event.target.setCustomValidity(""),0);
+      } else {
+        list[index].weight=parsed;
+        event.target.value=String(parsed);
+        event.target.setCustomValidity("");
+      }
       refreshMatrixMetrics(kind);
       persistTask();
       scheduleTaskParse(false);
     }
     return;
   }
+  if(event.target.name==="policy-mode-radio") {
+    const select=document.querySelector("#policy-mode");
+    if(select) {
+      select.value=event.target.value;
+      select.dispatchEvent(new Event("change",{bubbles:true}));
+    }
+    return;
+  }
+  if(event.target.id==="auto-greet") {
+    state.autoGreet=Boolean(event.target.checked);
+    try { sessionStorage.setItem("workbench-auto-greet",state.autoGreet?"1":"0"); } catch {}
+    const note=document.querySelector("#auto-greet-note");
+    if(note)note.textContent=state.autoGreet?"符合条件且证据完整时自动发送招呼":"关闭后仅筛选并查看结果，不进入打招呼步骤";
+    const steps=document.querySelector("#task-steps");
+    if(steps)steps.innerHTML=taskSteps();
+    scheduleTaskParse(false);
+    return;
+  }
+  if(["matrix-min-core","matrix-min-bonus","min-core","min-bonus"].includes(event.target.id)) {
+    const dirty=isPolicyDirty();
+    const saveBtn=document.querySelector("[data-save-policy]");
+    const status=document.querySelector("#policy-status");
+    if(saveBtn)saveBtn.classList.toggle("is-dirty",dirty);
+    if(status){
+      status.textContent=dirty?"规则已调整，请点击保存生效":"当前规则已生效";
+      status.classList.toggle("is-pending",dirty);
+    }
+    refreshTaskSteps();
+    return;
+  }
   if(event.target.id!=="policy-mode")return;
   const mode=event.target.value;
+  document.querySelectorAll(".policy-card").forEach(card=>{
+    const radio=card.querySelector('input[name="policy-mode-radio"]');
+    const active=radio?.value===mode;
+    card.classList.toggle("is-selected",active);
+    if(radio && radio.checked!==active)radio.checked=active;
+  });
+  const dirty=isPolicyDirty();
+  const saveBtn=document.querySelector("[data-save-policy]");
+  const status=document.querySelector("#policy-status");
+  if(saveBtn)saveBtn.classList.toggle("is-dirty",dirty);
+  if(status){
+    status.textContent=dirty?"规则已切换，请点击保存生效":"当前规则已生效";
+    status.classList.toggle("is-pending",dirty);
+  }
+  refreshTaskSteps();
   const hint=document.querySelector("#policy-hint");
   if(hint)hint.textContent=policyHint(mode);
   const row=document.querySelector("#policy-weighted");

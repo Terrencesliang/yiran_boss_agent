@@ -112,15 +112,15 @@ class RecruitmentTask:
     decision_mode: str = "strict_all"
     min_core_percent: int = 100
     min_bonus_count: int = 0
-    # 矩阵模式下的强加分加权占比门槛（百分比，默认 80%）
-    min_bonus_percent: int = 80
+    # 矩阵模式下的强加分加权占比门槛（百分比，默认 40%）
+    min_bonus_percent: int = 40
 
     def to_dict(self) -> dict:
         result = asdict(self)
         if not self.boss_page_filters:
             result.pop("boss_page_filters")
         # 非 matrix 模式且为默认值时不写入快照，保持旧任务哈希字节级兼容
-        if self.decision_mode != "matrix" and self.min_bonus_percent == 80:
+        if self.decision_mode != "matrix" and self.min_bonus_percent == 40:
             result.pop("min_bonus_percent")
         _strip_condition_defaults(result)
         return result

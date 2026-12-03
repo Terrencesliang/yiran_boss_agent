@@ -29,6 +29,7 @@ from boss_agent.task_snapshot import anchors_complete, public_snapshot
 from boss_agent.task_schema import BOSS_PAGE_FILTERS, validate_boss_page_filters
 from boss_agent.boss_major_filters import BOSS_MAJOR_GROUPS, BOSS_MAJOR_SHORTCUTS
 from integration import Workbench
+from jd_importer import import_jd_file
 from matrix_weights import apply_matrix_weights
 from reviews import BlindStudy, ReviewAccessError, ReviewConflict
 
@@ -199,7 +200,7 @@ class Handler(BaseHTTPRequestHandler):
         plan_action = re.fullmatch(r"/api/plans/([a-f0-9]{32})/(confirm|revise|revoke|resize)", self.path)
         cancel_run = re.fullmatch(r"/api/runs/([A-Za-z0-9_-]{1,64})/cancel", self.path)
         run, study = RUN_REVIEW.fullmatch(self.path), STUDY_REVIEW.fullmatch(self.path)
-        if not (plan_action or cancel_run or run or study) and self.path not in {"/api/plan","/api/jobs","/api/runs","/api/scheduler","/api/disposition","/api/plans/invalidate","/api/browser/connect","/api/knowledge-faq","/api/job-policy","/api/rewrite"}:
+        if not (plan_action or cancel_run or run or study) and self.path not in {"/api/plan","/api/jobs","/api/runs","/api/scheduler","/api/disposition","/api/plans/invalidate","/api/browser/connect","/api/knowledge-faq","/api/job-policy","/api/rewrite","/api/jd-import"}:
             self.send_error(404)
             return
         origin = self.headers.get("Origin")
@@ -208,7 +209,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            max_length = 600_000 if self.path == "/api/knowledge-faq" else 20_000
+            # 针对 JD 文件导入放宽请求体上限至 10MB，其余接口维持原有限制
+            if self.path == "/api/jd-import":
+                max_length = 10_000_000
+            elif self.path == "/api/knowledge-faq":
+                max_length = 600_000
+            else:
+                max_length = 20_000
             if not 0 < length <= max_length:
                 raise ValueError("任务内容过长或为空")
             payload = json.loads(self.rfile.read(length))
@@ -232,6 +239,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if self.path == "/api/rewrite":
                     self.reply(workspace.rewrite_requirements(payload))
+                    return
+                if self.path == "/api/jd-import":
+                    self.reply(import_jd_file(payload))
                     return
                 if self.path == "/api/knowledge-faq":
                     if not isinstance(payload, dict):
@@ -293,7 +303,7 @@ class Handler(BaseHTTPRequestHandler):
                     decision_mode=policy["decision_mode"],
                     min_core_percent=policy["min_core_percent"],
                     min_bonus_count=policy["min_bonus_count"],
-                    min_bonus_percent=policy.get("min_bonus_percent", 80),
+                    min_bonus_percent=policy.get("min_bonus_percent", 40),
                 )
             # 仅在智能矩阵权重模式下，将前端逐行配置的必须满足标记与 10 分制权重回写到解析条件
             if task.decision_mode == "matrix":

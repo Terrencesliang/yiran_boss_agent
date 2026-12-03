@@ -52,7 +52,7 @@ def load_preview_task(payload: object) -> RecruitmentTask:
     for field, low, high, default in (
         ("min_core_percent", 0, 100, 0),
         ("min_bonus_count", 0, 50, 0),
-        ("min_bonus_percent", 0, 100, 80),
+        ("min_bonus_percent", 0, 100, 40),
     ):
         value = data.get(field, default)
         if type(value) is not int or not low <= value <= high:

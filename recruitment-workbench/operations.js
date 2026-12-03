@@ -230,9 +230,6 @@ function greetingMatrixSection(kind) {
   const rows=greetingMatrixStore()[kind]||[];
   const weighted=rows.filter(row=>!(isCore && row.must_pass));
   const total=weighted.reduce((sum,row)=>sum+Math.max(1,Number(row.weight)||1),0);
-  const progress=Math.min(100,Math.round(total*10));
-  const tone=total===10?"is-ok":total>10?"is-warn":"is-info";
-  const badge=total===10?"✓ 已分配 10 / 10 分":(total>10?"已超出 "+total+" / 10 分":"已分配 "+total+" / 10 分");
   const rowHtml=rows.map((row,index)=>{
     const mustPass=isCore && Boolean(row.must_pass);
     const weight=Math.max(1,Number(row.weight)||1);
@@ -242,9 +239,8 @@ function greetingMatrixSection(kind) {
       '<input class="matrix-text" type="text" data-gm-field="text" data-gm-kind="'+kind+'" data-gm-index="'+index+'" placeholder="'+
         (isCore?'例如：本科及以上、熟悉 LangGraph 框架':'例如：做过 RAG 项目、有大厂 AI 团队背景')+'" value="'+escape(row.text||"")+'">'+
       (isCore?'<label class="matrix-toggle"><input type="checkbox" data-gm-field="must_pass" data-gm-kind="'+kind+'" data-gm-index="'+index+'"'+
-        (mustPass?' checked':'')+'><span class="matrix-switch" aria-hidden="true"></span><span>必须满足</span>'+
-        (mustPass?'<em class="matrix-veto-chip">一票否决</em>':'')+'</label>':'')+
-      (mustPass?'<div class="matrix-locked">硬红线（不占权重）</div>':
+        (mustPass?' checked':'')+'><span class="matrix-switch" aria-hidden="true"></span><span>必须满足</span></label>':'')+
+      (mustPass?'<div class="matrix-locked">硬性必选 · 不计权重</div>':
         '<div class="matrix-weight-wrap"><input class="matrix-weight" type="number" min="1" max="10" step="1" data-gm-field="weight" data-gm-kind="'+kind+'" data-gm-index="'+index+'" value="'+
         escape(row.weight??1)+'"><span>分</span><span class="matrix-pct">'+pct+'%</span></div>')+
       '<button type="button" class="matrix-del" data-gm-remove="'+kind+':'+index+'" aria-label="删除">×</button></div>';
@@ -252,9 +248,8 @@ function greetingMatrixSection(kind) {
   return '<div class="matrix-section" data-gm-section="'+kind+'">'+
     '<div class="matrix-head"><div class="matrix-title"><span class="matrix-dot '+(isCore?'is-core':'is-bonus')+'"></span>'+
       '<strong>'+(isCore?'核心要求':'加分项（优先考虑）')+'</strong>'+
-      (isCore?'<span class="matrix-sub">“必须满足”项为硬红线，不占 10 分权重</span>':'')+
-    '</div><div class="matrix-meter"><div class="matrix-bar"><i class="'+(isCore?'is-core':'is-bonus')+'" style="width:'+progress+'%"></i></div>'+
-      '<span class="matrix-badge '+tone+'">'+badge+'</span></div></div>'+
+      (isCore?'<span class="matrix-sub">“必须满足”项为硬红线，不参与权重打分；单条分值范围 1-10</span>':'<span class="matrix-sub">单条分值范围 1-10</span>')+
+    '</div></div>'+
     '<div class="matrix-list">'+rowHtml+'</div>'+
     '<button type="button" class="matrix-add" data-gm-add="'+kind+'">+ 添加'+(isCore?'核心要求':'加分项')+'</button></div>';
 }
@@ -265,13 +260,6 @@ function refreshGreetingMatrix(kind) {
   const rows=greetingMatrixStore()[kind]||[];
   const weighted=rows.filter(row=>!(isCore && row.must_pass));
   const total=weighted.reduce((sum,row)=>sum+Math.max(1,Number(row.weight)||1),0);
-  const bar=section.querySelector(".matrix-bar i");
-  if(bar)bar.style.width=Math.min(100,Math.round(total*10))+"%";
-  const badge=section.querySelector(".matrix-badge");
-  if(badge){
-    badge.className="matrix-badge "+(total===10?"is-ok":total>10?"is-warn":"is-info");
-    badge.textContent=total===10?"✓ 已分配 10 / 10 分":(total>10?"已超出 "+total+" / 10 分":"已分配 "+total+" / 10 分");
-  }
   rows.forEach((row,index)=>{
     const pctEl=section.querySelector('[data-gm-row="'+kind+':'+index+'"] .matrix-pct');
     if(pctEl)pctEl.textContent=(total>0 && !(isCore && row.must_pass)?Math.round(Math.max(1,Number(row.weight)||1)*100/total):0)+"%";
@@ -285,37 +273,47 @@ function newGreetingPanel() {
   const mode=greetingMode();
   const matrix=mode==="matrix";
   const policy=greetingJobPolicy(draft.job);
-  const corePct=draft.min_core_percent ?? policy.min_core_percent ?? 60;
-  const bonusPct=draft.min_bonus_percent ?? policy.min_bonus_percent ?? 80;
+  const corePct=draft.min_core_percent ?? policy.min_core_percent ?? 70;
+  const bonusPct=draft.min_bonus_percent ?? policy.min_bonus_percent ?? 40;
   return actionPanel("批量筛选与回复", jobs?'<form class="form" id="new-greeting-form">'+
-    '<p>按岗位读取未读新招呼。确认执行后，系统用 AI 查看在线简历，按岗位判定结果发送对应正文。</p>'+
+    '<div class="form-row-top is-3col">'+
     '<label>BOSS 岗位<select name="job" required><option value="">请选择</option>'+jobs+'</select></label>'+
     '<label>判定规则<select name="decision_mode">'+
       greetingModeOptions(mode).map(([value,text])=>'<option value="'+value+'"'+(mode===value?' selected':'')+'>'+escape(text)+'</option>').join("")+
     '</select></label>'+
-    '<p class="muted" id="greeting-policy-hint">'+escape(greetingHints[mode]||"")+'</p>'+
+    '<label>本批最多检查<input name="count" type="number" min="1" max="10" required value="'+escape(draft.count??5)+'"></label>'+
+    '</div>'+
+    '<div class="form-note-row">'+
+    '<p class="muted" id="greeting-policy-hint">'+escape(greetingHints[mode]||"")+'（优先级：本页选择 &gt; 岗位默认规则）</p>'+
+    '<div class="controls">'+
+    '<button type="button" class="button is-small is-soft" data-use-greeting-requirements="1">复用该岗位的招聘要求</button>'+
+    '<button type="button" class="button is-small" data-use-greeting-example="1">使用填写示例</button>'+
+    '</div></div>'+
     (matrix?
       '<div id="greeting-matrix-requirements">'+
         '<div class="policy-matrix">'+
           '<div class="matrix-param"><label>核心最低达标率 <span class="matrix-unit"><input name="min_core_percent" type="number" min="0" max="100" value="'+escape(corePct)+'">%</span></label><small>低于此比例直接不合适，不再看加分项</small></div>'+
-          '<div class="matrix-param"><label>加分补足达标率 <span class="matrix-unit"><input name="min_bonus_percent" type="number" min="0" max="100" value="'+escape(bonusPct)+'">%</span></label><small>核心未全满时，加分项需达到此比例</small></div>'+
+          '<div class="matrix-param"><label>加分补足达标率 <span class="matrix-unit"><input name="min_bonus_percent" type="number" min="0" max="100" value="'+escape(bonusPct)+'">%</span></label><small>核心未全满时的加分门槛（加分项少于 3 条时仅作加分）</small></div>'+
         '</div>'+greetingMatrixSection("core")+greetingMatrixSection("bonus")+
       '</div>':
-      '<label>核心要求（每行一条，必须满足）<textarea name="criteria" rows="3" maxlength="5000" required '+
+      '<div class="form-grid-2">'+
+      '<label>核心要求（每行一条，必须满足）<textarea name="criteria" rows="4" maxlength="5000" required '+
       'placeholder="例如：本科及以上&#10;计算机类专业">'+escape(draft.criteria||"")+'</textarea></label>'+
-      '<label>加分项（每行一条，可选）<textarea name="preferences" rows="2" maxlength="5000" '+
-      'placeholder="例如：人工智能或计算机科学与技术专业">'+escape(draft.preferences||"")+'</textarea></label>')+
-    '<p class="muted">判定规则优先级：本页选择 &gt; 招聘任务中该岗位的默认规则。</p>'+
-    '<div class="controls">'+button("复用该岗位的招聘要求","use-greeting-requirements","1")+
-    button("使用填写示例","use-greeting-example","1")+'</div>'+
-    '<label>匹配时回复<textarea name="message" rows="2" maxlength="2000" required>'+
+      '<label>加分项（每行一条，可选）<textarea name="preferences" rows="4" maxlength="5000" '+
+      'placeholder="例如：人工智能或计算机科学与技术专业">'+escape(draft.preferences||"")+'</textarea></label>'+
+      '</div>')+
+    '<div class="form-grid-2">'+
+    '<label>匹配时回复<textarea name="message" rows="3" maxlength="2000" required>'+
     escape(draft.message??"您好，方便发一份简历吗？我这边先看一下。")+'</textarea></label>'+
-    '<label>不匹配时回复（可选）<textarea name="mismatch_message" rows="2" maxlength="2000" '+
+    '<label>不匹配时回复（可选）<textarea name="mismatch_message" rows="3" maxlength="2000" '+
     'placeholder="留空时不向不匹配的候选人发送消息">'+escape(draft.mismatch_message||"")+'</textarea></label>'+
-    '<label>本批最多检查<input name="count" type="number" min="1" max="10" required value="'+escape(draft.count??5)+'"></label>'+
-    '<div class="controls"><button type="submit" class="button" value="preview">预览未读名单</button>'+
+    '</div>'+
+    '<div class="form-footer"><div class="controls">'+
     '<button type="submit" class="button is-primary" value="reply">筛选并自动回复</button>'+
-    button("打开 BOSS 沟通页","launch-page","chat")+'</div></form>':
+    '<button type="submit" class="button" value="preview">预览未读名单</button>'+
+    '</div>'+
+    '<button type="button" class="button subtle" data-launch-page="chat">打开 BOSS 沟通页</button>'+
+    '</div></form>':
     '<p>请先同步 BOSS 岗位。</p>'+button("同步岗位","op","sync"));
 }
 operationPages.chat=()=>{
@@ -551,8 +549,16 @@ content.addEventListener("input",event=>{
       if(row){
         if(field==="text")row.text=event.target.value;
         else {
-          row.weight=Math.max(1,Math.min(10,Math.round(Number(event.target.value)||1)));
-          refreshGreetingMatrix(event.target.dataset.gmKind);
+          const rawText=event.target.value.trim();
+          const parsed=Number(rawText);
+          if(rawText==="" || !Number.isInteger(parsed) || parsed<1 || parsed>10) {
+            event.target.setCustomValidity("请输入 1-10");
+            event.target.reportValidity();
+          } else {
+            event.target.setCustomValidity("");
+            row.weight=parsed;
+            refreshGreetingMatrix(event.target.dataset.gmKind);
+          }
         }
       }
     }
@@ -579,6 +585,28 @@ content.addEventListener("change",event=>{
     const store=greetingMatrixStore();
     const row=(store[event.target.dataset.gmKind]||[])[Number(event.target.dataset.gmIndex)];
     if(row){row.must_pass=event.target.checked;render();}
+    return;
+  }
+  if(event.target.dataset?.gmField==="weight" && event.target.form?.id==="new-greeting-form"){
+    const store=greetingMatrixStore();
+    const row=(store[event.target.dataset.gmKind]||[])[Number(event.target.dataset.gmIndex)];
+    if(row){
+      const rawText=event.target.value.trim();
+      const parsed=Number(rawText);
+      if(rawText==="" || !Number.isInteger(parsed) || parsed<1 || parsed>10) {
+        event.target.setCustomValidity("请输入 1-10");
+        event.target.reportValidity();
+        const fallback=Math.max(1,Math.min(10,Math.round(Number(row.weight)||1)));
+        event.target.value=String(fallback);
+        row.weight=fallback;
+        setTimeout(()=>event.target.setCustomValidity(""),0);
+      } else {
+        row.weight=parsed;
+        event.target.value=String(parsed);
+        event.target.setCustomValidity("");
+      }
+      refreshGreetingMatrix(event.target.dataset.gmKind);
+    }
     return;
   }
   if(event.target.form?.id==="new-greeting-form" && event.target.name==="job"){
@@ -646,8 +674,8 @@ content.addEventListener("submit",async event=>{
         preferences=bonus.map(row=>row.text).join("\n");
         payload.core_weights=core.map(row=>({text:row.text,weight:Math.max(1,Number(row.weight)||1),must_pass:Boolean(row.must_pass)}));
         payload.bonus_weights=bonus.map(row=>({text:row.text,weight:Math.max(1,Number(row.weight)||1)}));
-        payload.min_core_percent=Number(fields.min_core_percent??60);
-        payload.min_bonus_percent=Number(fields.min_bonus_percent??80);
+        payload.min_core_percent=Number(fields.min_core_percent??70);
+        payload.min_bonus_percent=Number(fields.min_bonus_percent??40);
       }
       payload.criteria=criteria;
       payload.preferences=preferences;
