@@ -501,6 +501,15 @@
   }
   .task-header-copy h1 { @apply m-0 text-[24px] font-semibold tracking-[-.02em] text-ink; }
   .task-header-copy .subtitle { @apply mt-1 text-[12.5px] text-ink-mute; }
+  .task-jd-import { @apply flex flex-col items-end gap-1; }
+  .task-jd-import-row { @apply flex flex-wrap items-center justify-end gap-2.5; }
+  .task-jd-hint { @apply text-[12px] text-ink-mute; }
+  .task-jd-btn { @apply relative inline-flex cursor-pointer items-center gap-1.5 border border-[#97d58d] bg-[#f4faf2] text-[13px] font-semibold text-[#2b6d3b] hover:bg-[#e6f6e1]; }
+  .task-jd-btn.is-loading { @apply cursor-wait opacity-70; }
+  .task-jd-btn .icon { @apply h-4 w-4; }
+  .task-jd-btn input { @apply absolute h-px w-px; clip-path: inset(50%); }
+  .task-jd-status { @apply m-0 text-[12px] text-[#2b6d3b]; }
+  .task-jd-status.is-error { @apply text-[#dc2626]; }
 
   /* 右侧纵向任务进度卡片 */
   .task-side-col {

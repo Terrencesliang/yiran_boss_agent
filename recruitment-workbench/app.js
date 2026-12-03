@@ -6,7 +6,7 @@ const fields = {education_level:"学历", education_mode:"学习形式", graduat
   graduate_status:"应届身份", major:"专业", major_group:"专业类", hr_experience_months:"人力经历（月）",
   hands_on_tools:"实操工具", OR:"满足任一专业条件", AND:"全部满足"};
 const state = {autoGreet:true, bossFilterOpen:false, page:"tasks", reports:[], report:0, catalog:null, status:"", query:"", discipline:"",
-  catalogPage:0, request:"",
+  catalogPage:0, request:"", jdImporting:false, jdImportNote:"", jdImportError:false,
   job:"", plan:null, message:""};
 
 function escape(value) {
@@ -518,6 +518,17 @@ function tasks() {
   const greetOn=state.autoGreet!==false;
   return '<div class="task-header enter">'+
       '<div class="task-header-copy"><h1>招聘任务</h1><p class="subtitle">选岗并确定判定规则，填写筛选条件与加分项，解析确认后开始筛选</p></div>'+
+      '<div class="task-jd-import">'+
+        '<div class="task-jd-import-row">'+
+          '<span class="task-jd-hint">支持 Word / Excel / PDF / TXT / MD，请上传单个岗位的 JD</span>'+
+          '<label class="button task-jd-btn'+(state.jdImporting?' is-loading':'')+'">'+
+            '<svg class="icon" aria-hidden="true"><use href="#i-jd"></use></svg>'+
+            '<span>'+(state.jdImporting?'正在解析 JD…':'导入岗位 JD')+'</span>'+
+            '<input id="jd-upload" type="file" accept=".docx,.xlsx,.pdf,.txt,.md" '+(state.jdImporting?'disabled':'')+'>'+
+          '</label>'+
+        '</div>'+
+        (state.jdImportNote?'<p class="task-jd-status'+(state.jdImportError?' is-error':'')+'" role="status">'+escape(state.jdImportNote)+'</p>':'')+
+      '</div>'+
     '</div>'+
     '<form class="task-console enter" id="plan">'+
       '<div class="task-main">'+
@@ -684,6 +695,11 @@ content.addEventListener("change",event=>{
   if(event.target.id==="report") {state.report=Number(event.target.value);render();}
   if(event.target.id==="status") {state.status=event.target.value;render();}
   if(event.target.id==="discipline") {state.discipline=event.target.value;state.catalogPage=0;listCatalog();}
+  if(event.target.id==="jd-upload") {
+    const file=event.target.files?.[0];
+    event.target.value="";
+    if(file)handleJdFileUpload(file);
+  }
 });
 content.addEventListener("input",event=>{
   if(event.target.id==="query"){state.query=event.target.value;state.catalogPage=0;listCatalog();}
@@ -944,18 +960,72 @@ content.addEventListener("submit",event=>{
   event.preventDefault();
   parseTask();
 });
-$("#import").addEventListener("change",async event=>{
-  try {
-    const file=event.target.files[0];
-    if(!file)return;
-    const data=JSON.parse((await file.text()).replace(/^\uFEFF/,""));
-    const rows=data.rows || data.anonymous_rows;
-    if(!Array.isArray(rows) || !rows.every(row=>row && typeof row.id==="string"))throw new Error("请选择包含匿名候选人 rows 的筛选报告");
-    state.reports.unshift({stamp:file.name,data});state.report=0;state.status="";state.page="candidates";state.message="";
-  } catch(error) {state.message=error.message;}
-  event.target.value="";
+// 判断当前表单是否已填写筛选条件，用于决定导入前是否弹出覆盖确认
+function hasExistingCriteria() {
+  const hasCoreLines=Boolean(String(state.coreLines || "").trim());
+  const hasBonusLines=Boolean(String(state.bonusLines || "").trim());
+  const hasMatrixCore=Array.isArray(state.matrixCore) && state.matrixCore.some(item=>String(item.text || "").trim());
+  const hasMatrixBonus=Array.isArray(state.matrixBonus) && state.matrixBonus.some(item=>String(item.text || "").trim());
+  return hasCoreLines || hasBonusLines || hasMatrixCore || hasMatrixBonus;
+}
+// 将浏览器 File 对象读取为纯 Base64 字符串
+function readFileAsBase64(file) {
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>{
+      const result=String(reader.result || "");
+      const commaIndex=result.indexOf(",");
+      resolve(commaIndex>=0?result.slice(commaIndex+1):result);
+    };
+    reader.onerror=()=>reject(new Error("读取本地文件失败，请重试"));
+    reader.readAsDataURL(file);
+  });
+}
+// 上传岗位 JD 文件，交由后端提取文本与大模型拆解并回填筛选条件
+async function handleJdFileUpload(file) {
+  if(state.jdImporting)return;
+  if(file.size>7_000_000) {
+    state.jdImportNote="文件体积超过 7MB，请精简后重试";
+    state.jdImportError=true;
+    render();
+    return;
+  }
+  if(hasExistingCriteria() && typeof confirmAction==="function") {
+    const ok=await confirmAction("当前已填写筛选条件，导入新 JD 将覆盖现有核心要求与加分项，是否继续？","继续覆盖");
+    if(!ok)return;
+  }
+  state.jdImporting=true;
+  state.jdImportNote="";
+  state.jdImportError=false;
   render();
-});
+  try {
+    const contentBase64=await readFileAsBase64(file);
+    const data=await api("/api/jd-import",{
+      method:"POST",
+      headers:{"Content-Type":"application/json","X-Workbench":"local-ui"},
+      body:JSON.stringify({filename:file.name,content_base64:contentBase64}),
+    });
+    const coreList=Array.isArray(data.core_requirements)?data.core_requirements:[];
+    const bonusList=Array.isArray(data.bonus_items)?data.bonus_items:[];
+    state.matrixCore=coreList.length
+      ?coreList.map(item=>({text:String(item.text || "").trim(),must_pass:false,weight:Number(item.weight) || 1}))
+      :[{text:"",must_pass:false,weight:5}];
+    state.matrixBonus=bonusList.length
+      ?bonusList.map(item=>({text:String(item.text || "").trim(),weight:Number(item.weight) || 1}))
+      :[{text:"",weight:5}];
+    state.request="";
+    syncMatrixToLines();
+    state.jdImportNote="已从「"+file.name+"」解析出 "+coreList.length+" 条核心要求、"+bonusList.length+" 条加分项（默认非必须满足，可按需勾选）";
+    state.jdImportError=false;
+    scheduleTaskParse(true);
+  } catch(error) {
+    state.jdImportNote=error.message || "岗位 JD 解析失败";
+    state.jdImportError=true;
+  } finally {
+    state.jdImporting=false;
+    render();
+  }
+}
 window.addEventListener("hashchange",()=>navigate(location.hash.slice(1),false));
 document.addEventListener("DOMContentLoaded",()=>{
   navigate(location.hash.slice(1),false);
