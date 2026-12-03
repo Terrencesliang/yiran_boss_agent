@@ -315,7 +315,8 @@ def _parse_leaf(text: str, source: str, preference: bool) -> list[Condition]:
     if text in {"应届生", "应届毕业生"}:
         return [Criterion("graduate_status", "equals", "fresh_graduate", source)]
     degree = re.fullmatch(
-        r"(?:(.+?(?:大类|类))(?:专业)?)?(非全日制|全日制)?(中专|大专|本科|硕士|博士)?(?:学历)?(及以上|或以上|以上)?",
+        r"(?:(.+?(?:大类|类))(?:专业)?)?(非全日制|全日制)?(中专|大专|本科|硕士|博士)?(?:学历|学位|文凭)?"
+        r"(及以上|或以上|以上)?(?:学历|学位|文凭)?",
         text,
     )
     if degree and any(degree.groups()):
