@@ -193,8 +193,15 @@ $("#detail").addEventListener("change",async event=>{
     await refreshWorkspace();
   } catch(error){state.message=error.message;$("#detail").close();render();}
 });
-const greetingModes=[["strict_core","核心要求全部满足（推荐）"],["strict_all","所有条件都满足（最严）"],
-  ["weighted","核心差一点，加分项补足"],["matrix","智能矩阵权重（推荐）"]];
+const greetingModes=[["strict_core","核心要求全部满足（推荐）"],["matrix","智能矩阵权重"]];
+const greetingModeLabels={strict_core:"核心要求全部满足（推荐）",strict_all:"所有条件都满足（最严）",
+  weighted:"核心差一点，加分项补足",matrix:"智能矩阵权重"};
+// 历史草稿/岗位若存的是已下线的模式，仍然显示出来，避免下拉对不上
+function greetingModeOptions(mode) {
+  const options=greetingModes.slice();
+  if(!options.some(([value])=>value===mode))options.push([mode,greetingModeLabels[mode]||mode]);
+  return options;
+}
 const greetingHints={strict_core:"核心要求全部满足就通过；加分项只影响排序，不卡通过。",
   strict_all:"核心和加分项都要满足，最严格。",
   weighted:"核心要求可以差一点，用加分项补足：达到门槛就通过。",
@@ -284,7 +291,7 @@ function newGreetingPanel() {
     '<p>按岗位读取未读新招呼。确认执行后，系统用 AI 查看在线简历，按岗位判定结果发送对应正文。</p>'+
     '<label>BOSS 岗位<select name="job" required><option value="">请选择</option>'+jobs+'</select></label>'+
     '<label>判定规则<select name="decision_mode">'+
-      greetingModes.map(([value,text])=>'<option value="'+value+'"'+(mode===value?' selected':'')+'>'+escape(text)+'</option>').join("")+
+      greetingModeOptions(mode).map(([value,text])=>'<option value="'+value+'"'+(mode===value?' selected':'')+'>'+escape(text)+'</option>').join("")+
     '</select></label>'+
     '<p class="muted" id="greeting-policy-hint">'+escape(greetingHints[mode]||"")+'</p>'+
     (matrix?

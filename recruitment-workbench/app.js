@@ -327,11 +327,19 @@ function requirementsEditor(mode) {
       escape(state.bonusLines)+'</textarea></label>';
 }
 function policyLabel(policy) {
-  const mode=policy?.decision_mode || "strict_all";
+  const mode=policy?.decision_mode || "strict_core";
   if(mode==="matrix")return "智能矩阵权重（核心最低 "+(policy.min_core_percent ?? 60)+"%，加分补足 "+(policy.min_bonus_percent ?? 80)+"%）";
   if(mode==="strict_core")return "核心要求全部满足就判为符合";
   if(mode==="weighted")return "核心满足 "+(policy.min_core_percent ?? 60)+"%、加分项 "+(policy.min_bonus_count ?? 1)+" 项即可";
   return "所有条件都满足才判为符合";
+}
+// 只保留两种常用规则；历史岗位若存的是旧模式，仍把它显示出来，避免选项对不上
+const decisionModeLabels={strict_core:"核心要求全部满足（推荐）",strict_all:"所有条件都满足（最严）",
+  weighted:"核心差一点，加分项补足",matrix:"智能矩阵权重"};
+function decisionModeOptions(mode) {
+  const visible=["strict_core","matrix"];
+  if(!visible.includes(mode))visible.push(mode);
+  return visible.map(value=>[value,decisionModeLabels[value]||value]);
 }
 function policyHint(mode) {
   if(mode==="matrix")return "核心全满足直接符合；核心达标但未全满时，加分项达标也可符合；勾选“必须满足”的项若不符则直接淘汰。";
@@ -341,15 +349,15 @@ function policyHint(mode) {
 }
 function jobPolicyPanel() {
   if(typeof workspace==="undefined" || !state.job)return "";
-  const policy=(workspace.job_policies || {})[state.job] || {decision_mode:"strict_all",min_core_percent:100,min_bonus_count:0,min_bonus_percent:80};
-  const mode=policy.decision_mode || "strict_all";
+  const policy=(workspace.job_policies || {})[state.job] || {decision_mode:"strict_core",min_core_percent:100,min_bonus_count:0,min_bonus_percent:80};
+  const mode=policy.decision_mode || "strict_core";
   const core=policy.min_core_percent ?? (mode==="matrix"?60:100);
   const bonus=policy.min_bonus_count ?? 0;
   const bonusPct=policy.min_bonus_percent ?? 80;
   return '<details class="job-policy" id="job-policy"><summary>判定规则：'+escape(policyLabel(policy))+'</summary>'+
     '<div class="policy-body">'+
       '<label class="policy-mode">哪些人算符合？<select id="policy-mode">'+
-        [["strict_core","核心要求全部满足（推荐）"],["strict_all","所有条件都满足（最严）"],["weighted","核心差一点，加分项补足"],["matrix","智能矩阵权重（推荐）"]]
+        decisionModeOptions(mode)
           .map(([value,text])=>'<option value="'+value+'"'+(mode===value?' selected':'')+'>'+escape(text)+'</option>').join("")+
       '</select></label>'+
       '<p class="policy-hint" id="policy-hint">'+escape(policyHint(mode))+'</p>'+
