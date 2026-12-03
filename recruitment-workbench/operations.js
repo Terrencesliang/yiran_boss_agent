@@ -40,7 +40,7 @@ async function refreshWorkspace(renderNow=false) {
     state.job="";
     scheduleTaskParse(false);
   }
-  if (renderNow || (firstLoad && state.page==="chat") || ((jobsChanged || exampleChanged || filtersChanged) && state.page==="tasks")) render();
+  if (renderNow || (firstLoad && state.page==="chat") || (jobsChanged && state.page==="chat") || ((jobsChanged || exampleChanged || filtersChanged) && state.page==="tasks")) render();
   else if ($("#run-list") && typeof productRunList==="function") $("#run-list").innerHTML=productRunList();
   if(typeof updateWorkspaceStatus==="function")updateWorkspaceStatus();
 }
@@ -155,6 +155,7 @@ function renderRun(item=selectedRun(), inline=false) {
       (index+1)+' · '+escape(id)+'</label>').join("")+
       '<button type="submit" class="button is-primary">确认并打招呼</button></fieldset></form>'+body;
   }
+  if(inline==="body") return body;
   if(inline){
     const date=new Date(item.created);
     const formatted=Number.isNaN(date.getTime())?"":date.toLocaleString("zh-CN",{hour12:false});
@@ -193,10 +194,17 @@ $("#detail").addEventListener("change",async event=>{
     await refreshWorkspace();
   } catch(error){state.message=error.message;$("#detail").close();render();}
 });
-const greetingModes=[["strict_core","核心要求全部满足（推荐）"],["matrix","智能矩阵权重"]];
-const greetingModeLabels={strict_core:"核心要求全部满足（推荐）",strict_all:"所有条件都满足（最严）",
+// 新招呼自动回复可选的判定规则列表（与招聘任务页保持一致）
+const greetingModes=[["strict_core","核心要求全部满足"],["matrix","智能矩阵权重"]];
+const greetingModeLabels={strict_core:"核心要求全部满足",strict_all:"所有条件都满足（最严）",
   weighted:"核心差一点，加分项补足",matrix:"智能矩阵权重"};
-// 历史草稿/岗位若存的是已下线的模式，仍然显示出来，避免下拉对不上
+const greetingModeDesc={
+  strict_core:"核心全满即通过，加分项仅影响排序",
+  matrix:"自定义权重与达标阈值",
+  weighted:"核心达标后用加分项补足",
+  strict_all:"核心与加分项全部满足才通过",
+};
+// 历史草稿/岗位若存的是已下线的模式，仍然显示出来，避免选项对不上
 function greetingModeOptions(mode) {
   const options=greetingModes.slice();
   if(!options.some(([value])=>value===mode))options.push([mode,greetingModeLabels[mode]||mode]);
@@ -224,6 +232,110 @@ function greetingMatrixStore() {
     core:(core.length?core:[""]).map(text=>({text,weight:share(core.length),must_pass:false})),
     bonus:bonus.map(text=>({text,weight:5}))
   };
+}
+// 切离智能矩阵模式时把当前矩阵条目回写到草稿文本，避免用户输入丢失
+function syncGreetingMatrixToDraft(fields) {
+  if(!workspace.greetingMatrix) return fields;
+  const core=(workspace.greetingMatrix.core||[]).map(row=>String(row.text||"").trim()).filter(Boolean).join("\n");
+  const bonus=(workspace.greetingMatrix.bonus||[]).map(row=>String(row.text||"").trim()).filter(Boolean).join("\n");
+  return {...fields,criteria:core,preferences:bonus};
+}
+// 判断新招呼表单当前是否已填写至少一条核心要求
+function greetingHasCriteria() {
+  const draft=workspace.newGreetingDraft||{};
+  if(greetingMode()==="matrix") {
+    const store=greetingMatrixStore();
+    return (store.core||[]).some(row=>String(row.text||"").trim());
+  }
+  return Boolean(String(draft.criteria||"").trim());
+}
+// 判断新招呼表单是否已有核心要求或加分项，用于 JD 导入前决定是否提示覆盖确认
+function hasGreetingExistingCriteria() {
+  const draft=workspace.newGreetingDraft||{};
+  const hasText=Boolean(String(draft.criteria||"").trim() || String(draft.preferences||"").trim());
+  const hasMatrix=Boolean(workspace.greetingMatrix && (
+    (workspace.greetingMatrix.core||[]).some(row=>String(row.text||"").trim()) ||
+    (workspace.greetingMatrix.bonus||[]).some(row=>String(row.text||"").trim())
+  ));
+  return hasText || hasMatrix;
+}
+// 将 /api/jd-import 返回的核心要求与加分项回填到新招呼自动回复表单（同时兼容普通与矩阵模式）
+function applyGreetingJdImport(coreList, bonusList, sourceLabel) {
+  const clampWeight=value=>Math.max(1,Math.min(10,Math.round(Number(value)||1)));
+  const coreRows=coreList.map(item=>({text:String(item.text||"").trim(),must_pass:item.must_pass===true,weight:clampWeight(item.weight)})).filter(row=>row.text);
+  const bonusRows=bonusList.map(item=>({text:String(item.text||"").trim(),weight:clampWeight(item.weight)})).filter(row=>row.text);
+  workspace.greetingMatrix={
+    core:coreRows.length?coreRows:[{text:"",must_pass:false,weight:5}],
+    bonus:bonusRows
+  };
+  const form=$("#new-greeting-form");
+  const baseFields=form?Object.fromEntries(new FormData(form)):(workspace.newGreetingDraft||{});
+  const criteria=coreRows.map(row=>row.text).join("\n");
+  const preferences=bonusRows.map(row=>row.text).join("\n");
+  saveNewGreetingDraft({...baseFields,criteria,preferences});
+  const mustCount=coreRows.filter(row=>row.must_pass===true).length;
+  const mustNote=mustCount>0?"（含 "+mustCount+" 条硬性必选，可按需调整）":"（默认非必须满足，可按需勾选）";
+  workspace.greetingJdImportNote="已从「"+sourceLabel+"」解析出 "+coreRows.length+" 条核心要求、"+bonusRows.length+" 条加分项"+mustNote;
+  workspace.greetingJdImportError=false;
+}
+// 生成右侧执行设置卡片内的自动回复策略摘要文案
+function greetingReplySummary(draft) {
+  const hasMismatch=Boolean(String(draft?.mismatch_message||"").trim());
+  return hasMismatch
+    ?"符合条件自动发送匹配话术，明确不符合时发送不匹配话术"
+    :"仅向符合条件者发送匹配话术，不匹配者不发送消息";
+}
+// 生成右侧「执行进度」卡片的三步状态列表
+function greetingSteps() {
+  const draft=workspace.newGreetingDraft||{};
+  const hasJob=Boolean(String(draft.job||"").trim());
+  const hasCriteria=greetingHasCriteria();
+  const hasMessage=Boolean(String(draft.message??"您好，方便发一份简历吗？我这边先看一下。").trim());
+  const run=currentGreetingRun();
+  const isRunning=Boolean(run && ["queued","running"].includes(run.status));
+  const isCompleted=Boolean(run && run.status==="completed");
+  const isFailed=Boolean(run && ["failed","interrupted"].includes(run.status));
+  const phaseNames={starting:"正在启动",parsing_greeting_requirements:"正在解析岗位要求",
+    opening_greeting_chat:"正在打开 BOSS 沟通页",loading_new_greetings:"正在读取未读名单",
+    checking_new_greetings:"正在核对会话",reading_new_greeting_resume:"正在读取简历",
+    evaluating_new_greeting:"正在按岗位规则评估",sending_new_greeting_reply:"正在发送回复"};
+  const progress=run?.progress||{};
+  const progressText=isRunning?(run.status==="queued"?"任务已提交，等待执行":
+    (phaseNames[progress.phase]||"正在执行")+
+    (Number.isInteger(progress.total)&&progress.total>0?" · 已处理 "+Math.max(0,Math.min(progress.checked||0,progress.total))+"/"+progress.total+" 人":"")):"";
+  const configSub=isRunning || isCompleted?"已完成岗位、规则与回复话术配置":
+    !hasJob?"请先在左侧选择 BOSS 岗位":
+    !hasCriteria?"请填写核心要求或点击「填入示例」":
+    !hasMessage?"请填写匹配时自动回复话术":
+    "条件已就绪，点击上方预览或开始自动回复";
+  const runSub=isRunning?progressText:
+    isCompleted?(run.result?.dryRun?"已完成未读名单预览，可继续执行筛选回复":
+      "本批核验 "+(run.result?.snapshotCount??0)+" 位，已发送 "+(run.result?.successCount??0)+" 位"):
+    isFailed?"本轮未能完成，可检查下方状态后重试":
+    "预览未读名单或执行筛选并自动回复";
+  const resultSub=isCompleted?"已生成逐人匹配度与发送依据，可在下方展开查看":
+    "执行完成后查看匹配度与发送依据";
+  const stepItems=[
+    {label:"配置条件",sub:configSub},
+    {label:"筛选与回复",sub:runSub},
+    {label:"查看依据",sub:resultSub},
+  ];
+  const current=isCompleted?3:(isRunning || isFailed)?2:1;
+  return stepItems.map((step,i)=>{
+    const idx=i+1;
+    const cls=idx===current?"current":idx<current?"complete":"";
+    return '<li class="'+cls+'"'+(idx===current?' aria-current="step"':'')+
+      '><span class="step-dot">'+(idx<current?"✓":idx)+'</span>'+
+      '<span class="step-info"><strong class="step-title">'+step.label+'</strong>'+
+      '<small class="step-sub">'+escape(step.sub)+'</small></span></li>';
+  }).join("");
+}
+// 局部刷新右侧执行进度与回复策略摘要，避免重建表单导致输入失焦
+function refreshGreetingSide() {
+  const stepsEl=$("#greeting-steps");
+  if(stepsEl)stepsEl.innerHTML=greetingSteps();
+  const summaryEl=$("#greeting-reply-summary");
+  if(summaryEl)summaryEl.textContent=greetingReplySummary(workspace.newGreetingDraft||{});
 }
 function greetingMatrixSection(kind) {
   const isCore=kind==="core";
@@ -266,61 +378,164 @@ function refreshGreetingMatrix(kind) {
   });
 }
 function newGreetingPanel() {
-  if(workspace.mode==="mock") return "";
+  if(workspace.mode==="mock") {
+    return '<section class="task-card"><p class="muted">当前为离线演示模式，请在连接模式下使用「新招呼自动回复」。</p></section>';
+  }
   const draft=workspace.newGreetingDraft||{};
+  const selectedJob=workspace.published_jobs.includes(draft.job)?draft.job:"";
   const jobs=workspace.published_jobs.map(name=>'<option value="'+escape(name)+'" '+
-    (name===draft.job?"selected":"")+'>'+escape(name)+'</option>').join("");
+    (name===selectedJob?"selected":"")+'>'+escape(name)+'</option>').join("");
   const mode=greetingMode();
   const matrix=mode==="matrix";
-  const policy=greetingJobPolicy(draft.job);
+  const policy=greetingJobPolicy(selectedJob);
   const corePct=draft.min_core_percent ?? policy.min_core_percent ?? 70;
   const bonusPct=draft.min_bonus_percent ?? policy.min_bonus_percent ?? 40;
-  return actionPanel("批量筛选与回复", jobs?'<form class="form" id="new-greeting-form">'+
-    '<div class="form-row-top is-3col">'+
-    '<label>BOSS 岗位<select name="job" required><option value="">请选择</option>'+jobs+'</select></label>'+
-    '<label>判定规则<select name="decision_mode">'+
-      greetingModeOptions(mode).map(([value,text])=>'<option value="'+value+'"'+(mode===value?' selected':'')+'>'+escape(text)+'</option>').join("")+
-    '</select></label>'+
-    '<label>本批最多检查<input name="count" type="number" min="1" max="10" required value="'+escape(draft.count??5)+'"></label>'+
+  const sync=typeof syncStatus==="function"?syncStatus():"";
+  const activeRun=currentGreetingRun();
+  const isBusy=Boolean(activeRun && ["queued","running"].includes(activeRun.status));
+  const syncBusy=workspace.runs.some(run=>run.action==="sync" && ["queued","running"].includes(run.status));
+  const modeCards=greetingModeOptions(mode).map(([value,text])=>'<label class="policy-card'+(mode===value?' is-selected':'')+'">'+
+    '<input type="radio" name="decision_mode" value="'+value+'"'+(mode===value?' checked':'')+'>'+
+    '<span class="policy-radio-dot" aria-hidden="true"></span>'+
+    '<span class="policy-card-body"><span class="policy-card-title">'+escape(text)+
+    (value==="strict_core"?'<em class="policy-rec-tag">推荐</em>':'')+
+    '</span><span class="policy-card-desc">'+escape(greetingModeDesc[value] || greetingHints[value] || "")+
+    '</span></span></label>').join("");
+  const primaryLabel=!selectedJob?"请先选择 BOSS 岗位":isBusy?"正在执行…":"筛选并自动回复";
+  return '<form class="task-console enter" id="new-greeting-form">'+
+    '<div class="task-main">'+
+      '<section class="task-card task-job-card">'+
+        '<div class="task-job-row greeting-job-row">'+
+          '<label class="task-job-label" for="greeting-job">BOSS 岗位</label>'+
+          '<div class="task-job-controls">'+
+            '<select id="greeting-job" name="job" required><option value="">请先选择岗位</option>'+jobs+'</select>'+
+            '<button type="button" class="button task-sync-btn" data-op="sync"'+(syncBusy?' disabled':'')+'>同步岗位</button>'+
+          '</div>'+
+        '</div>'+
+        (sync?'<p class="task-sync-meta greeting-sync-meta"><span id="greeting-sync" role="status">'+escape(sync)+'</span></p>':'')+
+        (workspace.published_jobs.length?'':'<p class="notice">暂无岗位。请先点击「同步岗位」。</p>')+
+        '<hr class="task-card-divider">'+
+        '<div class="task-policy-block">'+
+          '<div class="task-policy-head"><span class="task-job-label">判定规则</span>'+
+            '<span class="greeting-policy-priority">优先级：本页选择 &gt; 岗位默认规则</span>'+
+          '</div>'+
+          '<div class="policy-cards is-horizontal" role="radiogroup" aria-label="判定规则">'+modeCards+'</div>'+
+          (matrix?
+            '<div class="policy-matrix greeting-policy-matrix">'+
+              '<div class="matrix-param"><label>核心最低达标率 <span class="matrix-unit"><input name="min_core_percent" type="number" min="0" max="100" value="'+escape(corePct)+'">%</span></label><small>低于此比例直接不合适，不再看加分项</small></div>'+
+              '<div class="matrix-param"><label>加分补足达标率 <span class="matrix-unit"><input name="min_bonus_percent" type="number" min="0" max="100" value="'+escape(bonusPct)+'">%</span></label><small>核心未全满时的加分门槛（加分项少于 3 条时仅作加分）</small></div>'+
+            '</div>':
+            '<p class="task-helper greeting-policy-hint" id="greeting-policy-hint">'+escape(greetingHints[mode]||"")+'</p>')+
+        '</div>'+
+      '</section>'+
+      '<section class="task-card task-criteria-card">'+
+        '<div class="task-card-head">'+
+          '<h2>填写筛选条件与加分项</h2>'+
+          '<div class="controls">'+
+            '<button type="button" class="button is-small is-soft" data-use-greeting-requirements="1">复用该岗位要求</button>'+
+            '<button type="button" class="button is-small task-example-btn" data-use-greeting-example="1">填入示例</button>'+
+          '</div>'+
+        '</div>'+
+        (matrix?
+          '<div id="greeting-matrix-requirements">'+greetingMatrixSection("core")+greetingMatrixSection("bonus")+'</div>':
+          '<div class="req-group"><label class="req-field" for="greeting-criteria">'+
+            '<span class="req-label"><span>1. 核心要求</span><span class="req-badge is-core">必须满足</span></span>'+
+            '<textarea id="greeting-criteria" name="criteria" rows="4" maxlength="5000" required '+
+            'placeholder="每行一条，例如：&#10;本科及以上&#10;计算机类专业">'+escape(draft.criteria||"")+'</textarea></label></div>'+
+          '<div class="req-group"><label class="req-field" for="greeting-preferences">'+
+            '<span class="req-label"><span>2. 加分项</span><span class="req-badge is-bonus">优先考虑</span></span>'+
+            '<textarea id="greeting-preferences" name="preferences" rows="3" maxlength="5000" '+
+            'placeholder="每行一条，例如：&#10;人工智能或计算机科学与技术专业&#10;有 AI Agent 实操经验">'+escape(draft.preferences||"")+'</textarea></label></div>')+
+        '<p class="task-helper">逐条填写自动区分必选与优先；执行时将核验候选人在线简历并展示判断依据。</p>'+
+      '</section>'+
+      '<section class="task-card greeting-reply-card">'+
+        '<div class="task-card-head">'+
+          '<h2>自动回复话术</h2>'+
+          '<span class="greeting-card-tip">符合必发，不匹配留空不发</span>'+
+        '</div>'+
+        '<div class="form-grid-2 greeting-reply-grid">'+
+          '<label class="req-field" for="greeting-message">'+
+            '<span class="req-label"><span>匹配时回复</span><span class="req-badge is-core">必发</span></span>'+
+            '<textarea id="greeting-message" name="message" rows="3" maxlength="2000" required>'+
+            escape(draft.message??"您好，方便发一份简历吗？我这边先看一下。")+'</textarea></label>'+
+          '<label class="req-field" for="greeting-mismatch-message">'+
+            '<span class="req-label"><span>不匹配时回复</span><span class="req-badge is-bonus">可选 · 留空不发</span></span>'+
+            '<textarea id="greeting-mismatch-message" name="mismatch_message" rows="3" maxlength="2000" '+
+            'placeholder="留空时不向不匹配的候选人发送消息">'+escape(draft.mismatch_message||"")+'</textarea></label>'+
+        '</div>'+
+      '</section>'+
     '</div>'+
-    '<div class="form-note-row">'+
-    '<p class="muted" id="greeting-policy-hint">'+escape(greetingHints[mode]||"")+'（优先级：本页选择 &gt; 岗位默认规则）</p>'+
-    '<div class="controls">'+
-    '<button type="button" class="button is-small is-soft" data-use-greeting-requirements="1">复用该岗位的招聘要求</button>'+
-    '<button type="button" class="button is-small" data-use-greeting-example="1">使用填写示例</button>'+
-    '</div></div>'+
-    (matrix?
-      '<div id="greeting-matrix-requirements">'+
-        '<div class="policy-matrix">'+
-          '<div class="matrix-param"><label>核心最低达标率 <span class="matrix-unit"><input name="min_core_percent" type="number" min="0" max="100" value="'+escape(corePct)+'">%</span></label><small>低于此比例直接不合适，不再看加分项</small></div>'+
-          '<div class="matrix-param"><label>加分补足达标率 <span class="matrix-unit"><input name="min_bonus_percent" type="number" min="0" max="100" value="'+escape(bonusPct)+'">%</span></label><small>核心未全满时的加分门槛（加分项少于 3 条时仅作加分）</small></div>'+
-        '</div>'+greetingMatrixSection("core")+greetingMatrixSection("bonus")+
-      '</div>':
-      '<div class="form-grid-2">'+
-      '<label>核心要求（每行一条，必须满足）<textarea name="criteria" rows="4" maxlength="5000" required '+
-      'placeholder="例如：本科及以上&#10;计算机类专业">'+escape(draft.criteria||"")+'</textarea></label>'+
-      '<label>加分项（每行一条，可选）<textarea name="preferences" rows="4" maxlength="5000" '+
-      'placeholder="例如：人工智能或计算机科学与技术专业">'+escape(draft.preferences||"")+'</textarea></label>'+
-      '</div>')+
-    '<div class="form-grid-2">'+
-    '<label>匹配时回复<textarea name="message" rows="3" maxlength="2000" required>'+
-    escape(draft.message??"您好，方便发一份简历吗？我这边先看一下。")+'</textarea></label>'+
-    '<label>不匹配时回复（可选）<textarea name="mismatch_message" rows="3" maxlength="2000" '+
-    'placeholder="留空时不向不匹配的候选人发送消息">'+escape(draft.mismatch_message||"")+'</textarea></label>'+
+    '<aside class="task-side-col">'+
+      '<div class="task-side">'+
+        '<h2 class="task-side-title">执行设置</h2>'+
+        '<label class="task-count-row" for="greeting-count">'+
+          '<span>本批最多检查</span>'+
+          '<span class="task-count-input"><input id="greeting-count" name="count" type="number" min="1" max="10" step="1" required value="'+escape(draft.count??5)+'"><i>人</i></span>'+
+        '</label>'+
+        '<hr class="task-side-divider">'+
+        '<div class="greeting-side-summary">'+
+          '<span class="greeting-side-label">回复策略</span>'+
+          '<p id="greeting-reply-summary" class="task-side-note">'+escape(greetingReplySummary(draft))+'</p>'+
+        '</div>'+
+        '<hr class="task-side-divider">'+
+        '<div class="task-side-actions">'+
+          '<button type="submit" class="button is-primary task-parse-btn" value="reply"'+(!selectedJob || isBusy?' disabled':'')+'>'+primaryLabel+'</button>'+
+          '<button type="submit" class="button task-reparse-btn" value="preview"'+(!selectedJob || isBusy?' disabled':'')+'>预览未读名单</button>'+
+        '</div>'+
+      '</div>'+
+      '<section class="task-progress-card" aria-label="新招呼执行进度">'+
+        '<h2 class="task-progress-title">执行进度</h2>'+
+        '<ol id="greeting-steps" class="task-steps">'+greetingSteps()+'</ol>'+
+      '</section>'+
+    '</aside>'+
+  '</form>';
+}
+// 渲染底部全宽的「筛选与自动回复结果」卡片（统一采用招聘任务页左色条状态卡风格）
+function newGreetingResultCard(run) {
+  if(!run) {
+    return '<section class="task-card greeting-result-empty">'+
+      '<div class="task-card-head"><h2>筛选与自动回复结果</h2><span class="task-filter-badge">待执行</span></div>'+
+      '<p class="muted">执行「预览未读名单」或「筛选并自动回复」后，本区会展示本批统计指标、候选人匹配度与逐条简历依据。</p>'+
+    '</section>';
+  }
+  const isRunning=["queued","running"].includes(run.status);
+  const isCompleted=run.status==="completed";
+  const isFailed=run.status==="failed";
+  const toneClass=isCompleted?"is-pass":isFailed?"is-fail":isRunning?"is-running":"is-warn";
+  const pillType=isCompleted?"PASS":isFailed?"FAIL":"UNKNOWN";
+  const date=new Date(run.created);
+  const formatted=Number.isNaN(date.getTime())?"":date.toLocaleString("zh-CN",{hour12:false});
+  const meta=[run.job,actions[run.action],formatted].filter(Boolean).join(" · ");
+  return '<section class="task-run-card '+toneClass+' greeting-run-card" role="status">'+
+    '<div class="task-run-head">'+
+      '<div class="task-run-meta"><span class="task-run-dot" aria-hidden="true"></span><div><h2>筛选与自动回复结果</h2><p>'+
+        escape(meta || "最近一次执行")+'</p></div></div>'+
+      '<div class="task-run-right"><span class="pill '+pillType+'">'+escape(phases[run.status] || run.status)+'</span></div>'+
     '</div>'+
-    '<div class="form-footer"><div class="controls">'+
-    '<button type="submit" class="button is-primary" value="reply">筛选并自动回复</button>'+
-    '<button type="submit" class="button" value="preview">预览未读名单</button>'+
-    '</div>'+
-    '<button type="button" class="button subtle" data-launch-page="chat">打开 BOSS 沟通页</button>'+
-    '</div></form>':
-    '<p>请先同步 BOSS 岗位。</p>'+button("同步岗位","op","sync"));
+    '<div class="task-run-body">'+renderRun(run,"body")+'</div>'+
+  '</section>';
 }
 operationPages.chat=()=>{
   const run=currentGreetingRun();
-  return title("新招呼自动回复","按岗位筛选未读新招呼，查看匹配度和每位候选人的发送依据。")+
-    newGreetingPanel()+actionPanel("筛选与自动回复结果",
-      run?renderRun(run,true):'<p>本页会展示候选人的匹配度、发送状态和判断依据。</p>');
+  return '<div class="task-header enter">'+
+      '<div class="task-header-copy"><h1>新招呼自动回复</h1>'+
+        '<p class="subtitle">选定岗位与判定规则，填写筛选条件与自动回复话术，按未读新招呼自动核验并发送</p></div>'+
+      (workspace.mode!=="mock"?
+        '<div class="task-jd-import"><div class="task-jd-import-row">'+
+          '<button type="button" class="button task-jd-btn'+(state.jdImporting?' is-loading':'')+'" data-open-jd-import="chat"'+(state.jdImporting?' disabled':'')+'>'+
+            '<svg class="icon" aria-hidden="true"><use href="#i-jd"></use></svg>'+
+            '<span>'+(state.jdImporting?'正在解析 JD…':'导入岗位 JD')+'</span>'+
+          '</button>'+
+          '<button type="button" class="button task-jd-btn" data-launch-page="chat">'+
+            '<svg class="icon" aria-hidden="true"><use href="#i-chat"></use></svg>'+
+            '<span>打开 BOSS 沟通页</span>'+
+          '</button>'+
+        '</div>'+
+        (workspace.greetingJdImportNote?'<p class="task-jd-status'+(workspace.greetingJdImportError?' is-error':'')+'" role="status">'+escape(workspace.greetingJdImportNote)+'</p>':'')+
+        '</div>':'')+
+    '</div>'+
+    newGreetingPanel()+
+    newGreetingResultCard(run);
 };
 
 const faqCategories={company:"公司介绍",job:"岗位与工作时间",compensation:"薪资福利",department:"部门与团队"};
@@ -497,22 +712,40 @@ document.addEventListener("click",async event=>{
     if(data.useGreetingRequirements || data.useGreetingExample){
       const form=$("#new-greeting-form");
       const name=form.elements.job.value;
+      const isMatrix=greetingMode()==="matrix";
+      let coreText="", bonusText="", reusedMatrix=null;
       if(data.useGreetingExample){
-        form.elements.criteria.value="本科及以上\n计算机类专业\n有 AI Agent 实操经验";
-        form.elements.preferences.value="人工智能或计算机科学与技术专业";
+        coreText="本科及以上\n计算机类专业\n有 AI Agent 实操经验";
+        bonusText="人工智能或计算机科学与技术专业";
       }else{
         if(!name)throw new Error("请先选择 BOSS 岗位");
         const taskJob=workspace.job_records.find(job=>job.job_id===state.job);
         const sameJob=taskJob?.job_name===name;
         const taskCore=sameJob?[state.request,state.coreLines].filter(value=>value?.trim()).join("\n"):"";
         const saved=workspace.jobs.find(job=>job.name===name)?.request;
-        const core=taskCore||saved;
-        if(!core?.trim())throw new Error("该岗位暂无可复用的要求。可使用示例或逐条填写。");
-        form.elements.criteria.value=core;
-        form.elements.preferences.value=taskCore?state.bonusLines:"";
+        coreText=taskCore||saved||"";
+        bonusText=taskCore?(state.bonusLines||""):"";
+        if(isMatrix && sameJob && Array.isArray(state.matrixCore) && state.matrixCore.some(row=>String(row.text||"").trim())) {
+          reusedMatrix={
+            core:state.matrixCore.map(row=>({text:String(row.text||"").trim(),weight:Math.max(1,Math.min(10,Number(row.weight)||1)),must_pass:Boolean(row.must_pass)})).filter(row=>row.text),
+            bonus:(state.matrixBonus||[]).map(row=>({text:String(row.text||"").trim(),weight:Math.max(1,Math.min(10,Number(row.weight)||1))})).filter(row=>row.text),
+          };
+          coreText=reusedMatrix.core.map(row=>row.text).join("\n");
+          bonusText=reusedMatrix.bonus.map(row=>row.text).join("\n");
+        }
+        if(!coreText.trim())throw new Error("该岗位暂无可复用的要求。可使用示例或逐条填写。");
       }
-      saveNewGreetingDraft(Object.fromEntries(new FormData(form)));
-      form.elements.criteria.focus();
+      if(isMatrix){
+        workspace.greetingMatrix=reusedMatrix || null;
+        saveNewGreetingDraft({...Object.fromEntries(new FormData(form)),criteria:coreText,preferences:bonusText});
+        render();
+      }else{
+        form.elements.criteria.value=coreText;
+        form.elements.preferences.value=bonusText;
+        saveNewGreetingDraft(Object.fromEntries(new FormData(form)));
+        refreshGreetingSide();
+        form.elements.criteria.focus();
+      }
     }
     if(data.browserCheck){workspace.browser=await api("/api/browser");render();}
     if(data.refresh)await refreshWorkspace(true);
@@ -563,7 +796,11 @@ content.addEventListener("input",event=>{
       }
     }
   }
-  if(event.target.form?.id==="new-greeting-form")saveNewGreetingDraft(Object.fromEntries(new FormData(event.target.form)));
+  if(event.target.form?.id==="new-greeting-form"){
+    const fields=Object.fromEntries(new FormData(event.target.form));
+    saveNewGreetingDraft(greetingMode()==="matrix"?syncGreetingMatrixToDraft(fields):fields);
+    refreshGreetingSide();
+  }
   if(event.target.id==="chat-message")workspace.message=event.target.value;
 });
 content.addEventListener("change",event=>{
@@ -574,10 +811,12 @@ content.addEventListener("change",event=>{
     render();
   }
   if(event.target.form?.id==="new-greeting-form" && event.target.name==="decision_mode"){
+    const prevMode=greetingMode();
     const mode=event.target.value;
-    const fields={...Object.fromEntries(new FormData(event.target.form)),decision_mode:mode};
+    let fields={...Object.fromEntries(new FormData(event.target.form)),decision_mode:mode};
+    if(prevMode==="matrix" && mode!=="matrix") fields=syncGreetingMatrixToDraft(fields);
     if(mode==="matrix")workspace.greetingMatrix=null;
-    workspace.newGreetingDraft=fields;
+    saveNewGreetingDraft(fields);
     render();
     return;
   }
@@ -612,8 +851,8 @@ content.addEventListener("change",event=>{
   if(event.target.form?.id==="new-greeting-form" && event.target.name==="job"){
     const job=workspace.jobs.find(item=>item.name===event.target.value);
     workspace.greetingMatrix=null;
-    workspace.newGreetingDraft={...Object.fromEntries(new FormData(event.target.form)),
-      job:event.target.value,criteria:job?.request||"",preferences:""};
+    saveNewGreetingDraft({...Object.fromEntries(new FormData(event.target.form)),
+      job:event.target.value,criteria:job?.request||"",preferences:""});
     render();
   }
   if(event.target.id==="conversation-target"){workspace.conversation=event.target.value;render();}
@@ -710,7 +949,7 @@ setInterval(async ()=>{
     const progress=$("[data-greeting-progress]");
     if(progress){
       const run=workspace.runs.find(item=>item.id===progress.dataset.greetingProgress);
-      if(run && ["queued","running"].includes(run.status))progress.innerHTML=greetingProgress(run);
+      if(run && ["queued","running"].includes(run.status)){progress.innerHTML=greetingProgress(run);refreshGreetingSide();}
       else if(run){render();return;}
     }
     const finished=active && ["queued","running"].includes(active) && !["queued","running"].includes(selectedRun()?.status);
