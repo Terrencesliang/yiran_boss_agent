@@ -6,38 +6,39 @@ module.exports = {
   theme: {
     extend: {
       colors: {
-        canvas: "#f7f8fb",
+        // 青芽平铺 · 柔和嫩绿主题色板
+        canvas: "#f9fcf8",
         surface: "#ffffff",
         ink: {
-          DEFAULT: "#0b1220",
-          soft: "#243049",
-          mute: "#5b6880",
-          faint: "#8b96ab",
+          DEFAULT: "#1a2b1f",
+          soft: "#3d5243",
+          mute: "#647a6a",
+          faint: "#8fa394",
         },
         line: {
-          DEFAULT: "#e6e9f0",
-          strong: "#d6dbe6",
+          DEFAULT: "#e0ece0",
+          strong: "#c9dfc8",
         },
         brand: {
-          50: "#eef3ff",
-          100: "#dfe8ff",
-          200: "#c7d7fe",
-          300: "#a5bcfd",
-          400: "#5b86f9",
-          500: "#3b6cf6",
-          600: "#2f5be0",
-          700: "#2749b8",
+          50: "#eff9ec",
+          100: "#dff3da",
+          200: "#bfe5b7",
+          300: "#97d58d",
+          400: "#78c86e",
+          500: "#4da753",
+          600: "#2b6d3b",
+          700: "#21572e",
         },
-        ok: { 50: "#e9f8f1", 100: "#d3f2e5", 500: "#12a676", 600: "#0d8f66", 700: "#0a7353" },
-        warn: { 50: "#fdf4e3", 100: "#f9e8c8", 500: "#c2810f", 600: "#a2690a", 700: "#855405" },
+        ok: { 50: "#e8f7ea", 100: "#d0efda", 500: "#2d9c5a", 600: "#237e47", 700: "#1b6337" },
+        warn: { 50: "#fdf6e4", 100: "#f9e9c4", 500: "#c2810f", 600: "#a2690a", 700: "#855405" },
         bad: { 50: "#fdeef1", 100: "#fadce3", 500: "#d24a63", 600: "#c33a54", 700: "#a02c44" },
         conflict: { 50: "#fdf1e8", 100: "#f9e2d3", 500: "#c4611f", 600: "#b3541e", 700: "#934415" },
-        violet: { 400: "#8b5cf6", 500: "#7c4dff" },
+        violet: { 400: "#78c86e", 500: "#4da753" },
       },
       fontFamily: {
         sans: [
-          "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Microsoft YaHei",
-          "PingFang SC", "Hiragino Sans GB", "sans-serif",
+          "PingFang SC", "-apple-system", "BlinkMacSystemFont", "Segoe UI",
+          "Microsoft YaHei", "Hiragino Sans GB", "sans-serif",
         ],
         mono: ["ui-monospace", "SFMono-Regular", "Cascadia Mono", "Consolas", "monospace"],
       },
@@ -45,9 +46,9 @@ module.exports = {
         xl2: "14px",
       },
       boxShadow: {
-        card: "0 1px 2px rgba(11,18,32,.05)",
-        lift: "0 10px 28px -22px rgba(11,18,32,.45)",
-        pop: "0 28px 60px -30px rgba(8,14,28,.55)",
+        card: "0 1px 2px rgba(26,43,31,.04)",
+        lift: "0 10px 26px -20px rgba(26,43,31,.24)",
+        pop: "0 24px 56px -24px rgba(20,38,25,.35)",
       },
       keyframes: {
         "fade-up": {
@@ -64,16 +65,8 @@ module.exports = {
         },
         "fade": { from: { opacity: "0" }, to: { opacity: "1" } },
         "pulse-soft": {
-          "0%, 100%": { opacity: "1", boxShadow: "0 0 0 0 rgba(18,166,118,.35)" },
-          "50%": { opacity: ".75", boxShadow: "0 0 0 4px rgba(18,166,118,0)" },
-        },
-        "drift-a": {
-          from: { transform: "translate3d(0,0,0) scale(1)" },
-          to: { transform: "translate3d(40px,50px,0) scale(1.15)" },
-        },
-        "drift-b": {
-          from: { transform: "translate3d(0,0,0) scale(1.1)" },
-          to: { transform: "translate3d(-40px,-30px,0) scale(.95)" },
+          "0%, 100%": { opacity: "1", boxShadow: "0 0 0 0 rgba(120,200,110,.45)" },
+          "50%": { opacity: ".75", boxShadow: "0 0 0 4px rgba(120,200,110,0)" },
         },
         "sheen": {
           from: { transform: "translateX(-130%) skewX(-12deg)" },

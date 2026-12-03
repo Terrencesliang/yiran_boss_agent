@@ -288,12 +288,19 @@ function newGreetingPanel() {
   const corePct=draft.min_core_percent ?? policy.min_core_percent ?? 60;
   const bonusPct=draft.min_bonus_percent ?? policy.min_bonus_percent ?? 80;
   return actionPanel("批量筛选与回复", jobs?'<form class="form" id="new-greeting-form">'+
-    '<p>按岗位读取未读新招呼。确认执行后，系统用 AI 查看在线简历，按岗位判定结果发送对应正文。</p>'+
+    '<div class="form-row-top is-3col">'+
     '<label>BOSS 岗位<select name="job" required><option value="">请选择</option>'+jobs+'</select></label>'+
     '<label>判定规则<select name="decision_mode">'+
       greetingModeOptions(mode).map(([value,text])=>'<option value="'+value+'"'+(mode===value?' selected':'')+'>'+escape(text)+'</option>').join("")+
     '</select></label>'+
-    '<p class="muted" id="greeting-policy-hint">'+escape(greetingHints[mode]||"")+'</p>'+
+    '<label>本批最多检查<input name="count" type="number" min="1" max="10" required value="'+escape(draft.count??5)+'"></label>'+
+    '</div>'+
+    '<div class="form-note-row">'+
+    '<p class="muted" id="greeting-policy-hint">'+escape(greetingHints[mode]||"")+'（优先级：本页选择 &gt; 岗位默认规则）</p>'+
+    '<div class="controls">'+
+    '<button type="button" class="button is-small is-soft" data-use-greeting-requirements="1">复用该岗位的招聘要求</button>'+
+    '<button type="button" class="button is-small" data-use-greeting-example="1">使用填写示例</button>'+
+    '</div></div>'+
     (matrix?
       '<div id="greeting-matrix-requirements">'+
         '<div class="policy-matrix">'+
@@ -301,21 +308,24 @@ function newGreetingPanel() {
           '<div class="matrix-param"><label>加分补足达标率 <span class="matrix-unit"><input name="min_bonus_percent" type="number" min="0" max="100" value="'+escape(bonusPct)+'">%</span></label><small>核心未全满时，加分项需达到此比例</small></div>'+
         '</div>'+greetingMatrixSection("core")+greetingMatrixSection("bonus")+
       '</div>':
-      '<label>核心要求（每行一条，必须满足）<textarea name="criteria" rows="3" maxlength="5000" required '+
+      '<div class="form-grid-2">'+
+      '<label>核心要求（每行一条，必须满足）<textarea name="criteria" rows="4" maxlength="5000" required '+
       'placeholder="例如：本科及以上&#10;计算机类专业">'+escape(draft.criteria||"")+'</textarea></label>'+
-      '<label>加分项（每行一条，可选）<textarea name="preferences" rows="2" maxlength="5000" '+
-      'placeholder="例如：人工智能或计算机科学与技术专业">'+escape(draft.preferences||"")+'</textarea></label>')+
-    '<p class="muted">判定规则优先级：本页选择 &gt; 招聘任务中该岗位的默认规则。</p>'+
-    '<div class="controls">'+button("复用该岗位的招聘要求","use-greeting-requirements","1")+
-    button("使用填写示例","use-greeting-example","1")+'</div>'+
-    '<label>匹配时回复<textarea name="message" rows="2" maxlength="2000" required>'+
+      '<label>加分项（每行一条，可选）<textarea name="preferences" rows="4" maxlength="5000" '+
+      'placeholder="例如：人工智能或计算机科学与技术专业">'+escape(draft.preferences||"")+'</textarea></label>'+
+      '</div>')+
+    '<div class="form-grid-2">'+
+    '<label>匹配时回复<textarea name="message" rows="3" maxlength="2000" required>'+
     escape(draft.message??"您好，方便发一份简历吗？我这边先看一下。")+'</textarea></label>'+
-    '<label>不匹配时回复（可选）<textarea name="mismatch_message" rows="2" maxlength="2000" '+
+    '<label>不匹配时回复（可选）<textarea name="mismatch_message" rows="3" maxlength="2000" '+
     'placeholder="留空时不向不匹配的候选人发送消息">'+escape(draft.mismatch_message||"")+'</textarea></label>'+
-    '<label>本批最多检查<input name="count" type="number" min="1" max="10" required value="'+escape(draft.count??5)+'"></label>'+
-    '<div class="controls"><button type="submit" class="button" value="preview">预览未读名单</button>'+
+    '</div>'+
+    '<div class="form-footer"><div class="controls">'+
     '<button type="submit" class="button is-primary" value="reply">筛选并自动回复</button>'+
-    button("打开 BOSS 沟通页","launch-page","chat")+'</div></form>':
+    '<button type="submit" class="button" value="preview">预览未读名单</button>'+
+    '</div>'+
+    '<button type="button" class="button subtle" data-launch-page="chat">打开 BOSS 沟通页</button>'+
+    '</div></form>':
     '<p>请先同步 BOSS 岗位。</p>'+button("同步岗位","op","sync"));
 }
 operationPages.chat=()=>{
