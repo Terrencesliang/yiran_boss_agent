@@ -495,31 +495,187 @@
   }
   #review-feedback, #study-feedback { @apply min-h-[1em] text-[12.5px] text-brand-700; }
 
-  /* --- 招聘任务流程 ----------------------------------------------------- */
+  /* --- 招聘任务流程（方案 A · 双栏指挥台） -------------------------------- */
+  .task-header {
+    @apply mb-5 flex flex-wrap items-center justify-between gap-x-6 gap-y-3 border-b border-line pb-4;
+  }
+  .task-header-copy h1 { @apply m-0 text-[24px] font-semibold tracking-[-.02em] text-ink; }
+  .task-header-copy .subtitle { @apply mt-1 text-[12.5px] text-ink-mute; }
+
   .task-steps {
-    @apply m-0 mb-1 grid list-none grid-cols-5 gap-2 p-0;
+    @apply m-0 flex flex-wrap items-center gap-y-2 p-0 list-none;
   }
   .task-steps li {
-    @apply flex items-center gap-2.5 rounded-xl border border-line bg-surface px-3 py-2.5 text-[12.5px] text-ink-mute;
+    @apply relative flex items-center gap-1.5 text-[12.5px] font-medium text-ink-faint;
+  }
+  .task-steps li + li::before {
+    content: "";
+    @apply mx-2.5 h-px w-5 shrink-0 bg-line-strong;
   }
   .task-steps li span {
-    @apply grid h-[22px] w-[22px] shrink-0 place-items-center rounded-full bg-[#eef1f8] text-[11px] font-semibold;
+    @apply inline-grid h-[19px] w-[19px] shrink-0 place-items-center rounded-full text-[11px] font-semibold text-ink-faint;
     font-variant-numeric: tabular-nums;
   }
-  .task-steps .current {
-    @apply border-brand-200 bg-brand-50 font-semibold text-brand-700;
-    box-shadow: inset 0 0 0 1px rgba(59, 108, 246, .12);
+  .task-steps li.current {
+    @apply rounded-full bg-brand-600 px-3 py-1.5 font-semibold text-white;
+    box-shadow: 0 4px 12px -6px rgba(43, 109, 59, .65);
   }
-  .task-steps .current span { @apply bg-brand-500 text-white; }
-  .task-steps .complete { @apply text-ink-soft; }
-  .task-steps .complete span { @apply bg-ok-50 text-ok-600; }
+  .task-steps li.current::before { @apply mr-3 bg-brand-300; }
+  .task-steps li.current span { @apply bg-white/20 text-white; }
+  .task-steps li.complete { @apply text-ink-soft; }
+  .task-steps li.complete::before { @apply bg-brand-300; }
+  .task-steps li.complete span { @apply bg-brand-100 text-brand-700; }
+
+  .task-console {
+    @apply grid items-start gap-4;
+    grid-template-columns: minmax(0, 1.95fr) minmax(296px, 1fr);
+  }
+  .task-main { @apply grid min-w-0 gap-4; }
+  .task-card {
+    @apply rounded-xl2 border border-line bg-surface p-5 shadow-card;
+  }
+
+  .task-job-row {
+    @apply grid items-center gap-3;
+    grid-template-columns: 68px minmax(0, 1fr);
+  }
+  .task-job-label {
+    @apply text-[13.5px] font-semibold text-ink;
+  }
+  .task-job-controls {
+    @apply flex min-w-0 items-center gap-2.5;
+  }
+  .task-job-controls select {
+    @apply h-10 flex-1 min-w-0 text-[13.5px] font-medium text-ink;
+  }
+  .task-sync-btn {
+    @apply h-10 shrink-0 px-4 font-medium;
+  }
+  .task-sync-meta {
+    @apply mt-2 pl-[80px] text-[12px] text-ink-mute;
+  }
+  .task-job-card .notice { @apply mb-0 mt-3; }
+
+  .task-card-head {
+    @apply mb-4 flex items-center justify-between gap-3;
+  }
+  .task-card-head h2 { @apply m-0 text-[15px] font-semibold text-ink; }
+  .task-example-btn {
+    @apply h-8 border-line-strong bg-[#f5fbf3] px-3 text-[12px] font-medium text-ink-soft hover:border-brand-300 hover:bg-brand-50 hover:text-brand-700;
+  }
+
+  .req-group + .req-group { @apply mt-4; }
+  .req-field { @apply grid gap-2; }
+  .req-label { @apply flex items-center gap-2 text-[13.5px] font-semibold text-ink; }
+  .req-badge {
+    @apply inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold leading-snug;
+  }
+  .req-badge.is-core { @apply bg-brand-600 text-white; }
+  .req-badge.is-bonus { @apply bg-brand-100 text-brand-700; }
+  .req-field textarea {
+    @apply min-h-[84px] rounded-[10px] border-line-strong bg-[#fcfefd] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-ink;
+  }
+  .req-field textarea:focus { @apply bg-white; }
+  .task-helper { @apply mt-3.5 text-[12px] leading-relaxed text-ink-mute; }
+
+  /* 右侧浅薄荷策略/执行面板 */
+  .task-side {
+    @apply sticky top-[72px] grid min-w-0 gap-4 rounded-xl2 border border-[#d6e9d4] bg-[#f3faf1] p-5;
+    box-shadow: 0 1px 2px rgba(26, 43, 31, .03);
+  }
+  .task-side-title { @apply mb-3 text-[15px] font-semibold text-ink; }
+  .task-side-empty {
+    @apply rounded-xl border border-dashed border-line-strong bg-white/60 px-3.5 py-4 text-[12.5px] leading-relaxed text-ink-mute;
+  }
+  .task-side-divider { @apply m-0 border-0 border-t border-[#dbead9]; }
+
+  .policy-cards { @apply grid gap-2.5; }
+  .policy-card {
+    @apply relative flex cursor-pointer items-start gap-2.5 rounded-xl border border-[#d9ead7] bg-white/75 px-3.5 py-3 transition duration-150;
+  }
+  .policy-card:hover { @apply border-brand-300 bg-white; }
+  .policy-card.is-selected {
+    @apply border-brand-600 bg-white;
+    box-shadow: 0 0 0 1px rgba(43, 109, 59, .14), 0 4px 12px -8px rgba(43, 109, 59, .28);
+  }
+  .policy-card input[type="radio"] {
+    @apply absolute h-0 w-0 opacity-0;
+  }
+  .policy-radio-dot {
+    @apply mt-0.5 grid h-[17px] w-[17px] shrink-0 place-items-center rounded-full border border-[#b9d3b6] bg-white transition duration-150;
+  }
+  .policy-card.is-selected .policy-radio-dot {
+    @apply border-brand-600 bg-brand-600;
+  }
+  .policy-card.is-selected .policy-radio-dot::after {
+    content: "";
+    @apply h-[5px] w-[9px] -translate-y-[1px] rotate-[-45deg] border-b-[1.8px] border-l-[1.8px] border-white;
+  }
+  .policy-card-body { @apply grid min-w-0 gap-0.5; }
+  .policy-card-title { @apply flex flex-wrap items-center gap-1.5 text-[13.5px] font-semibold text-ink; }
+  .policy-rec-tag {
+    @apply rounded-md bg-brand-100 px-1.5 py-0.5 text-[10.5px] font-semibold not-italic leading-none text-brand-700;
+  }
+  .policy-card-desc { @apply text-[12px] leading-snug text-ink-mute; }
+
+  .policy-weighted { @apply mt-3 flex flex-wrap items-center gap-2.5 rounded-lg border border-line bg-white px-3 py-2.5 text-[12px] text-ink-mute; }
+  .policy-weighted[hidden] { display: none; }
+  .policy-weighted input { @apply h-8 w-[64px] text-center; }
+  .policy-matrix.is-compact { @apply mt-3 mb-0 grid-cols-1 gap-2; }
+  .policy-actions { @apply mt-2.5 flex items-center gap-2.5; }
+  #policy-status { @apply text-[11.5px] font-medium text-ok-700; }
+
+  /* 右栏 BOSS 页面筛选折叠区 */
+  .task-side .boss-page-filters { @apply m-0 text-[12.5px] text-ink-soft; }
+  .task-filter-summary {
+    @apply flex cursor-pointer list-none items-center justify-between gap-2 py-0.5 text-[13.5px] font-semibold text-ink;
+  }
+  .task-filter-summary::before { display: none !important; }
+  .task-filter-right { @apply inline-flex items-center gap-2; }
+  .task-filter-badge {
+    @apply rounded-full bg-[#e4f0e2] px-2.5 py-0.5 text-[11.5px] font-medium text-ink-mute;
+  }
+  .task-filter-badge.is-active { @apply bg-brand-100 font-semibold text-brand-700; }
+  .task-chevron {
+    @apply inline-block h-2 w-2 shrink-0 rotate-[-45deg] border-b-[1.6px] border-r-[1.6px] border-ink-mute transition-transform duration-150;
+  }
+  .boss-page-filters[open] .task-chevron { @apply rotate-45; }
+  .task-filter-body {
+    @apply mt-3 rounded-xl border border-[#dcecd9] bg-white p-3.5;
+  }
+  .task-filter-note { @apply mb-3 text-[11.5px] leading-relaxed text-ink-mute; }
+  .task-filter-grid { @apply grid grid-cols-2 gap-2.5; }
+  .task-filter-grid label { @apply grid gap-1 text-[11.5px] font-medium text-ink-soft; }
+  .task-filter-grid select,
+  .task-filter-grid input { @apply h-8 w-full text-[12.5px]; }
+
+  /* 右栏现代拨动开关 */
+  .task-switch-row {
+    @apply flex cursor-pointer select-none items-center justify-between gap-3 text-[13.5px] font-semibold text-ink;
+  }
+  .task-switch { @apply relative inline-flex shrink-0 items-center; }
+  .task-switch input { @apply absolute h-0 w-0 opacity-0; }
+  .task-switch-track {
+    @apply relative inline-block h-[22px] w-[40px] rounded-full bg-[#c5d9c3] transition-colors duration-150;
+  }
+  .task-switch-track::after {
+    content: "";
+    @apply absolute left-[2.5px] top-[2.5px] h-[17px] w-[17px] rounded-full bg-white shadow-sm transition-transform duration-150;
+  }
+  .task-switch input:checked + .task-switch-track { @apply bg-brand-600; }
+  .task-switch input:checked + .task-switch-track::after { transform: translateX(18px); }
+  .task-switch input:focus-visible + .task-switch-track {
+    outline: 2px solid rgb(var(--ring));
+    outline-offset: 2px;
+  }
+
+  .task-parse-btn {
+    @apply mt-1 h-11 w-full rounded-[10px] text-[14px] font-semibold tracking-[.01em];
+    box-shadow: 0 6px 16px -10px rgba(33, 87, 46, .75);
+  }
 
   .task-panel { @apply max-w-none; }
   .task-panel .form { @apply pt-4; }
-  .task-panel .form > label:first-child { @apply max-w-[520px]; }
-  .task-panel .form select { @apply w-full max-w-[520px]; }
-  .task-example { @apply text-[12.5px] text-ink-mute; }
-  .task-example p { @apply my-2; }
   .task-run-body { @apply px-5 pb-5 pt-1; }
   .task-run-body p { @apply my-2.5 text-[13px] text-ink-mute; }
 
@@ -586,17 +742,6 @@
   .requirement-list li + li { @apply border-t border-line; }
   .requirement-list details { @apply mt-1 text-[12px] text-ink-faint; }
   .requirement-list details ul { @apply mt-1.5 pl-4 text-ink-mute; list-style: disc; }
-  .job-policy { @apply mb-3 rounded-xl border border-line bg-[#fafbfe] px-4 py-3; }
-  .job-policy > summary { @apply cursor-pointer text-[12.5px] font-medium text-ink-mute; }
-  .policy-body { @apply mt-2 grid gap-2; }
-  .policy-mode { @apply flex flex-wrap items-center gap-2 text-[12.5px] text-ink-mute; }
-  .policy-mode select { @apply h-8 min-w-[230px]; }
-  .policy-hint { @apply text-[11.5px] text-ink-faint; }
-  .policy-weighted { @apply flex flex-wrap items-center gap-3 text-[12px] text-ink-mute; }
-  .policy-weighted[hidden] { display: none; }
-  .policy-weighted input { @apply h-8 w-[68px] text-center; }
-  .policy-actions { @apply mt-1 flex items-center gap-2; }
-  #policy-status { @apply text-[11.5px] text-ok-700; }
 
   .plan-actions {
     @apply mt-4 flex flex-wrap items-center gap-3 rounded-xl border border-line bg-[#fafbfe] px-4 py-3;
@@ -734,6 +879,8 @@
 /* --- 响应式 -------------------------------------------------------------- */
 @media (max-width: 1100px) {
   .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .task-console { grid-template-columns: minmax(0, 1fr); }
+  .task-side { position: static; }
 }
 
 @media (max-width: 900px) {
@@ -757,7 +904,7 @@
 @media (max-width: 860px) {
   .form-row-top, .form-grid-2 { grid-template-columns: 1fr; }
   .requirements-grid { grid-template-columns: 1fr; }
-  .task-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .task-steps li + li::before { @apply mx-1.5 w-3; }
   .greet-list { grid-template-columns: 1fr; }
   .review-filters { @apply grid-cols-2; }
   .review-filters > label:first-child { grid-column: span 2; }
@@ -774,6 +921,9 @@
   .page-actions { @apply ml-0 w-full; }
   .run-picker { @apply flex-1 basis-full; }
   .run-picker select { @apply w-full min-w-0; }
+  .task-job-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .task-sync-meta { @apply pl-0; }
+  .task-filter-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* --- 降低动效偏好 -------------------------------------------------------- */

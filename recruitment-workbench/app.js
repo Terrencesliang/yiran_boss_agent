@@ -196,11 +196,22 @@ function taskSteps() {
     '<li class="'+(i+1===current?"current":i+1<current?"complete":"")+'"'+(i+1===current?' aria-current="step"':'')+
     '><span>'+(i+1)+'</span>'+label+'</li>').join("");
 }
+function bossFilterCount() {
+  return Object.values(state.bossPageFilters || {}).filter(v=>String(v || "").trim()).length;
+}
+function updateBossFilterBadge() {
+  const badge=document.querySelector("#boss-filter-badge");
+  if(!badge)return;
+  const count=bossFilterCount();
+  badge.textContent=count?"已选 "+count+" 项":"未设置";
+  badge.classList.toggle("is-active",count>0);
+}
 function bossPageFilterEditor() {
   const options=Object.entries(workspace.boss_page_filter_options || {});
   if(!options.length)return "";
   const selectedMajors=(state.bossPageFilters["专业"] || "").split(",").filter(Boolean);
   const majorGroups=Object.entries(workspace.boss_major_groups || {});
+  const count=bossFilterCount();
   const majorEditor=majorGroups.length?'<details class="boss-major-editor"><summary>专业 · <span id="boss-major-count">'+
     (selectedMajors.length?"已选 "+selectedMajors.length+" / 5":"不限")+'</span></summary>'+
     '<p>最多选 5 项。若选项还未出现在 BOSS 快捷列表，筛选时会更新当前岗位的专业快捷项。</p><p id="boss-major-selection" role="status">'+
@@ -210,10 +221,13 @@ function bossPageFilterEditor() {
       '<details><summary>'+escape(group)+'</summary><div class="boss-major-options">'+names.map(name=>
         '<label><input type="checkbox" data-boss-major value="'+escape(name)+'"'+
         (selectedMajors.includes(name)?' checked':'')+'>'+escape(name)+'</label>').join("")+'</div></details>').join("")+'</details>':"";
-  return '<details class="task-example boss-page-filters"'+
-    (state.bossFilterOpen || Object.keys(state.bossPageFilters).length?' open':'')+
-    '><summary>BOSS 页面筛选</summary><p>选项需要 BOSS 账号具备相应权限。开始筛选前会核验所选条件。</p>'+
-    '<div class="requirements-grid">'+options.filter(([key])=>(key!=="专业" || !majorEditor) && key!=="只看第一学历").map(([key,values])=>'<label>'+escape(key)+
+  return '<details class="boss-page-filters"'+
+    (state.bossFilterOpen || count?' open':'')+
+    '><summary class="task-filter-summary"><span>BOSS 页面筛选</span><span class="task-filter-right">'+
+    '<span id="boss-filter-badge" class="task-filter-badge'+(count?' is-active':'')+'">'+(count?'已选 '+count+' 项':'未设置')+
+    '</span><i class="task-chevron" aria-hidden="true"></i></span></summary>'+
+    '<div class="task-filter-body"><p class="task-filter-note">选项需要 BOSS 账号具备相应权限，开始筛选前会核验所选条件。</p>'+
+    '<div class="task-filter-grid">'+options.filter(([key])=>(key!=="专业" || !majorEditor) && key!=="只看第一学历").map(([key,values])=>'<label>'+escape(key)+
       (key==="年龄"?'<input data-boss-page-filter="年龄" type="text" maxlength="5" pattern="[0-9]{2}-[0-9]{2}" '+
         'placeholder="不限，例如 25-35" value="'+escape(state.bossPageFilters[key] || "")+'"></label>':
       '<select data-boss-page-filter="'+escape(key)+'"><option value="">不限</option>'+
@@ -221,7 +235,7 @@ function bossPageFilterEditor() {
         escape(value)+'</option>').join("")+'</select></label>')).join("")+'</div>'+
     '<label class="check boss-first-degree"'+(state.bossPageFilters["院校"]==="公办本科"?"":" hidden")+'>'+
     '<input type="checkbox" data-boss-first-degree '+(state.bossPageFilters["只看第一学历"]==="是"?"checked":"")+
-    '><span>只看第一学历（第一学历为全日制本科）</span></label>'+majorEditor+'</details>';
+    '><span>只看第一学历（全日制本科）</span></label>'+majorEditor+'</div></details>';
 }
 function activePolicyMode() {
   const select=document.querySelector("#policy-mode");
@@ -321,10 +335,14 @@ function requirementsEditor(mode) {
   if(mode==="matrix") {
     return renderMatrixSection("core")+renderMatrixSection("bonus");
   }
-  return '<label>核心要求（每行一条，必须满足）<textarea id="core-lines" rows="3" placeholder="例如：本科及以上\n1 年以上电商行业经验">'+
-      escape(state.coreLines)+'</textarea></label>'+
-    '<label>加分项（每行一条，优先考虑）<textarea id="bonus-lines" rows="2" placeholder="例如：会 WorkBuddy 或 Agent\n做过 RAG 项目">'+
-      escape(state.bonusLines)+'</textarea></label>';
+  return '<div class="req-group"><label class="req-field" for="core-lines">'+
+      '<span class="req-label"><span>1. 核心要求</span><span class="req-badge is-core">必须满足</span></span>'+
+      '<textarea id="core-lines" rows="4" placeholder="每行一条，例如：\n本科及以上\n1 年以上电商行业经验">'+
+      escape(state.coreLines)+'</textarea></label></div>'+
+    '<div class="req-group"><label class="req-field" for="bonus-lines">'+
+      '<span class="req-label"><span>2. 加分项</span><span class="req-badge is-bonus">优先考虑</span></span>'+
+      '<textarea id="bonus-lines" rows="3" placeholder="每行一条，例如：\n会 WorkBuddy 或 Agent\n做过 RAG 项目">'+
+      escape(state.bonusLines)+'</textarea></label></div>';
 }
 function policyLabel(policy) {
   const mode=policy?.decision_mode || "strict_core";
@@ -334,8 +352,14 @@ function policyLabel(policy) {
   return "所有条件都满足才判为符合";
 }
 // 只保留两种常用规则；历史岗位若存的是旧模式，仍把它显示出来，避免选项对不上
-const decisionModeLabels={strict_core:"核心要求全部满足（推荐）",strict_all:"所有条件都满足（最严）",
+const decisionModeLabels={strict_core:"核心要求全部满足",strict_all:"所有条件都满足（最严）",
   weighted:"核心差一点，加分项补足",matrix:"智能矩阵权重"};
+const decisionModeDesc={
+  strict_core:"核心全满即通过，加分项仅影响排序",
+  matrix:"自定义权重与达标阈值",
+  weighted:"核心达标后用加分项补足",
+  strict_all:"核心与加分项全部满足才通过",
+};
 function decisionModeOptions(mode) {
   const visible=["strict_core","matrix"];
   if(!visible.includes(mode))visible.push(mode);
@@ -348,30 +372,40 @@ function policyHint(mode) {
   return "核心和加分项都要满足，最严格。";
 }
 function jobPolicyPanel() {
-  if(typeof workspace==="undefined" || !state.job)return "";
+  if(typeof workspace==="undefined" || !state.job) {
+    return '<div class="task-side-section"><h2 class="task-side-title">判定规则</h2>'+
+      '<p class="task-side-empty">请先在左侧选择招聘岗位，即可配置判定规则。</p></div>';
+  }
   const policy=(workspace.job_policies || {})[state.job] || {decision_mode:"strict_core",min_core_percent:100,min_bonus_count:0,min_bonus_percent:80};
   const mode=policy.decision_mode || "strict_core";
   const core=policy.min_core_percent ?? (mode==="matrix"?60:100);
   const bonus=policy.min_bonus_count ?? 0;
   const bonusPct=policy.min_bonus_percent ?? 80;
-  return '<details class="job-policy" id="job-policy"><summary>判定规则：'+escape(policyLabel(policy))+'</summary>'+
-    '<div class="policy-body">'+
-      '<label class="policy-mode">哪些人算符合？<select id="policy-mode">'+
-        decisionModeOptions(mode)
-          .map(([value,text])=>'<option value="'+value+'"'+(mode===value?' selected':'')+'>'+escape(text)+'</option>').join("")+
-      '</select></label>'+
-      '<p class="policy-hint" id="policy-hint">'+escape(policyHint(mode))+'</p>'+
-      '<div class="policy-weighted"'+(mode==="weighted"?"":" hidden")+' id="policy-weighted">'+
-        '<label>核心至少满足 <input id="min-core" type="number" min="0" max="100" value="'+escape(core)+'"> %</label>'+
-        '<label>加分项至少 <input id="min-bonus" type="number" min="0" max="20" value="'+escape(bonus)+'"> 项</label>'+
-      '</div>'+
-      '<div class="policy-matrix"'+(mode==="matrix"?"":" hidden")+' id="policy-matrix">'+
-        '<div class="matrix-param"><label>核心最低达标率 <span class="matrix-unit"><input id="matrix-min-core" type="number" min="0" max="100" value="'+escape(mode==="matrix"?core:60)+'">%</span></label><small>低于此比例直接不合适，不再看加分项</small></div>'+
-        '<div class="matrix-param"><label>加分补足达标率 <span class="matrix-unit"><input id="matrix-min-bonus" type="number" min="0" max="100" value="'+escape(bonusPct)+'">%</span></label><small>核心未全满时，加分项需达到此比例</small></div>'+
-      '</div>'+
-      '<div class="policy-actions"><button type="button" class="button is-primary" data-save-policy>保存规则</button>'+
-      '<span id="policy-status" role="status"></span></div>'+
-    '</div></details>';
+  const options=decisionModeOptions(mode);
+  const cards=options.map(([value,text])=>'<label class="policy-card'+(mode===value?' is-selected':'')+'">'+
+    '<input type="radio" name="policy-mode-radio" value="'+value+'"'+(mode===value?' checked':'')+'>'+
+    '<span class="policy-radio-dot" aria-hidden="true"></span>'+
+    '<span class="policy-card-body"><span class="policy-card-title">'+escape(text)+
+    (value==="strict_core"?'<em class="policy-rec-tag">推荐</em>':'')+
+    '</span><span class="policy-card-desc">'+escape(decisionModeDesc[value] || policyHint(value))+
+    '</span></span></label>').join("");
+  return '<div class="task-side-section" id="job-policy">'+
+    '<h2 class="task-side-title">判定规则</h2>'+
+    '<select id="policy-mode" hidden aria-hidden="true">'+
+      options.map(([value,text])=>'<option value="'+value+'"'+(mode===value?' selected':'')+'>'+escape(text)+'</option>').join("")+
+    '</select>'+
+    '<div class="policy-cards" role="radiogroup" aria-label="判定规则">'+cards+'</div>'+
+    '<div class="policy-weighted"'+(mode==="weighted"?"":" hidden")+' id="policy-weighted">'+
+      '<label>核心至少满足 <input id="min-core" type="number" min="0" max="100" value="'+escape(core)+'"> %</label>'+
+      '<label>加分项至少 <input id="min-bonus" type="number" min="0" max="20" value="'+escape(bonus)+'"> 项</label>'+
+    '</div>'+
+    '<div class="policy-matrix is-compact"'+(mode==="matrix"?"":" hidden")+' id="policy-matrix">'+
+      '<div class="matrix-param"><label>核心最低达标率 <span class="matrix-unit"><input id="matrix-min-core" type="number" min="0" max="100" value="'+escape(mode==="matrix"?core:60)+'">%</span></label><small>低于此比例直接不合适</small></div>'+
+      '<div class="matrix-param"><label>加分补足达标率 <span class="matrix-unit"><input id="matrix-min-bonus" type="number" min="0" max="100" value="'+escape(bonusPct)+'">%</span></label><small>核心未全满时的加分门槛</small></div>'+
+    '</div>'+
+    '<div class="policy-actions"><button type="button" class="button is-small" data-save-policy>保存规则</button>'+
+    '<span id="policy-status" role="status"></span></div>'+
+  '</div>';
 }
 function tasks() {
   const jobs=typeof workspace==="undefined"?[]:workspace.job_records;
@@ -380,26 +414,47 @@ function tasks() {
     return '<option value="'+escape(job.job_id)+'"'+(job.job_id===state.job?' selected':'')+'>'+
       escape(job.job_name+(duplicate?' · '+job.source_identity:''))+'</option>';
   }).join("");
-  const example=typeof workspace!=="undefined" && workspace.example_request
-    ?workspace.example_request:"本科及以上，计算机类专业，人力资源经验不超过一年";
   const sync=typeof syncStatus==="function"?syncStatus():"";
-  return title("招聘任务","填写岗位要求，核对筛选条件，再运行候选人预览。")+
-    '<ol id="task-steps" class="task-steps" aria-label="招聘任务步骤">'+taskSteps()+'</ol>'+
-    '<section class="panel task-panel"><div class="panel-top"><div><h2>填写招聘需求</h2><p id="task-sync" role="status">'+escape(sync)+
-    '</p></div><button type="button" class="button" data-sync-task>同步岗位</button></div>'+
-    '<form class="form" id="plan"><label>招聘岗位<select id="job" required><option value="">请先选择岗位</option>'+
-    options+'</select></label><div id="job-policy-slot">'+jobPolicyPanel()+'</div>'+(jobs.length?'':'<p class="notice">暂无岗位。请先点击「同步岗位」。</p>')+
-    '<div id="requirements-slot">'+requirementsEditor(activePolicyMode())+'</div>'+
-    '<input type="hidden" id="request" value="'+escape(state.request)+'">'+
-    '<p class="muted">逐条填写会分别标注「必须满足 / 优先考虑」；暂时无法识别的条件会列在下方参考条件里，不会卡住流程。</p>'+
-    '<details class="task-example"><summary>查看填写示例</summary><p>'+escape(example)+'</p>'+
-    '<button type="button" class="button" data-use-example>使用示例</button></details>'+
-    bossPageFilterEditor()+
-    (typeof workspace!=="undefined" && workspace.mode!=="mock"
-      ?'<label class="check auto-greet"><input type="checkbox" id="auto-greet" '+(state.autoGreet?'checked':'')+
-       '><span>筛选完成后自动向符合要求的人打招呼</span></label>':"")+
-    '<button class="button is-primary" id="parse-button" type="submit" '+(!state.job || state.plan?.pending?'disabled':'')+'>'+
-    (state.plan?.pending?"正在解析…":state.plan?.task?"重新解析":"解析招聘要求")+'</button></form></section>'+
+  const filterHtml=bossPageFilterEditor();
+  return '<div class="task-header enter">'+
+      '<div class="task-header-copy"><h1>招聘任务</h1><p class="subtitle">配置岗位与筛选标准，一键解析后预览候选人</p></div>'+
+      '<ol id="task-steps" class="task-steps" aria-label="招聘任务步骤">'+taskSteps()+'</ol>'+
+    '</div>'+
+    '<form class="task-console enter" id="plan">'+
+      '<div class="task-main">'+
+        '<section class="task-card task-job-card">'+
+          '<div class="task-job-row">'+
+            '<label class="task-job-label" for="job">招聘岗位</label>'+
+            '<div class="task-job-controls">'+
+              '<select id="job" required><option value="">请先选择岗位</option>'+options+'</select>'+
+              '<button type="button" class="button task-sync-btn" data-sync-task>同步岗位</button>'+
+            '</div>'+
+          '</div>'+
+          '<p id="task-sync" class="task-sync-meta" role="status">'+escape(sync)+'</p>'+
+          (jobs.length?'':'<p class="notice">暂无岗位。请先点击「同步岗位」。</p>')+
+        '</section>'+
+        '<section class="task-card task-criteria-card">'+
+          '<div class="task-card-head">'+
+            '<h2>筛选条件</h2>'+
+            '<button type="button" class="button is-small task-example-btn" data-use-example>填入示例</button>'+
+          '</div>'+
+          '<div id="requirements-slot">'+requirementsEditor(activePolicyMode())+'</div>'+
+          '<input type="hidden" id="request" value="'+escape(state.request)+'">'+
+          '<p class="task-helper">逐条填写自动区分必选与优先，未识别项会列为参考不阻塞流程。</p>'+
+        '</section>'+
+      '</div>'+
+      '<aside class="task-side">'+
+        '<div id="job-policy-slot">'+jobPolicyPanel()+'</div>'+
+        (filterHtml?'<hr class="task-side-divider">'+filterHtml:'')+
+        (typeof workspace!=="undefined" && workspace.mode!=="mock"
+          ?'<hr class="task-side-divider"><label class="task-switch-row" for="auto-greet">'+
+             '<span>筛选后自动打招呼</span>'+
+             '<span class="task-switch"><input type="checkbox" id="auto-greet" '+(state.autoGreet?'checked':'')+'>'+
+             '<span class="task-switch-track" aria-hidden="true"></span></span></label>':"")+
+        '<button class="button is-primary task-parse-btn" id="parse-button" type="submit" '+(!state.job || state.plan?.pending?'disabled':'')+'>'+
+          (state.plan?.pending?"正在解析…":state.plan?.task?"重新解析":"解析招聘要求")+'</button>'+
+      '</aside>'+
+    '</form>'+
     '<div id="plan-result">'+planResult()+'</div><div id="task-run">'+(typeof taskRunPanel==="function"?taskRunPanel():"")+'</div>';
 }
 function catalog() {
@@ -491,14 +546,24 @@ document.addEventListener("click", event=>{
   }
   if(button.dataset.editPlan && !state.plan?.changing && typeof beginConditionEdit==="function") {beginConditionEdit();updatePlanResult();}
   if(Object.hasOwn(button.dataset,"useExample")) {
-    state.request=workspace.example_request || "本科及以上，计算机类专业，人力资源经验不超过一年";
-    state.coreLines="";
+    const exampleText=workspace.example_request || "本科及以上，计算机类专业，人力资源经验不超过一年";
+    state.request="";
+    state.coreLines=exampleText;
     state.bonusLines="";
-    $("#request").value=state.request;
-    if($("#core-lines"))$("#core-lines").value="";
-    if($("#bonus-lines"))$("#bonus-lines").value="";
+    state.matrixCore=null;
+    state.matrixBonus=null;
+    if($("#request"))$("#request").value="";
+    const mode=activePolicyMode();
+    if(mode==="matrix") {
+      ensureMatrixRows();
+      const slot=document.querySelector("#requirements-slot");
+      if(slot)slot.innerHTML=requirementsEditor("matrix");
+    } else {
+      if($("#core-lines"))$("#core-lines").value=state.coreLines;
+      if($("#bonus-lines"))$("#bonus-lines").value="";
+    }
     scheduleTaskParse(true);
-    (state.job?$("#request"):$("#job")).focus();
+    (state.job?($("#core-lines") || $("#request")):$("#job"))?.focus();
   }
   if(typeof handleEditorClick==="function")handleEditorClick(button.dataset);
 });
@@ -538,6 +603,7 @@ content.addEventListener("change",event=>{
     else delete state.bossPageFilters["专业"];
     $("#boss-major-count").textContent=values.length?"已选 "+values.length+" / 5":"不限";
     $("#boss-major-selection").textContent=values.join("、");
+    updateBossFilterBadge();
     scheduleTaskParse(true);
   }
   const bossFilter=event.target.dataset.bossPageFilter;
@@ -555,17 +621,21 @@ content.addEventListener("change",event=>{
       const box=document.querySelector("[data-boss-first-degree]");
       if(box && !eligible)box.checked=false;
     }
+    updateBossFilterBadge();
     scheduleTaskParse(event.target.reportValidity());
   }
   if(event.target.hasAttribute("data-boss-first-degree")) {
     if(event.target.checked)state.bossPageFilters["只看第一学历"]="是";
     else delete state.bossPageFilters["只看第一学历"];
+    updateBossFilterBadge();
     scheduleTaskParse(true);
   }
   if(event.target.id==="job") {
     state.job=event.target.value;
     const slot=document.querySelector("#job-policy-slot");
     if(slot)slot.innerHTML=jobPolicyPanel();
+    const reqSlot=document.querySelector("#requirements-slot");
+    if(reqSlot)reqSlot.innerHTML=requirementsEditor(activePolicyMode());
     scheduleTaskParse(true);
   }
 });
@@ -897,8 +967,22 @@ content.addEventListener("change",event=>{
     }
     return;
   }
+  if(event.target.name==="policy-mode-radio") {
+    const select=document.querySelector("#policy-mode");
+    if(select) {
+      select.value=event.target.value;
+      select.dispatchEvent(new Event("change",{bubbles:true}));
+    }
+    return;
+  }
   if(event.target.id!=="policy-mode")return;
   const mode=event.target.value;
+  document.querySelectorAll(".policy-card").forEach(card=>{
+    const radio=card.querySelector('input[name="policy-mode-radio"]');
+    const active=radio?.value===mode;
+    card.classList.toggle("is-selected",active);
+    if(radio && radio.checked!==active)radio.checked=active;
+  });
   const hint=document.querySelector("#policy-hint");
   if(hint)hint.textContent=policyHint(mode);
   const row=document.querySelector("#policy-weighted");
