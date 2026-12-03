@@ -187,14 +187,111 @@ function planResult() {
     (expired?'<p class="danger">规则快照已过期，请重新解析。</p>':'')+
     (state.editPlan?editor:actionBar)+'</section>';
 }
-function taskSteps() {
+function isPolicyDirty() {
+  if(typeof workspace==="undefined" || !state.job) return false;
+  const select=document.querySelector("#policy-mode");
+  if(!select) return false;
+  const saved=(workspace.job_policies || {})[state.job] || {decision_mode:"strict_core",min_core_percent:100,min_bonus_count:0,min_bonus_percent:80};
+  const savedMode=saved.decision_mode || "strict_core";
+  if(select.value!==savedMode) return true;
+  if(savedMode==="matrix") {
+    const coreEl=document.querySelector("#matrix-min-core");
+    const bonusEl=document.querySelector("#matrix-min-bonus");
+    if(coreEl && Number(coreEl.value)!==(saved.min_core_percent ?? 60)) return true;
+    if(bonusEl && Number(bonusEl.value)!==(saved.min_bonus_percent ?? 80)) return true;
+  } else if(savedMode==="weighted") {
+    const coreEl=document.querySelector("#min-core");
+    const bonusEl=document.querySelector("#min-bonus");
+    if(coreEl && Number(coreEl.value)!==(saved.min_core_percent ?? 60)) return true;
+    if(bonusEl && Number(bonusEl.value)!==(saved.min_bonus_count ?? 1)) return true;
+  }
+  return false;
+}
+function refreshTaskSteps() {
+  const steps=document.querySelector("#task-steps");
+  if(steps)steps.innerHTML=taskSteps();
+}
+function planRunState() {
   const snapshot=state.plan?.snapshot;
+  const expired=Boolean(snapshot && snapshot.expires_at*1000<=Date.now());
+  const blockers=state.plan?.plan?.blockers || [];
+  const hasBlockers=Boolean(state.plan?.task && blockers.length>0);
+  const activeRun=state.previewRun && typeof workspace!=="undefined" &&
+    workspace.runs.find(item=>item.id===state.previewRun);
+  const isRunning=Boolean(activeRun && ["queued","running"].includes(activeRun.status));
+  const canRun=Boolean(snapshot && !expired && !blockers.length && !state.editPlan && !isRunning && state.job && combinedRequest().trim());
+  return {canRun,hasBlockers,expired,blockers};
+}
+function renderSideActions() {
+  const {canRun,hasBlockers,expired,blockers}=planRunState();
+  const pending=Boolean(state.plan?.pending);
+  let note="";
+  if(state.plan?.error) {
+    note='<p class="task-side-alert is-danger" role="alert">'+escape(state.plan.error)+'</p>';
+  } else if(hasBlockers) {
+    const first=blockers[0] || "";
+    const text=first==="unsupported_conditions"?"包含暂不支持的筛选条件，请修改后重新解析":
+      first.startsWith("unresolved_condition:")?"请明确条件："+first.slice("unresolved_condition:".length):
+      "部分条件需补充后方可开始筛选";
+    note='<p class="task-side-alert" role="status">'+escape(text)+'</p>';
+  } else if(expired) {
+    note='<p class="task-side-alert" role="status">规则快照已过期，请重新解析</p>';
+  }
+  if(canRun) {
+    const busy=Boolean(state.plan?.changing || state.previewSubmitting);
+    return '<button type="button" class="button is-primary task-parse-btn" data-run-plan="1"'+(busy?' disabled':'')+'>'+
+        (state.previewSubmitting?"正在提交…":"开始筛选")+'</button>'+
+      '<button class="button task-reparse-btn" id="parse-button" type="submit"'+((!state.job || pending)?' disabled':'')+'>'+
+        (pending?"正在解析…":"重新解析")+'</button>'+note;
+  }
+  const label=!state.job?"请先选择招聘岗位":pending?"正在解析…":"解析招聘要求";
+  return '<button class="button is-primary task-parse-btn" id="parse-button" type="submit"'+((!state.job || pending)?' disabled':'')+'>'+
+    label+'</button>'+note;
+}
+function taskSteps() {
+  const hasJob=Boolean(state.job);
+  const policyDirty=isPolicyDirty();
+  const hasCriteria=Boolean(combinedRequest().trim());
+  const {canRun,hasBlockers,expired}=planRunState();
   const run=typeof workspace==="undefined"?null:workspace.runs.find(item=>item.id===state.previewRun);
-  const greeted=run && workspace.runs.some(item=>item.action==="greet" && item.preview_id===run.id);
-  const current=greeted?5:run?(run.status==="completed"?4:3):snapshot?.status==="confirmed" && snapshot.expires_at*1000>Date.now()?3:state.plan?.task?2:1;
-  return ["填写需求","确认条件","运行预览","查看结果","打招呼"].map((label,i)=>
-    '<li class="'+(i+1===current?"current":i+1<current?"complete":"")+'"'+(i+1===current?' aria-current="step"':'')+
-    '><span>'+(i+1)+'</span>'+label+'</li>').join("");
+  const showGreet=(typeof workspace==="undefined" || workspace.mode!=="mock") && state.autoGreet!==false;
+  const greeted=Boolean(run && (
+    workspace.runs.some(item=>item.action==="greet" && item.preview_id===run.id) ||
+    (Array.isArray(run.result?.inline_greetings) && run.result.inline_greetings.length)
+  ));
+  const configSub=run?"已完成岗位与筛选条件配置":
+    !hasJob?"请先在左侧选择招聘岗位":
+    policyDirty?"判定规则已调整，待点击保存":
+    !hasCriteria?"请填写核心要求或加分项":
+    state.plan?.pending?"正在解析筛选条件…":
+    hasBlockers?"部分条件需补充，请修改后重新解析":
+    expired?"条件快照已过期，请点击重新解析":
+    canRun?"条件已就绪，点击上方「开始筛选」":"填完条件后点击「解析招聘要求」";
+  const runSub=run && ["queued","running"].includes(run.status)?"正在 BOSS 页面核验候选人…":
+    run && run.status==="completed"?"本轮候选人核验已完成":
+    run && ["failed","interrupted"].includes(run.status)?"本轮已中断，可调整后重试":"确认条件后点击「开始筛选」";
+  const stepItems=[
+    {label:"配置任务",sub:configSub},
+    {label:"执行筛选",sub:runSub},
+    {label:"查看结果",sub:run && run.status==="completed"?"本轮已完成，可查看候选人名单":"筛选完成后查看匹配名单"},
+  ];
+  if(showGreet) {
+    stepItems.push({
+      label:"打招呼",
+      sub:greeted?"已向符合条件的候选人发送招呼":"符合条件且证据完整时自动发送",
+    });
+  }
+  const current=(showGreet && greeted)?4:
+    (run && run.status==="completed")?3:
+    run?2:1;
+  return stepItems.map((step,i)=>{
+    const idx=i+1;
+    const cls=idx===current?"current":idx<current?"complete":"";
+    return '<li class="'+cls+'"'+(idx===current?' aria-current="step"':'')+
+      '><span class="step-dot">'+(idx<current?"✓":idx)+'</span>'+
+      '<span class="step-info"><strong class="step-title">'+step.label+'</strong>'+
+      '<small class="step-sub">'+escape(step.sub)+'</small></span></li>';
+  }).join("");
 }
 function bossFilterCount() {
   return Object.values(state.bossPageFilters || {}).filter(v=>String(v || "").trim()).length;
@@ -373,8 +470,8 @@ function policyHint(mode) {
 }
 function jobPolicyPanel() {
   if(typeof workspace==="undefined" || !state.job) {
-    return '<div class="task-side-section"><h2 class="task-side-title">判定规则</h2>'+
-      '<p class="task-side-empty">请先在左侧选择招聘岗位，即可配置判定规则。</p></div>';
+    return '<div class="task-policy-block"><div class="task-policy-head"><span class="task-job-label">判定规则</span>'+
+      '<span class="task-policy-empty-inline">请先在上方选择招聘岗位，即可配置判定规则</span></div></div>';
   }
   const policy=(workspace.job_policies || {})[state.job] || {decision_mode:"strict_core",min_core_percent:100,min_bonus_count:0,min_bonus_percent:80};
   const mode=policy.decision_mode || "strict_core";
@@ -389,22 +486,23 @@ function jobPolicyPanel() {
     (value==="strict_core"?'<em class="policy-rec-tag">推荐</em>':'')+
     '</span><span class="policy-card-desc">'+escape(decisionModeDesc[value] || policyHint(value))+
     '</span></span></label>').join("");
-  return '<div class="task-side-section" id="job-policy">'+
-    '<h2 class="task-side-title">判定规则</h2>'+
+  return '<div class="task-policy-block" id="job-policy">'+
+    '<div class="task-policy-head"><span class="task-job-label">判定规则</span>'+
+      '<div class="policy-actions"><span id="policy-status" class="policy-status" role="status">当前规则已生效</span>'+
+      '<button type="button" class="button is-small policy-save-btn" data-save-policy>保存规则</button></div>'+
+    '</div>'+
     '<select id="policy-mode" hidden aria-hidden="true">'+
       options.map(([value,text])=>'<option value="'+value+'"'+(mode===value?' selected':'')+'>'+escape(text)+'</option>').join("")+
     '</select>'+
-    '<div class="policy-cards" role="radiogroup" aria-label="判定规则">'+cards+'</div>'+
+    '<div class="policy-cards is-horizontal" role="radiogroup" aria-label="判定规则">'+cards+'</div>'+
     '<div class="policy-weighted"'+(mode==="weighted"?"":" hidden")+' id="policy-weighted">'+
       '<label>核心至少满足 <input id="min-core" type="number" min="0" max="100" value="'+escape(core)+'"> %</label>'+
       '<label>加分项至少 <input id="min-bonus" type="number" min="0" max="20" value="'+escape(bonus)+'"> 项</label>'+
     '</div>'+
-    '<div class="policy-matrix is-compact"'+(mode==="matrix"?"":" hidden")+' id="policy-matrix">'+
+    '<div class="policy-matrix"'+(mode==="matrix"?"":" hidden")+' id="policy-matrix">'+
       '<div class="matrix-param"><label>核心最低达标率 <span class="matrix-unit"><input id="matrix-min-core" type="number" min="0" max="100" value="'+escape(mode==="matrix"?core:60)+'">%</span></label><small>低于此比例直接不合适</small></div>'+
       '<div class="matrix-param"><label>加分补足达标率 <span class="matrix-unit"><input id="matrix-min-bonus" type="number" min="0" max="100" value="'+escape(bonusPct)+'">%</span></label><small>核心未全满时的加分门槛</small></div>'+
     '</div>'+
-    '<div class="policy-actions"><button type="button" class="button is-small" data-save-policy>保存规则</button>'+
-    '<span id="policy-status" role="status"></span></div>'+
   '</div>';
 }
 function tasks() {
@@ -416,9 +514,10 @@ function tasks() {
   }).join("");
   const sync=typeof syncStatus==="function"?syncStatus():"";
   const filterHtml=bossPageFilterEditor();
+  const parseLabel=!state.job?"请先选择招聘岗位":state.plan?.pending?"正在解析…":state.plan?.task?"重新解析":"解析招聘要求";
+  const greetOn=state.autoGreet!==false;
   return '<div class="task-header enter">'+
-      '<div class="task-header-copy"><h1>招聘任务</h1><p class="subtitle">配置岗位与筛选标准，一键解析后预览候选人</p></div>'+
-      '<ol id="task-steps" class="task-steps" aria-label="招聘任务步骤">'+taskSteps()+'</ol>'+
+      '<div class="task-header-copy"><h1>招聘任务</h1><p class="subtitle">选岗并确定判定规则，填写筛选条件与加分项，解析确认后开始筛选</p></div>'+
     '</div>'+
     '<form class="task-console enter" id="plan">'+
       '<div class="task-main">'+
@@ -430,12 +529,14 @@ function tasks() {
               '<button type="button" class="button task-sync-btn" data-sync-task>同步岗位</button>'+
             '</div>'+
           '</div>'+
-          '<p id="task-sync" class="task-sync-meta" role="status">'+escape(sync)+'</p>'+
+          '<p class="task-sync-meta"><span id="task-sync" role="status">'+escape(sync)+'</span></p>'+
           (jobs.length?'':'<p class="notice">暂无岗位。请先点击「同步岗位」。</p>')+
+          '<hr class="task-card-divider">'+
+          '<div id="job-policy-slot">'+jobPolicyPanel()+'</div>'+
         '</section>'+
         '<section class="task-card task-criteria-card">'+
           '<div class="task-card-head">'+
-            '<h2>筛选条件</h2>'+
+            '<h2>填写筛选条件与加分项</h2>'+
             '<button type="button" class="button is-small task-example-btn" data-use-example>填入示例</button>'+
           '</div>'+
           '<div id="requirements-slot">'+requirementsEditor(activePolicyMode())+'</div>'+
@@ -443,19 +544,30 @@ function tasks() {
           '<p class="task-helper">逐条填写自动区分必选与优先，未识别项会列为参考不阻塞流程。</p>'+
         '</section>'+
       '</div>'+
-      '<aside class="task-side">'+
-        '<div id="job-policy-slot">'+jobPolicyPanel()+'</div>'+
-        (filterHtml?'<hr class="task-side-divider">'+filterHtml:'')+
-        (typeof workspace!=="undefined" && workspace.mode!=="mock"
-          ?'<hr class="task-side-divider"><label class="task-switch-row" for="auto-greet">'+
-             '<span>筛选后自动打招呼</span>'+
-             '<span class="task-switch"><input type="checkbox" id="auto-greet" '+(state.autoGreet?'checked':'')+'>'+
-             '<span class="task-switch-track" aria-hidden="true"></span></span></label>':"")+
-        '<button class="button is-primary task-parse-btn" id="parse-button" type="submit" '+(!state.job || state.plan?.pending?'disabled':'')+'>'+
-          (state.plan?.pending?"正在解析…":state.plan?.task?"重新解析":"解析招聘要求")+'</button>'+
+      '<aside class="task-side-col">'+
+        '<div class="task-side">'+
+          '<h2 class="task-side-title">执行设置</h2>'+
+          (filterHtml?filterHtml+'<hr class="task-side-divider">':'')+
+          (typeof workspace!=="undefined" && workspace.mode!=="mock"
+            ?'<div class="task-greet-setting"><label class="task-switch-row" for="auto-greet">'+
+               '<span>筛选后自动打招呼</span>'+
+               '<span class="task-switch"><input type="checkbox" id="auto-greet" '+(greetOn?'checked':'')+'>'+
+               '<span class="task-switch-track" aria-hidden="true"></span></span></label>'+
+               '<p id="auto-greet-note" class="task-side-note">'+(greetOn?'符合条件且证据完整时自动发送招呼':'关闭后仅筛选并查看结果，不进入打招呼步骤')+'</p></div>'+
+               '<hr class="task-side-divider">':"")+
+          '<label class="task-count-row" for="preview-count-input">'+
+            '<span>计划检查人数</span>'+
+            '<span class="task-count-input"><input id="preview-count-input" type="number" min="1" max="500" step="1" value="'+escape(state.plan?.task?.max_checks ?? 20)+'"><i>人</i></span>'+
+          '</label>'+
+          '<div id="task-side-actions" class="task-side-actions">'+renderSideActions()+'</div>'+
+        '</div>'+
+        '<section class="task-progress-card" aria-label="招聘任务进度">'+
+          '<h2 class="task-progress-title">任务进度</h2>'+
+          '<ol id="task-steps" class="task-steps">'+taskSteps()+'</ol>'+
+        '</section>'+
       '</aside>'+
     '</form>'+
-    '<div id="plan-result">'+planResult()+'</div><div id="task-run">'+(typeof taskRunPanel==="function"?taskRunPanel():"")+'</div>';
+    '<div id="plan-result" hidden></div><div id="task-run">'+(typeof taskRunPanel==="function"?taskRunPanel():"")+'</div>';
 }
 function catalog() {
   return title("专业目录","查找本科专业，查看其专业类和学科门类。")+
@@ -651,6 +763,11 @@ state.job=typeof restoredTask.job==="string"?restoredTask.job:"";
 state.request=typeof restoredTask.request==="string"?restoredTask.request:"";
 state.coreLines=typeof restoredTask.coreLines==="string"?restoredTask.coreLines:"";
 state.bonusLines=typeof restoredTask.bonusLines==="string"?restoredTask.bonusLines:"";
+// 兼容旧缓存：若历史隐藏域 request 有值而可见核心要求为空，自动迁入核心要求框做到所见即所得
+if(state.request.trim() && !state.coreLines.trim()) {
+  state.coreLines=state.request.trim();
+  state.request="";
+}
 state.matrixCore=Array.isArray(restoredTask.matrixCore)?restoredTask.matrixCore:null;
 state.matrixBonus=Array.isArray(restoredTask.matrixBonus)?restoredTask.matrixBonus:null;
 state.previewRun=typeof restoredTask.run==="string"?restoredTask.run:"";
@@ -682,14 +799,19 @@ async function restoreSnapshot() {
   }
   updatePlanResult();
 }
-function updatePlanResult() {
-  if($("#plan-result")) $("#plan-result").innerHTML=planResult();
-  if(typeof workspace!=="undefined") {
-    const parse=$("#parse-button");
-    if(parse) {
-      parse.disabled=!state.job || Boolean(state.plan?.pending);
-      parse.textContent=state.plan?.pending?"正在解析…":state.plan?.task?"重新解析":"解析招聘要求";
+function updatePlanResult(preserveStale=false) {
+  const container=$("#plan-result");
+  if(container) {
+    const existing=container.querySelector(".condition-summary");
+    if((preserveStale || state.plan?.pending) && existing && state.job && combinedRequest().trim()) {
+      existing.classList.add("is-stale");
+    } else {
+      container.innerHTML=planResult();
     }
+  }
+  if(typeof workspace!=="undefined") {
+    const actionsEl=$("#task-side-actions");
+    if(actionsEl) actionsEl.innerHTML=renderSideActions();
     if($("#task-steps"))$("#task-steps").innerHTML=taskSteps();
   }
 }
@@ -704,10 +826,11 @@ function scheduleTaskParse(ready) {
   state.forceRule=false;
   if(invalidate) api("/api/plans/invalidate",{method:"POST",headers:planHeaders,
     body:JSON.stringify({tab:parseTab,generation:parseVersion})}).catch(()=>{});
-  updatePlanResult();
+  const willReparse=Boolean(ready && state.job && combinedRequest().trim());
+  updatePlanResult(willReparse);
   if($("#task-run"))$("#task-run").innerHTML="";
   persistTask();
-  if(ready && state.job && combinedRequest().trim()) parseTimer=setTimeout(parseTask,650);
+  if(willReparse) parseTimer=setTimeout(parseTask,650);
 }
 async function runRewrite(lines, auto) {
   const items=(lines || []).filter(Boolean);
@@ -751,6 +874,8 @@ function maybeAutoRewrite(result) {
 }
 async function parseTask() {
   clearTimeout(parseTimer);
+  const isMatrix=activePolicyMode()==="matrix";
+  if(isMatrix)syncMatrixToLines();
   const job=state.job, request=combinedRequest();
   const activeRun=state.previewRun && typeof workspace!=="undefined" &&
     workspace.runs.find(run=>run.id===state.previewRun);
@@ -764,8 +889,6 @@ async function parseTask() {
   persistTask();
   updatePlanResult();
   let result;
-  const isMatrix=activePolicyMode()==="matrix";
-  if(isMatrix)syncMatrixToLines();
   const bodyPayload={request,job_id:job,tab:parseTab,generation:version,boss_page_filters:state.bossPageFilters,auto_greet:state.autoGreet!==false,force_rule:state.forceRule===true,
     core_lines:String(state.coreLines||"").split("\n").map(item=>item.trim()).filter(Boolean),
     bonus_lines:String(state.bonusLines||"").split("\n").map(item=>item.trim()).filter(Boolean)};
@@ -943,9 +1066,12 @@ content.addEventListener("change",event=>{
     ensureMatrixRows();
     const index=Number(matrixRow.dataset.matrixIndex);
     if(state.matrixCore[index]) {
+      const scroller=document.querySelector(".main");
+      const prevTop=scroller?scroller.scrollTop:0;
       state.matrixCore[index].must_pass=Boolean(event.target.checked);
       const slot=document.querySelector("#requirements-slot");
       if(slot)slot.innerHTML=requirementsEditor("matrix");
+      if(scroller)scroller.scrollTop=prevTop;
       persistTask();
       scheduleTaskParse(true);
     }
@@ -975,6 +1101,28 @@ content.addEventListener("change",event=>{
     }
     return;
   }
+  if(event.target.id==="auto-greet") {
+    state.autoGreet=Boolean(event.target.checked);
+    try { sessionStorage.setItem("workbench-auto-greet",state.autoGreet?"1":"0"); } catch {}
+    const note=document.querySelector("#auto-greet-note");
+    if(note)note.textContent=state.autoGreet?"符合条件且证据完整时自动发送招呼":"关闭后仅筛选并查看结果，不进入打招呼步骤";
+    const steps=document.querySelector("#task-steps");
+    if(steps)steps.innerHTML=taskSteps();
+    scheduleTaskParse(false);
+    return;
+  }
+  if(["matrix-min-core","matrix-min-bonus","min-core","min-bonus"].includes(event.target.id)) {
+    const dirty=isPolicyDirty();
+    const saveBtn=document.querySelector("[data-save-policy]");
+    const status=document.querySelector("#policy-status");
+    if(saveBtn)saveBtn.classList.toggle("is-dirty",dirty);
+    if(status){
+      status.textContent=dirty?"规则已调整，请点击保存生效":"当前规则已生效";
+      status.classList.toggle("is-pending",dirty);
+    }
+    refreshTaskSteps();
+    return;
+  }
   if(event.target.id!=="policy-mode")return;
   const mode=event.target.value;
   document.querySelectorAll(".policy-card").forEach(card=>{
@@ -983,6 +1131,15 @@ content.addEventListener("change",event=>{
     card.classList.toggle("is-selected",active);
     if(radio && radio.checked!==active)radio.checked=active;
   });
+  const dirty=isPolicyDirty();
+  const saveBtn=document.querySelector("[data-save-policy]");
+  const status=document.querySelector("#policy-status");
+  if(saveBtn)saveBtn.classList.toggle("is-dirty",dirty);
+  if(status){
+    status.textContent=dirty?"规则已切换，请点击保存生效":"当前规则已生效";
+    status.classList.toggle("is-pending",dirty);
+  }
+  refreshTaskSteps();
   const hint=document.querySelector("#policy-hint");
   if(hint)hint.textContent=policyHint(mode);
   const row=document.querySelector("#policy-weighted");
