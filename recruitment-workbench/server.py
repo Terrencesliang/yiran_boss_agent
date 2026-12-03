@@ -303,7 +303,7 @@ class Handler(BaseHTTPRequestHandler):
                     decision_mode=policy["decision_mode"],
                     min_core_percent=policy["min_core_percent"],
                     min_bonus_count=policy["min_bonus_count"],
-                    min_bonus_percent=policy.get("min_bonus_percent", 80),
+                    min_bonus_percent=policy.get("min_bonus_percent", 40),
                 )
             # 仅在智能矩阵权重模式下，将前端逐行配置的必须满足标记与 10 分制权重回写到解析条件
             if task.decision_mode == "matrix":

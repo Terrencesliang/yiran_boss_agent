@@ -48,10 +48,10 @@ class TestMatrixScoring(unittest.TestCase):
         self.assertTrue(75 <= tier_a2["match_percent"] <= 79)
         self.assertGreater(tier_a1_zero["match_percent"], tier_a2["match_percent"])
 
-        # B 档：核心基本满足 + 加分不够 -> 50%~69% 且不满足
+        # B 档（加分项 >= 3 条时启用补足门槛）：核心基本满足 + 加分不够 -> 50%~69% 且不满足
         tier_b = evaluate_matrix_scoring(
             ["PASS", "PASS", "FAIL"],
-            [("PASS", 1), ("FAIL", 3)],
+            [("PASS", 1), ("FAIL", 3), ("FAIL", 2)],
             min_core_percent=60,
             min_bonus_percent=80,
         )
@@ -100,11 +100,30 @@ class TestMatrixScoring(unittest.TestCase):
         self.assertEqual(full_core["match_tier"], "S")
         self.assertEqual(full_core["match_percent"], 100)
 
-        # 无加分项且核心基本满足 -> 不直接熔断，返回 UNKNOWN 待定复核（60%~74%）
+        # 无加分项且核心达标（加分项 < 3 条不设加分门槛）-> 直接通过并进入 A2 档（75%~79%）
         near_core = evaluate_matrix_scoring(["PASS", "PARTIAL"], [], min_core_percent=60)
-        self.assertEqual(near_core["verdict"], "UNKNOWN")
-        self.assertEqual(near_core["match_tier"], "B")
-        self.assertTrue(60 <= near_core["match_percent"] <= 74)
+        self.assertEqual(near_core["verdict"], "PASS")
+        self.assertEqual(near_core["match_tier"], "A2")
+        self.assertTrue(75 <= near_core["match_percent"] <= 79)
+
+        # 加分项只有 1 条且未命中时，只要核心达标仍直接 PASS，命中加分排序高于未命中
+        one_bonus_miss = evaluate_matrix_scoring(
+            ["PASS", "PASS", "PARTIAL"],
+            [("FAIL", 7)],
+            min_core_percent=70,
+            min_bonus_percent=40,
+        )
+        one_bonus_hit = evaluate_matrix_scoring(
+            ["PASS", "PASS", "PARTIAL"],
+            [("PASS", 7)],
+            min_core_percent=70,
+            min_bonus_percent=40,
+        )
+        self.assertEqual(one_bonus_miss["verdict"], "PASS")
+        self.assertEqual(one_bonus_miss["match_tier"], "A2")
+        self.assertEqual(one_bonus_hit["verdict"], "PASS")
+        self.assertEqual(one_bonus_hit["match_tier"], "A2")
+        self.assertGreaterEqual(one_bonus_hit["match_percent"], one_bonus_miss["match_percent"])
 
         # 无加分项且核心低于熔断线 -> 熔断 FAIL（0%~45%）
         broken = evaluate_matrix_scoring(["FAIL", "PARTIAL"], [], min_core_percent=60)

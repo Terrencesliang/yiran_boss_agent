@@ -178,7 +178,7 @@ def with_recognized_resume_for_task(resume, candidate_id, request_model, task, e
         / core_total_weight
         if core_total_weight > 0 else 1.0
     )
-    if core_max_ratio < getattr(task, "min_core_percent", 60) / 100.0:
+    if core_max_ratio < getattr(task, "min_core_percent", 70) / 100.0:
         return updated_resume, core_findings, core_status
 
     # 阶段 2：核心未熔断，再请求大模型评估加分项并合并判定结果

@@ -141,9 +141,9 @@ class Workbench:
         mode = payload.get("decision_mode") or "strict_all"
         if mode not in {"strict_all", "strict_core", "weighted", "matrix"}:
             raise ValueError("判定规则不支持")
-        min_core = payload.get("min_core_percent", 60 if mode == "matrix" else 100)
+        min_core = payload.get("min_core_percent", 70 if mode == "matrix" else 100)
         min_bonus = payload.get("min_bonus_count", 0)
-        min_bonus_percent = payload.get("min_bonus_percent", 80)
+        min_bonus_percent = payload.get("min_bonus_percent", 40)
         if type(min_core) is not int or not 0 <= min_core <= 100:
             raise ValueError("核心最低达标率需在 0–100 之间")
         if type(min_bonus) is not int or not 0 <= min_bonus <= 20:

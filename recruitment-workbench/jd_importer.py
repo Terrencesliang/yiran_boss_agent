@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+from urllib.error import HTTPError, URLError
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
@@ -29,11 +30,12 @@ XLSX_NS = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 JD_SYSTEM_PROMPT = (
     "你是资深招聘顾问，负责将岗位 JD 文本拆解为结构化的招聘筛选条件与加分项，并为每条分配权重。\n"
     "要求：\n"
-    "1. 严格区分 core_requirements（核心要求/岗位职责与硬性门槛）和 bonus_items（加分项/优先条件）。\n"
+    "1. 严格区分 core_requirements（核心要求/岗位职责与门槛）和 bonus_items（加分项/优先条件）。\n"
     "2. 按 JD 原文条理自然拆分，不设条数上限，每条保持精炼明确、便于逐条核验。\n"
     "3. 为每条分配 1 到 10 的整数权重 weight，体现该条在对应分组中的重要程度。\n"
-    "4. 仅输出合法 JSON，格式为："
-    '{"core_requirements": [{"text": "条件描述", "weight": 3}], "bonus_items": [{"text": "加分项描述", "weight": 2}]}。'
+    "4. 对 core_requirements 每条输出布尔字段 must_pass：仅当 JD 原文明确写明“硬性要求、硬性条件、必须、硬门槛、一票否决、缺一不可”等强约束措辞时设为 true；其余未明确标注硬性/必须的条件一律设为 false。\n"
+    "5. 仅输出合法 JSON，格式为："
+    '{"core_requirements": [{"text": "条件描述", "weight": 8, "must_pass": true}], "bonus_items": [{"text": "加分项描述", "weight": 6}]}。'
 )
 
 
@@ -167,14 +169,18 @@ def _normalize_items(items: object, *, include_must_pass: bool) -> list[dict]:
         weight = max(1, min(10, round(float(raw_weight))))
         item: dict = {"text": text, "weight": weight}
         if include_must_pass:
-            item["must_pass"] = False
+            # 仅采纳模型显式返回的布尔值 True，未标注硬性要求时默认 False
+            item["must_pass"] = entry.get("must_pass") is True
         result.append(item)
     return result
 
 
 def parse_jd_with_llm(jd_text: str) -> dict:
-    # 加载本地大模型环境变量配置
-    load_local_llm_env()
+    # 每次解析前热加载 .env（兼容根目录与 src/.env），避免修改配置后必须重启服务
+    load_local_llm_env(override=True)
+    api_key = os.environ.get("BOSS_AGENT_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+    if not api_key:
+        raise ValueError("未配置大模型 API Key，请在 .env 或 src/.env 中设置 BOSS_AGENT_LLM_API_KEY")
     model = os.environ.get("BOSS_AGENT_LLM_MODEL") or "gpt-4.1-mini"
 
     # 组装包含岗位 JD 原文的用户提示词
@@ -183,15 +189,26 @@ def parse_jd_with_llm(jd_text: str) -> dict:
         f"{jd_text[:MAX_JD_PROMPT_CHARS]}"
     )
 
-    # 调用项目现有大模型 JSON 补全通道完成拆解
-    raw_content = _request_json_completion(
-        JD_SYSTEM_PROMPT,
-        user_prompt,
-        model,
-        timeout=60,
-        disable_deepseek_thinking=True,
-    )
-    parsed = json.loads(raw_content)
+    # 调用项目现有大模型 JSON 补全通道，并将网络与接口异常转为前端可读提示
+    try:
+        raw_content = _request_json_completion(
+            JD_SYSTEM_PROMPT,
+            user_prompt,
+            model,
+            timeout=60,
+            disable_deepseek_thinking=True,
+        )
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="ignore").strip()
+        raise ValueError(f"大模型接口返回 HTTP {exc.code}：{detail[:200] or exc.reason}") from exc
+    except (URLError, TimeoutError) as exc:
+        raise ValueError(f"连接大模型接口失败：{exc}") from exc
+
+    # 解析大模型返回的 JSON 文本
+    try:
+        parsed = json.loads(raw_content)
+    except json.JSONDecodeError as exc:
+        raise ValueError("大模型返回内容不是合法 JSON，请重试") from exc
 
     # 规范化核心要求（全部默认非必须满足）与加分项
     core_requirements = _normalize_items(parsed.get("core_requirements"), include_must_pass=True)
@@ -205,13 +222,26 @@ def parse_jd_with_llm(jd_text: str) -> dict:
 
 
 def import_jd_file(payload: dict) -> dict:
-    # 校验请求体中的文件名与 Base64 内容字段
+    # 校验请求体为字典对象
     if not isinstance(payload, dict):
         raise ValueError("导入 JD 请求格式无效")
+
+    # 优先处理前端直接粘贴传入的纯文本 JD
+    pasted_text = str(payload.get("text") or "").strip()
+    if pasted_text:
+        parsed = parse_jd_with_llm(pasted_text)
+        return {
+            "filename": "粘贴的 JD 文本",
+            "extracted_chars": len(pasted_text),
+            "core_requirements": parsed["core_requirements"],
+            "bonus_items": parsed["bonus_items"],
+        }
+
+    # 否则按文件 Base64 上传流程提取文本并交由大模型拆解
     filename = str(payload.get("filename") or "").strip()
     content_base64 = str(payload.get("content_base64") or "").strip()
     if not filename or not content_base64:
-        raise ValueError("缺少文件名或文件内容")
+        raise ValueError("请粘贴岗位 JD 文本或上传 JD 文件")
 
     # 解码文件二进制并依次执行文本提取与大模型拆解
     raw_bytes = b64decode(content_base64)

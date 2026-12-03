@@ -191,14 +191,14 @@ function isPolicyDirty() {
   if(typeof workspace==="undefined" || !state.job) return false;
   const select=document.querySelector("#policy-mode");
   if(!select) return false;
-  const saved=(workspace.job_policies || {})[state.job] || {decision_mode:"strict_core",min_core_percent:100,min_bonus_count:0,min_bonus_percent:80};
+  const saved=(workspace.job_policies || {})[state.job] || {decision_mode:"strict_core",min_core_percent:100,min_bonus_count:0,min_bonus_percent:40};
   const savedMode=saved.decision_mode || "strict_core";
   if(select.value!==savedMode) return true;
   if(savedMode==="matrix") {
     const coreEl=document.querySelector("#matrix-min-core");
     const bonusEl=document.querySelector("#matrix-min-bonus");
-    if(coreEl && Number(coreEl.value)!==(saved.min_core_percent ?? 60)) return true;
-    if(bonusEl && Number(bonusEl.value)!==(saved.min_bonus_percent ?? 80)) return true;
+    if(coreEl && Number(coreEl.value)!==(saved.min_core_percent ?? 70)) return true;
+    if(bonusEl && Number(bonusEl.value)!==(saved.min_bonus_percent ?? 40)) return true;
   } else if(savedMode==="weighted") {
     const coreEl=document.querySelector("#min-core");
     const bonusEl=document.querySelector("#min-bonus");
@@ -364,12 +364,9 @@ function renderMatrixSection(kind) {
   ensureMatrixRows();
   const isCore=kind==="core";
   const rows=isCore?state.matrixCore:state.matrixBonus;
-  // 统计所有非“必须满足”行（含刚新增的空行），实时反映已分配总分
+  // 统计所有非“必须满足”行的权重之和，用于计算各条占比
   const weightedRows=rows.filter(row=>!(isCore && row.must_pass));
   const totalWeight=weightedRows.reduce((sum,row)=>sum+(Number(row.weight) || 0),0);
-  const progressPct=Math.min(100,Math.round(totalWeight*10));
-  const badgeTone=totalWeight===10?"is-ok":totalWeight>10?"is-warn":"is-info";
-  const badgeText=totalWeight===10?"✓ 已分配 10 / 10 分":totalWeight>10?"已超出 "+totalWeight+" / 10 分":"已分配 "+totalWeight+" / 10 分";
   const rowHtml=rows.map((row,index)=>{
     const mustPass=isCore && Boolean(row.must_pass);
     const weightVal=Number(row.weight) || 0;
@@ -380,9 +377,8 @@ function renderMatrixSection(kind) {
       '<input class="matrix-text" type="text" data-matrix-field="text" placeholder="'+
         (isCore?'例如：本科及以上、熟悉 LangGraph 框架':'例如：做过 RAG 项目、有大厂 AI 团队背景')+'" value="'+escape(row.text || "")+'">'+
       (isCore?'<label class="matrix-toggle"><input type="checkbox" data-matrix-field="must_pass"'+(mustPass?' checked':'')+'>'+
-        '<span class="matrix-switch" aria-hidden="true"></span><span>必须满足</span>'+
-        (mustPass?'<em class="matrix-veto-chip">一票否决</em>':'')+'</label>':'')+
-      (mustPass?'<div class="matrix-locked">硬红线（不占权重）</div>':
+        '<span class="matrix-switch" aria-hidden="true"></span><span>必须满足</span></label>':'')+
+      (mustPass?'<div class="matrix-locked">硬性必选 · 不计权重</div>':
         '<div class="matrix-weight-wrap"><input class="matrix-weight" type="number" min="1" max="10" step="1" data-matrix-field="weight" value="'+
         escape(row.weight ?? 1)+'"><span>分</span><span class="matrix-pct">'+pct+'%</span></div>')+
       '<button type="button" class="matrix-del" data-matrix-remove="'+kind+':'+index+'" aria-label="删除">×</button>'+
@@ -391,14 +387,13 @@ function renderMatrixSection(kind) {
   return '<div class="matrix-section" data-matrix-section="'+kind+'">'+
     '<div class="matrix-head"><div class="matrix-title"><span class="matrix-dot '+(isCore?'is-core':'is-bonus')+'"></span>'+
       '<strong>'+(isCore?'核心要求':'加分项（优先考虑）')+'</strong>'+
-      (isCore?'<span class="matrix-sub">“必须满足”项为硬红线，不占 10 分权重</span>':'')+
-    '</div><div class="matrix-meter"><div class="matrix-bar"><i class="'+(isCore?'is-core':'is-bonus')+'" style="width:'+progressPct+'%"></i></div>'+
-      '<span class="matrix-badge '+badgeTone+'">'+badgeText+'</span></div></div>'+
+      (isCore?'<span class="matrix-sub">“必须满足”项为硬红线，不参与权重打分；单条分值范围 1-10</span>':'<span class="matrix-sub">单条分值范围 1-10</span>')+
+    '</div></div>'+
     '<div class="matrix-list">'+rowHtml+'</div>'+
     '<button type="button" class="matrix-add" data-matrix-add="'+kind+'">+ 添加'+(isCore?'核心要求':'加分项')+'</button>'+
   '</div>';
 }
-// 局部刷新指定矩阵分组的总分进度条、徽章与各行占比，避免重建输入框导致光标丢失
+// 局部刷新指定矩阵分组的各行权重占比，避免重建输入框导致光标丢失
 function refreshMatrixMetrics(kind) {
   // 定位当前分组对应的容器节点
   const section=document.querySelector('[data-matrix-section="'+kind+'"]');
@@ -408,16 +403,6 @@ function refreshMatrixMetrics(kind) {
   const rows=isCore?state.matrixCore:state.matrixBonus;
   const weightedRows=rows.filter(row=>!(isCore && row.must_pass));
   const totalWeight=weightedRows.reduce((sum,row)=>sum+(Number(row.weight) || 0),0);
-  // 计算进度条宽度与总分状态文案
-  const progressPct=Math.min(100,Math.round(totalWeight*10));
-  const badgeTone=totalWeight===10?"is-ok":totalWeight>10?"is-warn":"is-info";
-  const badgeText=totalWeight===10?"✓ 已分配 10 / 10 分":totalWeight>10?"已超出 "+totalWeight+" / 10 分":"已分配 "+totalWeight+" / 10 分";
-  // 更新顶部进度条宽度
-  const bar=section.querySelector(".matrix-bar i");
-  if(bar)bar.style.width=progressPct+"%";
-  // 更新总分状态徽章的样式与文本
-  const badge=section.querySelector(".matrix-badge");
-  if(badge){badge.className="matrix-badge "+badgeTone;badge.textContent=badgeText;}
   // 逐行更新每条条件的权重占比百分比
   rows.forEach((row,index)=>{
     const pctEl=section.querySelector('[data-matrix-kind="'+kind+'"][data-matrix-index="'+index+'"] .matrix-pct');
@@ -443,7 +428,7 @@ function requirementsEditor(mode) {
 }
 function policyLabel(policy) {
   const mode=policy?.decision_mode || "strict_core";
-  if(mode==="matrix")return "智能矩阵权重（核心最低 "+(policy.min_core_percent ?? 60)+"%，加分补足 "+(policy.min_bonus_percent ?? 80)+"%）";
+  if(mode==="matrix")return "智能矩阵权重（核心最低 "+(policy.min_core_percent ?? 70)+"%，加分补足 "+(policy.min_bonus_percent ?? 40)+"%）";
   if(mode==="strict_core")return "核心要求全部满足就判为符合";
   if(mode==="weighted")return "核心满足 "+(policy.min_core_percent ?? 60)+"%、加分项 "+(policy.min_bonus_count ?? 1)+" 项即可";
   return "所有条件都满足才判为符合";
@@ -473,11 +458,11 @@ function jobPolicyPanel() {
     return '<div class="task-policy-block"><div class="task-policy-head"><span class="task-job-label">判定规则</span>'+
       '<span class="task-policy-empty-inline">请先在上方选择招聘岗位，即可配置判定规则</span></div></div>';
   }
-  const policy=(workspace.job_policies || {})[state.job] || {decision_mode:"strict_core",min_core_percent:100,min_bonus_count:0,min_bonus_percent:80};
+  const policy=(workspace.job_policies || {})[state.job] || {decision_mode:"strict_core",min_core_percent:100,min_bonus_count:0,min_bonus_percent:40};
   const mode=policy.decision_mode || "strict_core";
-  const core=policy.min_core_percent ?? (mode==="matrix"?60:100);
+  const core=policy.min_core_percent ?? (mode==="matrix"?70:100);
   const bonus=policy.min_bonus_count ?? 0;
-  const bonusPct=policy.min_bonus_percent ?? 80;
+  const bonusPct=policy.min_bonus_percent ?? 40;
   const options=decisionModeOptions(mode);
   const cards=options.map(([value,text])=>'<label class="policy-card'+(mode===value?' is-selected':'')+'">'+
     '<input type="radio" name="policy-mode-radio" value="'+value+'"'+(mode===value?' checked':'')+'>'+
@@ -500,8 +485,8 @@ function jobPolicyPanel() {
       '<label>加分项至少 <input id="min-bonus" type="number" min="0" max="20" value="'+escape(bonus)+'"> 项</label>'+
     '</div>'+
     '<div class="policy-matrix"'+(mode==="matrix"?"":" hidden")+' id="policy-matrix">'+
-      '<div class="matrix-param"><label>核心最低达标率 <span class="matrix-unit"><input id="matrix-min-core" type="number" min="0" max="100" value="'+escape(mode==="matrix"?core:60)+'">%</span></label><small>低于此比例直接不合适</small></div>'+
-      '<div class="matrix-param"><label>加分补足达标率 <span class="matrix-unit"><input id="matrix-min-bonus" type="number" min="0" max="100" value="'+escape(bonusPct)+'">%</span></label><small>核心未全满时的加分门槛</small></div>'+
+      '<div class="matrix-param"><label>核心最低达标率 <span class="matrix-unit"><input id="matrix-min-core" type="number" min="0" max="100" value="'+escape(mode==="matrix"?core:70)+'">%</span></label><small>低于此比例直接不合适</small></div>'+
+      '<div class="matrix-param"><label>加分补足达标率 <span class="matrix-unit"><input id="matrix-min-bonus" type="number" min="0" max="100" value="'+escape(mode==="matrix"?bonusPct:40)+'">%</span></label><small>核心未全满时的加分门槛（加分项少于 3 条时仅作加分）</small></div>'+
     '</div>'+
   '</div>';
 }
@@ -520,12 +505,10 @@ function tasks() {
       '<div class="task-header-copy"><h1>招聘任务</h1><p class="subtitle">选岗并确定判定规则，填写筛选条件与加分项，解析确认后开始筛选</p></div>'+
       '<div class="task-jd-import">'+
         '<div class="task-jd-import-row">'+
-          '<span class="task-jd-hint">支持 Word / Excel / PDF / TXT / MD，请上传单个岗位的 JD</span>'+
-          '<label class="button task-jd-btn'+(state.jdImporting?' is-loading':'')+'">'+
+          '<button type="button" class="button task-jd-btn'+(state.jdImporting?' is-loading':'')+'" data-open-jd-import '+(state.jdImporting?'disabled':'')+'>'+
             '<svg class="icon" aria-hidden="true"><use href="#i-jd"></use></svg>'+
             '<span>'+(state.jdImporting?'正在解析 JD…':'导入岗位 JD')+'</span>'+
-            '<input id="jd-upload" type="file" accept=".docx,.xlsx,.pdf,.txt,.md" '+(state.jdImporting?'disabled':'')+'>'+
-          '</label>'+
+          '</button>'+
         '</div>'+
         (state.jdImportNote?'<p class="task-jd-status'+(state.jdImportError?' is-error':'')+'" role="status">'+escape(state.jdImportNote)+'</p>':'')+
       '</div>'+
@@ -688,6 +671,7 @@ document.addEventListener("click", event=>{
     scheduleTaskParse(true);
     (state.job?($("#core-lines") || $("#request")):$("#job"))?.focus();
   }
+  if(Object.hasOwn(button.dataset,"openJdImport")) {openJdImportDialog();return;}
   if(typeof handleEditorClick==="function")handleEditorClick(button.dataset);
 });
 $("#close-detail").addEventListener("click",()=>$("#detail").close());
@@ -695,11 +679,6 @@ content.addEventListener("change",event=>{
   if(event.target.id==="report") {state.report=Number(event.target.value);render();}
   if(event.target.id==="status") {state.status=event.target.value;render();}
   if(event.target.id==="discipline") {state.discipline=event.target.value;state.catalogPage=0;listCatalog();}
-  if(event.target.id==="jd-upload") {
-    const file=event.target.files?.[0];
-    event.target.value="";
-    if(file)handleJdFileUpload(file);
-  }
 });
 content.addEventListener("input",event=>{
   if(event.target.id==="query"){state.query=event.target.value;state.catalogPage=0;listCatalog();}
@@ -960,6 +939,9 @@ content.addEventListener("submit",event=>{
   event.preventDefault();
   parseTask();
 });
+// 统一导入弹窗的本地交互状态（当前 Tab 与已选文件）
+const jdDialogState = {tab:"text", file:null};
+
 // 判断当前表单是否已填写筛选条件，用于决定导入前是否弹出覆盖确认
 function hasExistingCriteria() {
   const hasCoreLines=Boolean(String(state.coreLines || "").trim());
@@ -981,51 +963,154 @@ function readFileAsBase64(file) {
     reader.readAsDataURL(file);
   });
 }
-// 上传岗位 JD 文件，交由后端提取文本与大模型拆解并回填筛选条件
-async function handleJdFileUpload(file) {
+// 切换导入弹窗内的粘贴文本 / 上传文件 Tab
+function switchJdImportTab(tab) {
+  jdDialogState.tab=tab==="file"?"file":"text";
+  document.querySelectorAll("[data-jd-tab]").forEach(btn=>{
+    const active=btn.dataset.jdTab===jdDialogState.tab;
+    btn.classList.toggle("is-active",active);
+    btn.setAttribute("aria-selected",active?"true":"false");
+  });
+  document.querySelectorAll("[data-jd-panel]").forEach(panel=>{
+    panel.hidden=panel.dataset.jdPanel!==jdDialogState.tab;
+  });
+  setJdDialogStatus("",false);
+}
+// 更新导入弹窗内的状态与错误提示
+function setJdDialogStatus(message, isError) {
+  const statusEl=$("#jd-dialog-status");
+  if(!statusEl)return;
+  statusEl.textContent=message || "";
+  statusEl.classList.toggle("is-error",Boolean(isError));
+  statusEl.hidden=!message;
+}
+// 设置弹窗内待上传的文件并刷新展示文案
+function setJdSelectedFile(file) {
+  jdDialogState.file=file || null;
+  const label=$("#jd-file-label");
+  if(label)label.textContent=file?"已选择："+file.name:"点击选择文件，或将 JD 文件拖拽到此处";
+  setJdDialogStatus("",false);
+}
+// 同步弹窗内提交按钮的解析中禁用态
+function setJdDialogBusy(busy) {
+  const submitBtn=$("#jd-import-submit");
+  const cancelBtn=$("#jd-import-cancel");
+  const closeBtn=$("#close-jd-import");
+  if(submitBtn){submitBtn.disabled=busy;submitBtn.textContent=busy?"正在 AI 解析…":"开始 AI 解析";}
+  if(cancelBtn)cancelBtn.disabled=busy;
+  if(closeBtn)closeBtn.disabled=busy;
+}
+// 打开统一岗位 JD 导入弹窗
+function openJdImportDialog() {
+  const dialog=$("#jd-import-dialog");
+  if(!dialog || state.jdImporting)return;
+  setJdDialogStatus("",false);
+  setJdDialogBusy(false);
+  switchJdImportTab(jdDialogState.tab);
+  if(!dialog.open)dialog.showModal();
+  if(jdDialogState.tab==="text")$("#jd-paste-text")?.focus();
+}
+// 提交导入弹窗中的粘贴文本或已选文件给后端解析并回填表单
+async function submitJdImport() {
   if(state.jdImporting)return;
-  if(file.size>7_000_000) {
-    state.jdImportNote="文件体积超过 7MB，请精简后重试";
-    state.jdImportError=true;
-    render();
-    return;
+  const dialog=$("#jd-import-dialog");
+  let requestBody=null;
+  let sourceLabel="";
+  if(jdDialogState.tab==="text") {
+    const pasted=String($("#jd-paste-text")?.value || "").trim();
+    if(!pasted) {
+      setJdDialogStatus("请先粘贴岗位 JD 文本",true);
+      $("#jd-paste-text")?.focus();
+      return;
+    }
+    requestBody={text:pasted};
+    sourceLabel="粘贴的 JD 文本";
+  } else {
+    const file=jdDialogState.file;
+    if(!file) {
+      setJdDialogStatus("请先选择或拖入岗位 JD 文件",true);
+      return;
+    }
+    if(file.size>7_000_000) {
+      setJdDialogStatus("文件体积超过 7MB，请精简后重试",true);
+      return;
+    }
+    sourceLabel=file.name;
+    requestBody={filename:file.name,content_base64:await readFileAsBase64(file)};
   }
   if(hasExistingCriteria() && typeof confirmAction==="function") {
+    dialog?.close();
     const ok=await confirmAction("当前已填写筛选条件，导入新 JD 将覆盖现有核心要求与加分项，是否继续？","继续覆盖");
-    if(!ok)return;
+    if(!ok) {
+      if(dialog && !dialog.open)dialog.showModal();
+      return;
+    }
+    if(dialog && !dialog.open)dialog.showModal();
   }
   state.jdImporting=true;
   state.jdImportNote="";
   state.jdImportError=false;
-  render();
+  setJdDialogBusy(true);
+  setJdDialogStatus("正在调用大模型拆解核心要求与加分项，请稍候…",false);
   try {
-    const contentBase64=await readFileAsBase64(file);
     const data=await api("/api/jd-import",{
       method:"POST",
       headers:{"Content-Type":"application/json","X-Workbench":"local-ui"},
-      body:JSON.stringify({filename:file.name,content_base64:contentBase64}),
+      body:JSON.stringify(requestBody),
     });
     const coreList=Array.isArray(data.core_requirements)?data.core_requirements:[];
     const bonusList=Array.isArray(data.bonus_items)?data.bonus_items:[];
     state.matrixCore=coreList.length
-      ?coreList.map(item=>({text:String(item.text || "").trim(),must_pass:false,weight:Number(item.weight) || 1}))
+      ?coreList.map(item=>({text:String(item.text || "").trim(),must_pass:item.must_pass===true,weight:Number(item.weight) || 1}))
       :[{text:"",must_pass:false,weight:5}];
     state.matrixBonus=bonusList.length
       ?bonusList.map(item=>({text:String(item.text || "").trim(),weight:Number(item.weight) || 1}))
       :[{text:"",weight:5}];
     state.request="";
     syncMatrixToLines();
-    state.jdImportNote="已从「"+file.name+"」解析出 "+coreList.length+" 条核心要求、"+bonusList.length+" 条加分项（默认非必须满足，可按需勾选）";
+    const mustCount=coreList.filter(item=>item.must_pass===true).length;
+    const mustNote=mustCount>0?"（含 "+mustCount+" 条硬性必选，可按需调整）":"（默认非必须满足，可按需勾选）";
+    state.jdImportNote="已从「"+sourceLabel+"」解析出 "+coreList.length+" 条核心要求、"+bonusList.length+" 条加分项"+mustNote;
     state.jdImportError=false;
+    if($("#jd-paste-text"))$("#jd-paste-text").value="";
+    setJdSelectedFile(null);
+    dialog?.close();
     scheduleTaskParse(true);
   } catch(error) {
-    state.jdImportNote=error.message || "岗位 JD 解析失败";
-    state.jdImportError=true;
+    setJdDialogStatus(error.message || "岗位 JD 解析失败",true);
   } finally {
     state.jdImporting=false;
+    setJdDialogBusy(false);
     render();
   }
 }
+// 绑定导入岗位 JD 弹窗的关闭、Tab 切换、文件选择与拖拽事件
+(function bindJdImportDialog() {
+  const dialog=$("#jd-import-dialog");
+  if(!dialog)return;
+  $("#close-jd-import")?.addEventListener("click",()=>{if(!state.jdImporting)dialog.close();});
+  $("#jd-import-cancel")?.addEventListener("click",()=>{if(!state.jdImporting)dialog.close();});
+  $("#jd-import-submit")?.addEventListener("click",()=>submitJdImport());
+  dialog.querySelectorAll("[data-jd-tab]").forEach(btn=>{
+    btn.addEventListener("click",()=>{if(!state.jdImporting)switchJdImportTab(btn.dataset.jdTab);});
+  });
+  $("#jd-upload-file")?.addEventListener("change",event=>{
+    const file=event.target.files?.[0];
+    event.target.value="";
+    if(file)setJdSelectedFile(file);
+  });
+  const dropzone=$("#jd-dropzone");
+  if(dropzone) {
+    dropzone.addEventListener("dragover",event=>{event.preventDefault();dropzone.classList.add("is-dragover");});
+    dropzone.addEventListener("dragleave",()=>dropzone.classList.remove("is-dragover"));
+    dropzone.addEventListener("drop",event=>{
+      event.preventDefault();
+      dropzone.classList.remove("is-dragover");
+      const file=event.dataTransfer?.files?.[0];
+      if(file)setJdSelectedFile(file);
+    });
+  }
+})();
 window.addEventListener("hashchange",()=>navigate(location.hash.slice(1),false));
 document.addEventListener("DOMContentLoaded",()=>{
   navigate(location.hash.slice(1),false);
@@ -1063,10 +1148,10 @@ content.addEventListener("click",async event=>{
   const mode=document.querySelector("#policy-mode")?.value || "strict_all";
   const body={job_id:state.job, decision_mode:mode,
     min_core_percent:mode==="matrix"
-      ?(Number(document.querySelector("#matrix-min-core")?.value ?? 60) || 0)
+      ?(Number(document.querySelector("#matrix-min-core")?.value ?? 70) || 0)
       :(Number(document.querySelector("#min-core")?.value ?? 100) || 0),
     min_bonus_count:Number(document.querySelector("#min-bonus")?.value ?? 0) || 0,
-    min_bonus_percent:Number(document.querySelector("#matrix-min-bonus")?.value ?? 80) || 0};
+    min_bonus_percent:Number(document.querySelector("#matrix-min-bonus")?.value ?? 40) || 0};
   button.disabled=true;
   try {
     await post("/api/job-policy",body);
@@ -1097,26 +1182,24 @@ content.addEventListener("input",event=>{
       persistTask();
       scheduleTaskParse(!event.isComposing);
     } else if(list[index] && field==="weight") {
-      // 输入过程中不改写输入框文本、不重建 DOM，仅同步状态并在填 0 或小于 1 时给出即时提示
+      // 校验单条分值范围必须为 1~10 的整数，非法时即时提示“请输入 1-10”
       const rawText=event.target.value.trim();
       if(rawText==="") {
-        event.target.setCustomValidity("");
-        list[index].weight=1;
+        event.target.setCustomValidity("请输入 1-10");
+        event.target.reportValidity();
       } else {
         const parsed=Number(rawText);
-        if(Number.isFinite(parsed) && parsed<1) {
-          // 用户输入 0 或小于 1 时弹出校验提示
-          event.target.setCustomValidity("权重最低为 1 分");
+        if(!Number.isInteger(parsed) || parsed<1 || parsed>10) {
+          event.target.setCustomValidity("请输入 1-10");
           event.target.reportValidity();
-          list[index].weight=1;
-        } else if(Number.isFinite(parsed)) {
+        } else {
           event.target.setCustomValidity("");
-          list[index].weight=Math.min(10,Math.round(parsed));
+          list[index].weight=parsed;
+          refreshMatrixMetrics(kind);
+          persistTask();
+          scheduleTaskParse(false);
         }
       }
-      refreshMatrixMetrics(kind);
-      persistTask();
-      scheduleTaskParse(false);
     }
     return;
   }
@@ -1148,15 +1231,25 @@ content.addEventListener("change",event=>{
     return;
   }
   if(matrixRow && event.target.dataset.matrixField==="weight") {
-    // 失焦或提交修改时将权重归一化为 1~10 的整数并清除校验提示
+    // 失焦时校验分值必须为 1~10 整数，非法则提示“请输入 1-10”并回退为原合法分值
     ensureMatrixRows();
     const kind=matrixRow.dataset.matrixKind, index=Number(matrixRow.dataset.matrixIndex);
     const list=kind==="core"?state.matrixCore:state.matrixBonus;
     if(list[index]) {
-      const val=Math.max(1,Math.min(10,Math.round(Number(event.target.value) || 1)));
-      list[index].weight=val;
-      event.target.value=String(val);
-      event.target.setCustomValidity("");
+      const rawText=event.target.value.trim();
+      const parsed=Number(rawText);
+      if(rawText==="" || !Number.isInteger(parsed) || parsed<1 || parsed>10) {
+        event.target.setCustomValidity("请输入 1-10");
+        event.target.reportValidity();
+        const fallback=Math.max(1,Math.min(10,Math.round(Number(list[index].weight) || 1)));
+        event.target.value=String(fallback);
+        list[index].weight=fallback;
+        setTimeout(()=>event.target.setCustomValidity(""),0);
+      } else {
+        list[index].weight=parsed;
+        event.target.value=String(parsed);
+        event.target.setCustomValidity("");
+      }
       refreshMatrixMetrics(kind);
       persistTask();
       scheduleTaskParse(false);

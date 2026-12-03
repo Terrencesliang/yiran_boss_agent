@@ -5,10 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>招聘工作台</title>
 <link rel="icon" href="/vendor/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/vendor/app.css?v=jd-import-v1">
-<script src="/app.js?v=jd-import-v1" defer></script><script src="/condition-editor.js?v=matrix-weights" defer></script>
-<script src="/operations.js?v=tender-green-v3" defer></script><script src="/task-workflow.js?v=task-console-a9" defer></script>
-<script src="/reviews.js?v=matrix-weights" defer></script><script src="/motion.js?v=match-percent" defer></script>
+<link rel="stylesheet" href="/vendor/app.css?v=jd-import-v5">
+<script src="/app.js?v=jd-import-v5" defer></script><script src="/condition-editor.js?v=matrix-weights" defer></script>
+<script src="/operations.js?v=jd-import-v5" defer></script><script src="/task-workflow.js?v=task-console-a9" defer></script>
+<script src="/reviews.js?v=jd-import-v3" defer></script><script src="/motion.js?v=match-percent" defer></script>
 </head>
 <body>
 <svg class="icon-sprite" aria-hidden="true" focusable="false">
@@ -72,4 +72,37 @@
   <h2 id="confirm-title">请确认操作</h2><p id="confirm-text"></p><div class="controls">
   <button class="button" value="cancel" autofocus>返回</button><button class="button is-primary" id="confirm-submit" value="ok">继续</button></div>
 </form></dialog>
+<dialog id="jd-import-dialog" class="sheet sheet--md" aria-labelledby="jd-import-title">
+  <div class="dialog-head">
+    <div>
+      <small>AI 自动拆解核心要求、加分项与权重</small>
+      <h2 id="jd-import-title">导入岗位 JD</h2>
+    </div>
+    <button class="dialog-close" id="close-jd-import" type="button" aria-label="关闭">×</button>
+  </div>
+  <div class="dialog-body jd-dialog-body">
+    <div class="jd-tabs" role="tablist">
+      <button type="button" class="jd-tab is-active" data-jd-tab="text" role="tab" aria-selected="true">粘贴 JD 文本</button>
+      <button type="button" class="jd-tab" data-jd-tab="file" role="tab" aria-selected="false">上传 JD 文件</button>
+    </div>
+    <div class="jd-panel" data-jd-panel="text">
+      <textarea id="jd-paste-text" class="jd-textarea" rows="10" placeholder="请粘贴单个岗位的完整 JD 文本（岗位职责、任职要求、加分项等）…"></textarea>
+      <p class="jd-panel-tip">AI 将自动拆分核心要求与加分项并分配权重；原文明确标注的硬性要求会自动勾选「必须满足」，回填后可自由微调。</p>
+    </div>
+    <div class="jd-panel" data-jd-panel="file" hidden>
+      <label class="jd-dropzone" id="jd-dropzone">
+        <svg class="icon" aria-hidden="true"><use href="#i-jd"></use></svg>
+        <strong id="jd-file-label">点击选择文件，或将 JD 文件拖拽到此处</strong>
+        <span>支持 Word (.docx) / Excel (.xlsx) / PDF (.pdf) / TXT / MD，请上传单个岗位的 JD</span>
+        <span class="jd-dropzone-sub">暂不支持扫描件或图片型 PDF，单文件不超过 7MB</span>
+        <input id="jd-upload-file" type="file" accept=".docx,.xlsx,.pdf,.txt,.md">
+      </label>
+    </div>
+    <p id="jd-dialog-status" class="jd-dialog-status" role="status" hidden></p>
+    <div class="controls jd-dialog-actions">
+      <button type="button" class="button" id="jd-import-cancel">取消</button>
+      <button type="button" class="button is-primary" id="jd-import-submit">开始 AI 解析</button>
+    </div>
+  </div>
+</dialog>
 </body></html>

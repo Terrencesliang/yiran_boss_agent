@@ -643,7 +643,7 @@ function policyText(row) {
   if(mode==="matrix") {
     const tier=row.match_tier?" · 档位 "+row.match_tier:"";
     const veto=row.must_pass_failed?"（必选项未通过）":row.core_circuit_broken?"（核心未达最低达标率）":"";
-    return "本次判定：智能矩阵权重（核心最低 ≥"+(row.min_core_percent ?? 60)+"%，加分补足 ≥"+(row.min_bonus_percent ?? 80)+"%）"+tier+veto+"。";
+    return "本次判定：智能矩阵权重（核心最低 ≥"+(row.min_core_percent ?? 70)+"%，加分补足 ≥"+(row.min_bonus_percent ?? 40)+"%）"+tier+veto+"。";
   }
   if(mode==="strict_core")return "本次判定：核心要求需全部满足，加分项只影响排序。";
   if(mode==="weighted")return "本次判定：核心满足 ≥"+(row.min_core_percent ?? 100)+"% 且加分项 ≥"+(row.min_bonus_count ?? 0)+" 项。";

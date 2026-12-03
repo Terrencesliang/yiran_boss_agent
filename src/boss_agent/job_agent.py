@@ -15,7 +15,12 @@ MIN_SEMANTIC_SCORE = 75
 
 def load_local_llm_env(path: Path | None = None, *, override: bool = False) -> dict[str, bool]:
     """Load local LLM settings, optionally preferring the local configuration."""
+    # 优先读取指定路径或项目根目录 .env，不存在时回退读取同级 src/.env
     env_path = path or Path(__file__).resolve().parents[2] / ".env"
+    if not env_path.exists():
+        fallback_path = env_path.parent / "src" / ".env"
+        if fallback_path.exists():
+            env_path = fallback_path
     loaded: dict[str, bool] = {}
     if not env_path.exists():
         return loaded
