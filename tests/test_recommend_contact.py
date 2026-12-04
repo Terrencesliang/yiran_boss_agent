@@ -228,14 +228,80 @@ def test_changed_job_stops_before_send(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("status", ["已打招呼", "继续沟通"])
 def test_live_sender_requires_same_id_and_confirmed_status(monkeypatch, status):
+    # 构造不带 mock_dir 的真实连接客户端用于离线桩测试
+    client = ChromeDebugClient("http://127.0.0.1:9222")
+    # 桩替换标签页列表与风控检测
+    monkeypatch.setattr(client, "list_pages", lambda: [{"webSocketDebuggerUrl": "mock"}])
+    monkeypatch.setattr(client, "has_recommend_challenge", lambda _: False)
+    # 跳过单测中的真实 sleep 等待
+    monkeypatch.setattr("boss_agent.chrome_debug.time.sleep", lambda _: None)
+    # 模拟先定位按钮坐标成功，再确认状态变为已打招呼
+    evaluate = Mock(side_effect=[
+        {
+            "candidateId": "one",
+            "cardIndex": 0,
+            "clicked": False,
+            "located": True,
+            "method": "card_cdp_locate",
+            "button": {"x": 320.0, "y": 210.0, "left": 280.0, "top": 195.0, "width": 80.0, "height": 30.0},
+        },
+        {"candidateId": "one", "status": status},
+    ])
+    # 记录拟人 CDP 鼠标点击调用
+    human_click = Mock(return_value={"x": 318.5, "y": 208.2})
+    monkeypatch.setattr(client, "_evaluate_json", evaluate)
+    monkeypatch.setattr(client, "_dispatch_human_mouse_click", human_click)
+    # 执行推荐卡片打招呼并核验结果
+    result = client.click_recommend_card_greet("one", allow_live=True)
+    assert result["greeted"] and result["candidateId"] == "one" and result["status"] == status
+    assert result["method"] == "card_human_mouse_click"
+    assert evaluate.call_count == 2
+    # 校验调用拟人鼠标点击时传入了真实按钮坐标与宽高
+    human_click.assert_called_once_with("mock", 320.0, 210.0, width=80.0, height=30.0)
+
+
+@pytest.mark.parametrize("reason", ["card_greet_button_occluded", "card_greet_button_out_of_viewport", "already_contacted"])
+def test_live_sender_skips_click_when_locate_rejected(monkeypatch, reason):
+    # 构造真实连接客户端并桩替换前置检查
     client = ChromeDebugClient("http://127.0.0.1:9222")
     monkeypatch.setattr(client, "list_pages", lambda: [{"webSocketDebuggerUrl": "mock"}])
     monkeypatch.setattr(client, "has_recommend_challenge", lambda _: False)
-    evaluate = Mock(side_effect=[
-        {"candidateId": "one", "clicked": True},
-        {"candidateId": "one", "status": status},
-    ])
+    # 定位阶段返回被遮挡、视口外或已联系时不得派发鼠标点击
+    evaluate = Mock(return_value={"candidateId": "one", "clicked": False, "located": False, "reason": reason})
+    human_click = Mock(side_effect=AssertionError("should not click when locate fails"))
     monkeypatch.setattr(client, "_evaluate_json", evaluate)
+    monkeypatch.setattr(client, "_dispatch_human_mouse_click", human_click)
     result = client.click_recommend_card_greet("one", allow_live=True)
-    assert result["greeted"] and result["candidateId"] == "one" and result["status"] == status
-    assert evaluate.call_count == 2
+    assert result["clicked"] is False
+    assert result["reason"] == reason
+    human_click.assert_not_called()
+
+
+def test_dispatch_human_mouse_click_sends_curved_moves_and_press_release(monkeypatch):
+    # 构造真实连接客户端并采集发出的 CDP 鼠标事件序列
+    client = ChromeDebugClient("http://127.0.0.1:9222")
+    dispatched = []
+    fake_ws = Mock()
+    # 替换 WebSocket 连接、CDP 发送与 sleep 以便纯本地断言事件形态
+    monkeypatch.setattr("boss_agent.chrome_debug.create_connection", lambda *args, **kwargs: fake_ws)
+    monkeypatch.setattr("boss_agent.chrome_debug.time.sleep", lambda _: None)
+    monkeypatch.setattr(
+        client,
+        "_send_cdp_command",
+        lambda ws, method, params: dispatched.append((method, params)) or {"result": {}},
+    )
+    # 模拟对中心 (400, 300)、宽 100 高 40 的按钮执行拟人点击
+    point = client._dispatch_human_mouse_click("mock", 400.0, 300.0, width=100.0, height=40.0)
+    # 校验落点落在按钮安全内缩区（±25%）内
+    assert 375.0 <= point["x"] <= 425.0
+    assert 290.0 <= point["y"] <= 310.0
+    # 校验事件顺序为多步 mouseMoved 后接 mousePressed 与 mouseReleased
+    types = [params["type"] for method, params in dispatched if method == "Input.dispatchMouseEvent"]
+    assert len(types) >= 12
+    assert all(kind == "mouseMoved" for kind in types[:-2])
+    assert types[-2:] == ["mousePressed", "mouseReleased"]
+    # 校验最后一步移动与按下、抬起坐标精确一致且已更新光标历史
+    assert dispatched[-3][1]["x"] == dispatched[-2][1]["x"] == dispatched[-1][1]["x"] == point["x"]
+    assert dispatched[-3][1]["y"] == dispatched[-2][1]["y"] == dispatched[-1][1]["y"] == point["y"]
+    assert client._cursor_position == (point["x"], point["y"])
+    fake_ws.close.assert_called_once()

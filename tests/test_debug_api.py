@@ -2572,3 +2572,462 @@ def test_capture_recommend_canvas_ocr_scrolled_keeps_successful_segments(monkeyp
     assert result["successfulSegmentCount"] == 2
     assert "0\u6bb5\u5929\u732b\u8fd0\u8425" in result["text"]
     assert "1000\u6bb5\u5929\u732b\u8fd0\u8425" in result["text"]
+
+
+def test_normalize_boss_job_state_and_display_name() -> None:
+    """验证 BOSS 岗位中文状态映射、展示名拼接及推荐页匹配逻辑。"""
+    # 导入本次新增的 BOSS 岗位状态归一化与匹配函数
+    from boss_agent.chrome_debug import (
+        format_boss_job_display_name,
+        match_recommend_job_to_management,
+        normalize_boss_job_state,
+    )
+
+    # 校验常见中文状态与样式类名的英文枚举映射
+    assert normalize_boss_job_state("开放中", "status-box status-opening") == "open"
+    assert normalize_boss_job_state("待开放", "status-box status-wait-open") == "pending"
+    assert normalize_boss_job_state("审核中", "") == "reviewing"
+    assert normalize_boss_job_state("审核未通过", "") == "rejected"
+    assert normalize_boss_job_state("已关闭", "") == "closed"
+    assert normalize_boss_job_state("已失效", "status-box status-invalid") == "expired"
+    # 校验多薪后缀清洗后的展示名拼接结果
+    assert format_boss_job_display_name("客服专员", "深圳", "5-10K·13薪") == "客服专员 _ 深圳 5-10K"
+    assert format_boss_job_display_name("商务经理", "深圳", "20-25K") == "商务经理 _ 深圳 20-25K"
+    # 校验推荐牛人下拉文本与职位管理列表的精确匹配
+    management_jobs = [
+        {"title": "客服专员", "city": "深圳", "displayName": "客服专员 _ 深圳 5-10K", "state": "open"},
+        {"title": "初级AI客服专员", "city": "深圳", "displayName": "初级AI客服专员 _ 深圳 6-10K", "state": "pending"},
+    ]
+    matched_open = match_recommend_job_to_management("客服专员 _ 深圳 5-10K", management_jobs)
+    assert matched_open is not None and matched_open["state"] == "open"
+    matched_pending = match_recommend_job_to_management("初级AI客服专员 _ 深圳 6-10K", management_jobs)
+    assert matched_pending is not None and matched_pending["state"] == "pending"
+
+
+def test_workbench_sync_filters_open_jobs_and_tracks_all_states(tmp_path) -> None:
+    """验证工作台同步仅放行开放中岗位到业务列表，同时全量更新 state['jobs'] 的状态与标删。"""
+    # 引入 sys 与 Path 动态加载工作台模块
+    import sys
+    from pathlib import Path
+
+    # 计算仓库根目录与工作台目录路径
+    repo_root = Path(__file__).resolve().parents[1]
+    workbench_dir = repo_root / "recruitment-workbench"
+    # 将工作台目录加入模块搜索路径
+    if str(workbench_dir) not in sys.path:
+        sys.path.insert(0, str(workbench_dir))
+    # 导入工作台核心类
+    from integration import Workbench
+
+    # 构造带本地初始旧账号岗位的工作台实例
+    wb = Workbench(tmp_path / "runtime", repo_root, "http://127.0.0.1:9445")
+    wb.save_job({"name": "商务bd _ 杭州 12-17K", "request": "旧账号要求", "enabled": True, "interval": 30})
+    wb.save_job({"name": "客服专员 _ 深圳 5-10K", "request": "保留本地要求", "enabled": False, "interval": 0})
+
+    # 定义第一轮模拟 BOSS 客户端（含开放中、待开放、已失效，推荐页混入一个待开放岗位检验过滤）
+    class StubClientRound1:
+        def capture_job_management_list(self):
+            return {
+                "loaded": True,
+                "activeTab": "全部",
+                "jobs": [
+                    {"title": "客服专员", "city": "深圳", "displayName": "客服专员 _ 深圳 5-10K", "state": "open"},
+                    {"title": "电商人事AI助理", "city": "深圳", "displayName": "电商人事AI助理 _ 深圳 5-7K", "state": "open"},
+                    {"title": "初级AI客服专员", "city": "深圳", "displayName": "初级AI客服专员 _ 深圳 6-10K", "state": "pending"},
+                    {"title": "商务经理", "city": "深圳", "displayName": "商务经理 _ 深圳 20-25K", "state": "expired"},
+                ],
+                "total": 4,
+            }
+
+        def capture_recommend_job_filter_options(self, *, open_if_missing=False):
+            return {
+                "selected": "客服专员 _ 深圳 5-10K",
+                "opened": True,
+                "options": ["客服专员 _ 深圳 5-10K", "电商人事AI助理 _ 深圳 5-7K", "初级AI客服专员 _ 深圳 6-10K"],
+                "jobRecords": [
+                    {"text": "客服专员 _ 深圳 5-10K", "jobId": "job-open-1"},
+                    {"text": "电商人事AI助理 _ 深圳 5-7K", "jobId": "job-open-2"},
+                    {"text": "初级AI客服专员 _ 深圳 6-10K", "jobId": "job-pending-3"},
+                ],
+            }
+
+    # 替换工作台客户端并执行第一轮同步
+    wb.client = lambda: StubClientRound1()
+    res1 = wb.operation("run-sync-1", "sync", {})
+
+    # 校验业务可用列表与快照表只保留开放中岗位
+    assert res1["job_names"] == ["客服专员 _ 深圳 5-10K", "电商人事AI助理 _ 深圳 5-7K"]
+    assert wb.state["published_jobs"] == ["客服专员 _ 深圳 5-10K", "电商人事AI助理 _ 深圳 5-7K"]
+    assert sorted(row["job_name"] for row in wb.snapshots.jobs()) == ["客服专员 _ 深圳 5-10K", "电商人事AI助理 _ 深圳 5-7K"]
+
+    # 校验 state['jobs'] 保留旧岗位并标为 delete，同时全量记录新岗位及对应 state
+    by_name = {job["name"]: job for job in wb.state["jobs"]}
+    assert by_name["商务bd _ 杭州 12-17K"]["state"] == "delete"
+    assert by_name["商务bd _ 杭州 12-17K"]["request"] == "旧账号要求"
+    assert by_name["客服专员 _ 深圳 5-10K"]["state"] == "open"
+    assert by_name["客服专员 _ 深圳 5-10K"]["request"] == "保留本地要求"
+    assert by_name["电商人事AI助理 _ 深圳 5-7K"]["state"] == "open"
+    assert by_name["初级AI客服专员 _ 深圳 6-10K"]["state"] == "pending"
+    assert by_name["商务经理 _ 深圳 20-25K"]["state"] == "expired"
+
+    # 定义第二轮模拟客户端：模拟所有开放岗位均已关闭（0 个开放岗位）
+    class StubClientRound2:
+        def capture_job_management_list(self):
+            return {
+                "loaded": True,
+                "activeTab": "全部",
+                "jobs": [
+                    {"title": "客服专员", "city": "深圳", "displayName": "客服专员 _ 深圳 5-10K", "state": "closed"},
+                    {"title": "电商人事AI助理", "city": "深圳", "displayName": "电商人事AI助理 _ 深圳 5-7K", "state": "rejected"},
+                ],
+                "total": 2,
+            }
+
+    # 执行第二轮同步并校验状态翻转与开放列表清空
+    wb.client = lambda: StubClientRound2()
+    res2 = wb.operation("run-sync-2", "sync", {})
+    assert res2["job_names"] == []
+    assert wb.state["published_jobs"] == []
+    assert wb.snapshots.jobs() == []
+    by_name_2 = {job["name"]: job for job in wb.state["jobs"]}
+    assert by_name_2["客服专员 _ 深圳 5-10K"]["state"] == "closed"
+    assert by_name_2["电商人事AI助理 _ 深圳 5-7K"]["state"] == "rejected"
+    assert by_name_2["初级AI客服专员 _ 深圳 6-10K"]["state"] == "delete"
+
+
+def test_capture_job_management_detail_extracts_jd_and_closes_tab() -> None:
+    """验证从 BOSS 职位管理页定位目标岗位、点击编辑读取 JD 并关闭临时标签页。"""
+    # 导入待测的 Chrome 调试客户端类
+    from boss_agent.chrome_debug import ChromeDebugClient
+
+    # 记录测试期间打开、点击与关闭的交互痕迹
+    events: list[tuple] = []
+    client = ChromeDebugClient("http://127.0.0.1:9445")
+    client._open_zhipin_tab = lambda path: (events.append(("open", path)), "tab-jd-1")[1]
+    client._close_debug_tab = lambda tab_id: events.append(("close", tab_id))
+    client._find_zhipin_tab = lambda fragment, tab_id=None: {
+        "id": tab_id or "tab-jd-1",
+        "webSocketDebuggerUrl": "ws://127.0.0.1:9445/devtools/page/tab-jd-1",
+    }
+    client._job_management_list_state = lambda ws: {
+        "hasFilter": True,
+        "loading": False,
+        "empty": False,
+        "activeTab": "开放中",
+        "allTab": {"x": 100, "y": 50},
+        "items": [
+            {
+                "title": "客服专员",
+                "city": "深圳",
+                "salary": "5-10K·13薪",
+                "labels": ["深圳", "1年以内", "大专", "5-10K·13薪", "全职"],
+                "statusText": "开放中",
+                "statusClass": "status-box status-opening",
+            }
+        ],
+    }
+    client._locate_job_management_edit_button = lambda ws, idx: (
+        events.append(("locate", idx)),
+        {"found": True, "x": 1020, "y": 240},
+    )[1]
+    client._dispatch_mouse_click = lambda ws, x, y: events.append(("click", x, y))
+    client._job_management_edit_state = lambda ws: {
+        "isEditPage": True,
+        "loading": False,
+        "jobName": "客服专员",
+        "description": "任职要求：\n1、大专及以上学历\n加分项：\n1、有美妆客服经验",
+    }
+
+    # 执行目标岗位 JD 抓取
+    detail = client.capture_job_management_detail("客服专员 _ 深圳 5-10K", timeout=3.0)
+
+    # 校验抓取结果与临时标签页完整关闭
+    assert detail["loaded"] is True
+    assert detail["jobName"] == "客服专员 _ 深圳 5-10K"
+    assert detail["title"] == "客服专员"
+    assert "大专及以上学历" in detail["description"]
+    assert "基本要求：深圳 / 1年以内 / 大专 / 5-10K·13薪 / 全职" in detail["jdText"]
+    assert ("open", "/web/chat/job/list") in events
+    assert ("locate", 0) in events
+    assert ("click", 1020, 240) in events
+    assert ("close", "tab-jd-1") in events
+
+
+def test_workbench_job_requirements_sync_cache_and_save(tmp_path) -> None:
+    """验证岗位核心要求与加分项的 BOSS 抓取拆解、缓存命中、手动保存与强制刷新。"""
+    # 动态引入工作台核心模块
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    workbench_dir = repo_root / "recruitment-workbench"
+    if str(workbench_dir) not in sys.path:
+        sys.path.insert(0, str(workbench_dir))
+    from integration import Workbench
+
+    # 初始化临时工作台并同步一个可核验岗位记录
+    wb = Workbench(tmp_path / "runtime", repo_root, "http://127.0.0.1:9445")
+    records = wb.snapshots.sync_jobs([{"text": "客服专员 _ 深圳 5-10K", "jobId": "boss-cs-1"}], require_verified=True)
+    job_id = records[0]["job_id"]
+
+    # 记录 BOSS 抓取与大模型拆解的调用次数
+    calls = {"capture": 0, "parse": 0}
+
+    class StubClient:
+        def capture_job_management_detail(self, job_name):
+            calls["capture"] += 1
+            return {
+                "loaded": True,
+                "jobName": job_name,
+                "title": "客服专员",
+                "labels": ["深圳", "1年以内", "大专"],
+                "description": "大专及以上\n有美妆客服经验优先",
+                "jdText": "职位名称：客服专员\n职位描述：\n大专及以上\n有美妆客服经验优先",
+                "state": "open",
+            }
+
+    wb.client = lambda: StubClient()
+    wb.parse_boss_jd = lambda jd_text: (
+        calls.__setitem__("parse", calls["parse"] + 1),
+        {
+            "core_requirements": [{"text": "大专及以上学历", "weight": 8, "must_pass": True}],
+            "bonus_items": [{"text": "有美妆客服经验", "weight": 6}],
+        },
+    )[1]
+
+    # 首次同步应抓取 BOSS JD 并调用 AI 拆解且落盘缓存
+    first = wb.sync_job_requirements({"job": "客服专员 _ 深圳 5-10K"})
+    assert first["cached"] is False
+    assert first["criteria"] == "大专及以上学历"
+    assert first["preferences"] == "有美妆客服经验"
+    assert calls == {"capture": 1, "parse": 1}
+    assert "客服专员 _ 深圳 5-10K" in wb.overview()["job_requirements"]
+
+    # 二次通过 job_id 同步应直接命中缓存，不再重复抓页和调模型
+    second = wb.sync_job_requirements({"job_id": job_id})
+    assert second["cached"] is True
+    assert second["criteria"] == "大专及以上学历"
+    assert calls == {"capture": 1, "parse": 1}
+
+    # 在任一页面手动保存更新后，共享缓存应同步生效且保留原 JD 文本
+    saved = wb.save_job_requirements({
+        "job_id": job_id,
+        "criteria": "大专及以上学历\n1年以上电商客服经验",
+        "preferences": "有美妆客服经验\n熟悉千牛工具",
+        "source": "manual",
+    })
+    assert saved["criteria"] == "大专及以上学历\n1年以上电商客服经验"
+    assert saved["preferences"] == "有美妆客服经验\n熟悉千牛工具"
+    assert "职位名称：客服专员" in saved["raw_jd"]
+
+    # 显式强制刷新时应重新触发 BOSS 抓取与 AI 拆解
+    forced = wb.sync_job_requirements({"job": "客服专员 _ 深圳 5-10K", "force": True})
+    assert forced["cached"] is False
+    assert calls == {"capture": 2, "parse": 2}
+
+
+def test_click_recommend_card_greet_locate_only_checks_viewport_occlusion_and_no_dom_click() -> None:
+    # 导入本地执行所需模块以离线运行定位表达式
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        return
+    # 生成 locate_only=True 的推荐卡片定位脚本
+    expression = build_click_recommend_card_greet_expression(
+        escaped_candidate_id=json.dumps("geek-1", ensure_ascii=False),
+        card_index=1,
+        locate_only=True,
+    )
+    # 断言定位表达式不会直接调用 DOM .click() 且包含遮挡检测
+    assert ".click()" not in expression
+    assert "elementFromPoint" in expression
+    assert "card_cdp_locate" in expression
+    # 在 Node 模拟 iframe 偏移、正常定位、被遮挡和视口外三种场景
+    program = f"""
+(async () => {{
+  let domClicks = 0;
+  let hitMode = 'self';
+  let rectMode = 'in';
+  const style = {{ getComputedStyle: () => ({{ display: 'block', visibility: 'visible' }}) }};
+  const win = {{ innerWidth: 1200, innerHeight: 800, getComputedStyle: style.getComputedStyle }};
+  const button = {{
+    innerText: '打招呼',
+    disabled: false,
+    getAttribute: () => null,
+    contains: (node) => node === button,
+    click() {{ domClicks += 1; }},
+    getBoundingClientRect: () => rectMode === 'in'
+      ? {{ left: 200, top: 150, right: 280, bottom: 182, width: 80, height: 32 }}
+      : {{ left: 200, top: 920, right: 280, bottom: 952, width: 80, height: 32 }},
+  }};
+  const overlay = {{ contains: () => false }};
+  const card = {{
+    innerText: '候选人完整简历预览信息超过二十个字符用于通过主卡片校验',
+    getAttribute: (key) => key === 'data-geekid' ? 'geek-1' : null,
+    matches: () => true,
+    querySelector: () => null,
+    querySelectorAll: () => [button],
+    scrollIntoView() {{}},
+    getBoundingClientRect: () => ({{ left: 20, top: 100, right: 500, bottom: 260, width: 480, height: 160 }}),
+  }};
+  const doc = {{
+    defaultView: win,
+    documentElement: {{ clientWidth: 1200, clientHeight: 800 }},
+    querySelectorAll: () => [card],
+    elementFromPoint: () => hitMode === 'self' ? button : overlay,
+  }};
+  card.ownerDocument = doc;
+  button.ownerDocument = doc;
+  const frame = {{
+    contentDocument: doc,
+    getBoundingClientRect: () => ({{ left: 100, top: 60 }}),
+  }};
+  globalThis.document = {{ querySelector: () => frame }};
+  globalThis.window = win;
+
+  const ok = JSON.parse(await {expression});
+  hitMode = 'occluded';
+  const occluded = JSON.parse(await {expression});
+  hitMode = 'self';
+  rectMode = 'out';
+  const out = JSON.parse(await {expression});
+  console.log(JSON.stringify({{ ok, occluded, out, domClicks }}));
+}})();
+"""
+    # 运行离线 Node 验证脚本并断言定位结果
+    completed = subprocess.run(["node"], input=program, encoding="utf-8", capture_output=True, check=True)
+    data = json.loads(completed.stdout)
+    assert data["domClicks"] == 0
+    assert data["ok"]["located"] is True
+    assert data["ok"]["clicked"] is False
+    assert data["ok"]["button"]["x"] == 340
+    assert data["ok"]["button"]["y"] == 226
+    assert data["occluded"]["located"] is False
+    assert data["occluded"]["reason"] == "card_greet_button_occluded"
+    assert data["out"]["located"] is False
+    assert data["out"]["reason"] == "card_greet_button_out_of_viewport"
+
+
+def test_close_recommend_detail_prefers_human_mouse_click_over_escape(monkeypatch) -> None:
+    # 验证关闭简历详情优先通过 CDP 拟人鼠标点击关闭按钮，不直接按 Escape 或调 DOM .click()
+    client = ChromeDebugClient(endpoint="http://127.0.0.1:9222")
+    monkeypatch.setattr(client, "list_pages", lambda: [{"webSocketDebuggerUrl": "ws://mock"}])
+    monkeypatch.setattr("boss_agent.chrome_debug.time.sleep", lambda _: None)
+    responses = iter([
+        {"detailOpen": True},
+        {"closed": False, "method": "locate", "button": {"x": 980.0, "y": 90.0, "width": 32.0, "height": 32.0}},
+        {"detailOpen": False},
+    ])
+    monkeypatch.setattr(client, "_evaluate_json", lambda ws, expr, timeout=10: next(responses))
+    clicked = []
+    monkeypatch.setattr(
+        client,
+        "_dispatch_human_mouse_click",
+        lambda ws, x, y, width=0.0, height=0.0: clicked.append((x, y, width, height)) or {"x": x, "y": y},
+    )
+    escape_called = []
+    monkeypatch.setattr(client, "_dispatch_escape_key", lambda ws: escape_called.append(ws))
+
+    result = client.close_recommend_detail("/web/chat/recommend")
+
+    assert result["closed"] is True
+    assert result["verifiedClosed"] is True
+    assert result["method"] == "human_mouse_click"
+    assert clicked == [(980.0, 90.0, 32.0, 32.0)]
+    assert escape_called == []
+
+
+def test_capture_recommend_canvas_ocr_uses_wheel_and_clip_screenshot_without_to_data_url(monkeypatch) -> None:
+    # 验证 Canvas 简历分段读取全程使用只读视口检测 + CDP 截图 + 真实鼠标滚轮，不调用 toDataURL
+    from boss_agent.chrome_debug import build_inspect_recommend_canvas_viewport_expression
+
+    inspect_js = build_inspect_recommend_canvas_viewport_expression()
+    assert "toDataURL" not in inspect_js
+    assert ".scrollTop =" not in inspect_js
+
+    client = ChromeDebugClient(endpoint="http://127.0.0.1:9222")
+    monkeypatch.setattr(client, "_find_tesseract", lambda: "tesseract")
+    monkeypatch.setattr("boss_agent.chrome_debug.time.sleep", lambda _: None)
+
+    views = iter([
+        {
+            "found": True,
+            "width": 800,
+            "height": 1200,
+            "clip": {"x": 300.0, "y": 100.0, "width": 700.0, "height": 500.0},
+            "scrollContainer": {
+                "scrollTop": 0,
+                "scrollHeight": 900,
+                "clientHeight": 500,
+                "wheelTarget": {"x": 650.0, "y": 350.0, "width": 700.0, "height": 500.0},
+            },
+        },
+        {
+            "found": True,
+            "width": 800,
+            "height": 1200,
+            "clip": {"x": 300.0, "y": 100.0, "width": 700.0, "height": 500.0},
+            "scrollContainer": {
+                "scrollTop": 400,
+                "scrollHeight": 900,
+                "clientHeight": 500,
+                "wheelTarget": {"x": 650.0, "y": 350.0, "width": 700.0, "height": 500.0},
+            },
+        },
+    ])
+    monkeypatch.setattr(client, "_evaluate_json", lambda ws, expr, timeout=10: next(views))
+    clips = []
+    monkeypatch.setattr(
+        client,
+        "_capture_clip_screenshot",
+        lambda ws, clip, scale=2.0: clips.append((clip, scale)) or f"data:image/png;base64,seg{len(clips)}",
+    )
+    wheels = []
+    monkeypatch.setattr(
+        client,
+        "_dispatch_human_mouse_wheel",
+        lambda ws, x, y, delta_y, width=0.0, height=0.0: wheels.append((x, y, delta_y)),
+    )
+    monkeypatch.setattr(
+        client,
+        "_ocr_canvas_data_url_segment",
+        lambda seg, tesseract: {"status": "ok", "scrollTop": seg["scrollTop"], "text": f"工作经历\n第{seg['scrollTop']}段"},
+    )
+
+    result = client._capture_recommend_canvas_ocr("ws://mock")
+
+    assert result["status"] == "ok"
+    assert result["segmentCount"] == 2
+    assert len(clips) == 2
+    assert len(wheels) == 1
+    assert wheels[0][0] == 650.0 and wheels[0][1] == 350.0 and wheels[0][2] >= 160.0
+    assert result["scrollContainer"]["positions"] == [0, 400]
+
+
+def test_dispatch_human_mouse_wheel_emits_moves_and_split_wheel_ticks(monkeypatch) -> None:
+    # 验证拟人滚轮方法先移动光标进入面板，再分多格派发 mouseWheel 且累计 deltaY 准确
+    from unittest.mock import Mock
+
+    client = ChromeDebugClient(endpoint="http://127.0.0.1:9222")
+    events = []
+    fake_ws = Mock()
+    monkeypatch.setattr("boss_agent.chrome_debug.create_connection", lambda *args, **kwargs: fake_ws)
+    monkeypatch.setattr("boss_agent.chrome_debug.time.sleep", lambda _: None)
+    monkeypatch.setattr(
+        client,
+        "_send_cdp_command",
+        lambda ws, method, params: events.append((method, params)) or {"result": {}},
+    )
+
+    client._dispatch_human_mouse_wheel("ws://mock", 600.0, 400.0, 360.0, width=400.0, height=300.0)
+
+    wheel_events = [params for method, params in events if method == "Input.dispatchMouseEvent" and params["type"] == "mouseWheel"]
+    move_events = [params for method, params in events if method == "Input.dispatchMouseEvent" and params["type"] == "mouseMoved"]
+    assert len(move_events) >= 6
+    assert len(wheel_events) >= 3
+    assert abs(sum(item["deltaY"] for item in wheel_events) - 360.0) < 0.05
+    fake_ws.close.assert_called_once()
+
+
+
+

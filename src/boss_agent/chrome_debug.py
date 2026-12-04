@@ -2,10 +2,16 @@
 
 import base64
 import json
+# 导入数学库，用于计算拟人鼠标轨迹步数与曲线插值
+import math
 import os
+# 导入随机数库，用于生成拟人落点偏移、轨迹扰动与操作停顿
+import random
 import re
 import shutil
 import subprocess
+# 导入系统平台标识，用于按操作系统定位本地 Tesseract 可执行文件
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -18,6 +24,103 @@ from websocket import create_connection
 from boss_agent.contact_policy import CONFIRMED_CONTACT_STATES, blocked_contact
 from boss_agent.job_agent import analyze_job_for_communication
 
+# 定义 BOSS 岗位状态优先级，用于在同名岗位去重时优先保留更活跃的状态
+BOSS_JOB_STATE_PRIORITY = (
+    "open",
+    "reviewing",
+    "pending",
+    "rejected",
+    "closed",
+    "expired",
+    "unknown",
+    "delete",
+)
+
+
+def normalize_boss_job_state(status_text: str, status_class: str = "") -> str:
+    """将 BOSS 职位管理页的中文状态文案或样式类名归一化为英文枚举值。"""
+    # 清洗状态文案中的多余空白字符
+    text = " ".join(str(status_text or "").split())
+    # 清洗样式类名字符串
+    css_class = str(status_class or "")
+    # 匹配开放中状态
+    if "开放中" in text or "status-opening" in css_class:
+        return "open"
+    # 匹配审核未通过状态，需置于审核中之前避免误匹配
+    if "审核未通过" in text or "未通过" in text or "status-reject" in css_class:
+        return "rejected"
+    # 匹配审核中状态
+    if "审核中" in text or "status-audit" in css_class or "status-review" in css_class:
+        return "reviewing"
+    # 匹配待开放状态
+    if "待开放" in text or "status-wait-open" in css_class:
+        return "pending"
+    # 匹配已关闭状态
+    if "已关闭" in text or "status-close" in css_class:
+        return "closed"
+    # 匹配已失效状态
+    if "已失效" in text or "status-invalid" in css_class:
+        return "expired"
+    # 未匹配到已知状态时返回 unknown
+    return "unknown"
+
+
+def format_boss_job_display_name(title: str, city: str = "", salary: str = "") -> str:
+    """按 BOSS 推荐牛人下拉列表一致的格式拼接岗位展示名。"""
+    # 归一化岗位标题空白
+    clean_title = " ".join(str(title or "").split())
+    # 归一化城市名空白
+    clean_city = " ".join(str(city or "").split())
+    # 去掉薪资后缀中的多薪标识（如 ·13薪）以对齐推荐牛人下拉文本
+    base_salary = re.sub(r"[·•]\s*\d+\s*薪$", "", " ".join(str(salary or "").split())).strip()
+    # 组装城市与基础薪资后缀
+    meta = " ".join(part for part in (clean_city, base_salary) if part)
+    # 若存在城市或薪资信息则按“岗位名 _ 城市 薪资”格式拼接
+    if meta:
+        return f"{clean_title} _ {meta}"
+    # 缺失附加信息时直接返回岗位标题
+    return clean_title
+
+
+def match_recommend_job_to_management(
+    recommend_text: str,
+    management_jobs: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """将推荐牛人下拉列表中的岗位选项匹配到职位管理页采集到的岗位记录。"""
+    # 归一化推荐页下拉文本
+    target = " ".join(str(recommend_text or "").split())
+    # 文本为空时直接返回空匹配
+    if not target:
+        return None
+    # 建立状态优先级索引，同名岗位优先命中更活跃的状态
+    priority_rank = {state: idx for idx, state in enumerate(BOSS_JOB_STATE_PRIORITY)}
+    # 先按完整展示名进行精确匹配
+    exact_matches = [
+        item for item in management_jobs
+        if " ".join(str(item.get("displayName") or "").split()) == target
+    ]
+    # 命中精确匹配时按状态优先级返回首项
+    if exact_matches:
+        return min(exact_matches, key=lambda item: priority_rank.get(str(item.get("state") or "unknown"), 99))
+    # 拆分推荐页“岗位名 _ 城市 薪资”结构用于兜底匹配
+    parts = target.split(" _ ", 1)
+    # 提取岗位标题
+    rec_title = parts[0].strip()
+    # 提取城市与薪资附加信息
+    rec_meta = parts[1].strip() if len(parts) > 1 else ""
+    # 按标题一致且城市兼容的规则筛选候选记录
+    fuzzy_matches = [
+        item for item in management_jobs
+        if " ".join(str(item.get("title") or "").split()) == rec_title
+        and (not item.get("city") or not rec_meta or str(item["city"]) in rec_meta)
+    ]
+    # 命中兜底匹配时按状态优先级返回首项
+    if fuzzy_matches:
+        return min(fuzzy_matches, key=lambda item: priority_rank.get(str(item.get("state") or "unknown"), 99))
+    # 均未命中时返回空
+    return None
+
+
 
 class ChromeDebugClient:
     def __init__(self, endpoint: str, mock_dir: Path | None = None) -> None:
@@ -29,6 +132,8 @@ class ChromeDebugClient:
         self._mock_recommend_viewport = 0
         self._recommend_binding_token: str | None = None
         self._recommend_focus_socket = None
+        # 记录上一次 CDP 鼠标停放坐标，用于生成连续的拟人移动轨迹
+        self._cursor_position: tuple[float, float] | None = None
 
     def version(self) -> dict[str, Any]:
         return self._get_json("/json/version", "version.json")
@@ -1491,7 +1596,470 @@ class ChromeDebugClient:
                 "error": str(exc),
             }
 
-    def capture_recommend_job_filter_options(self, url_contains: str | None = "/web/chat/recommend") -> dict[str, Any]:
+    def _open_zhipin_tab(self, path: str) -> str | None:
+        """在本机 Chrome 调试会话中临时打开指定 BOSS 页面并返回标签页 ID。"""
+        # 解析当前调试端点以校验其为本机 HTTP 地址
+        endpoint = urlsplit(self.endpoint)
+        # 拒绝向非本机调试端点发起打开标签页请求
+        if endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("自动打开 BOSS 页面需要本机 Chrome 调试连接")
+        # 组装目标 BOSS 页面完整 URL 并编码
+        target = quote("https://www.zhipin.com" + path, safe=":/")
+        # 通过 CDP HTTP 接口打开新标签页
+        with urlopen(Request(f"{self.endpoint}/json/new?{target}", method="PUT"), timeout=5) as response:
+            # 读取并反序列化新建标签页元数据
+            payload = json.loads(response.read().decode("utf-8"))
+        # 返回新建标签页 ID 以便后续精准关闭
+        return payload.get("id") if isinstance(payload, dict) else None
+
+    def _close_debug_tab(self, tab_id: str | None) -> None:
+        """关闭由同步流程临时创建的 Chrome 标签页。"""
+        # 未记录临时标签页 ID 时无需关闭
+        if not tab_id:
+            return
+        # 调用 CDP 关闭标签页接口，忽略标签页已被手动关闭的网络边界异常
+        try:
+            with urlopen(f"{self.endpoint}/json/close/{tab_id}", timeout=5):
+                pass
+        except OSError:
+            pass
+
+    def _find_zhipin_tab(self, path_fragment: str, tab_id: str | None = None) -> dict[str, Any] | None:
+        """在当前 Chrome 页面列表中查找匹配的 BOSS 标签页。"""
+        # 拉取全部调试目标列表
+        pages = self.list_pages()
+        # 优先按显式创建的标签页 ID 匹配
+        if tab_id:
+            matched = next((page for page in pages if page.get("id") == tab_id), None)
+            if matched is not None:
+                return matched
+        # 退回到按页面类型与 URL 路径片段匹配
+        for page in pages:
+            # 跳过非顶层网页目标
+            if page.get("type") != "page":
+                continue
+            # 解析页面 URL 确认属于 BOSS 直聘域名并包含目标路径
+            url = page.get("url", "")
+            parsed = urlsplit(url)
+            if parsed.hostname in {"www.zhipin.com", "zhipin.com"} and path_fragment in parsed.path:
+                return page
+        # 未找到匹配标签页时返回空
+        return None
+
+    def _job_management_list_state(self, websocket_url: str) -> dict[str, Any]:
+        """读取 BOSS 职位管理页 iframe 中的标签栏与全部岗位卡片信息。"""
+        # 定义在职位管理页执行的 DOM 采集脚本
+        expression = r"""
+(() => {
+  const frame = document.querySelector('iframe[src*="/web/frame/job"]');
+  const doc = frame?.contentDocument || document;
+  const win = doc.defaultView || window;
+  const frameRect = frame ? frame.getBoundingClientRect() : { left: 0, top: 0 };
+  const norm = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+  const isVisible = (el) => {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const style = win.getComputedStyle(el);
+    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+  };
+  const center = (el) => {
+    const rect = el.getBoundingClientRect();
+    return {
+      x: frameRect.left + rect.left + rect.width / 2,
+      y: frameRect.top + rect.top + rect.height / 2
+    };
+  };
+  const bodyText = norm(doc?.body?.innerText || '');
+  const filterWrap = doc?.querySelector('.job-filter-container');
+  const tabs = Array.from(doc?.querySelectorAll('.job-filter-container .base-tabs .tab-item') || []);
+  const activeTabNode = tabs.find((el) => el.classList.contains('active')) || null;
+  const allTabNode = tabs.find((el) => norm(el.innerText).startsWith('全部')) || null;
+  const loading = bodyText.includes('正在加载中');
+  const cardNodes = Array.from(doc?.querySelectorAll('li.job-item-container') || []);
+  const items = cardNodes.map((el) => {
+    const title = norm(el.querySelector('.job-name')?.innerText || '');
+    const labels = Array.from(el.querySelectorAll('.info-labels .divider-label-text'))
+      .map((node) => norm(node.innerText))
+      .filter(Boolean);
+    const city = labels[0] || '';
+    const salary = labels.find((label) => /[KkwW万千元]|面议/.test(label)) || '';
+    const statusBox = el.querySelector('.job-status-wrapper .status-top .status-box')
+      || el.querySelector('.job-status-wrapper .status-top');
+    return {
+      title,
+      city,
+      salary,
+      labels,
+      statusText: norm(statusBox?.innerText || ''),
+      statusClass: String(statusBox?.className || '')
+    };
+  }).filter((item) => item.title);
+  const empty = !loading && Boolean(filterWrap) && items.length === 0
+    && (bodyText.includes('共0个职位') || bodyText.includes('暂无') || Boolean(doc?.querySelector('.empty-box, .no-data, .job-empty')));
+  return JSON.stringify({
+    url: location.href,
+    frameUrl: frame?.src || '',
+    hasFilter: Boolean(filterWrap),
+    loading,
+    empty,
+    activeTab: norm(activeTabNode?.innerText || ''),
+    allTab: allTabNode && isVisible(allTabNode) ? center(allTabNode) : null,
+    items
+  });
+})()
+""".strip()
+        # 在目标页面执行脚本并返回解析后的 JSON 状态
+        return self._evaluate_json(websocket_url, expression)
+
+    def capture_job_management_list(
+        self,
+        url_contains: str | None = "/web/chat/job/list",
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        """采集 BOSS 职位管理页全部可见岗位及其状态（开放中、待开放、已失效等）。"""
+        # 模拟模式下返回与 mock 推荐页对齐的模拟岗位列表
+        if self.mock_dir is not None:
+            return {
+                "loaded": True,
+                "activeTab": "全部",
+                "jobs": [
+                    {
+                        "title": "电商运营经理（美妆）",
+                        "city": "",
+                        "salary": "",
+                        "baseSalary": "",
+                        "displayName": "电商运营经理（美妆）",
+                        "statusText": "开放中",
+                        "statusClass": "status-box status-opening",
+                        "state": "open",
+                    },
+                    {
+                        "title": "高级天猫运营",
+                        "city": "",
+                        "salary": "",
+                        "baseSalary": "",
+                        "displayName": "高级天猫运营",
+                        "statusText": "开放中",
+                        "statusClass": "status-box status-opening",
+                        "state": "open",
+                    },
+                ],
+                "total": 2,
+                "mock": True,
+            }
+
+        # 确定职位管理页路径片段
+        path_fragment = url_contains or "/web/chat/job/list"
+        # 先查找是否已有打开的职位管理标签页
+        existing_page = self._find_zhipin_tab(path_fragment)
+        # 若未打开则临时新建职位管理标签页
+        created_tab_id = None if existing_page is not None else self._open_zhipin_tab("/web/chat/job/list")
+        # 记录本次切换「全部」标签的标志避免重复点击
+        switched_to_all = False
+        # 记录最近一次页面读取状态
+        state: dict[str, Any] = {}
+        try:
+            # 计算轮询截止时间
+            deadline = time.monotonic() + timeout
+            # 轮询等待职位管理页加载完成并切到「全部」标签
+            while time.monotonic() < deadline:
+                # 定位当前职位管理标签页
+                page = self._find_zhipin_tab(path_fragment, tab_id=created_tab_id)
+                # 尚未出现可用调试套接字时稍作等待
+                if page is None or not page.get("webSocketDebuggerUrl"):
+                    time.sleep(0.3)
+                    continue
+                # 提取页面调试地址并读取当前 DOM 状态
+                websocket_url = page["webSocketDebuggerUrl"]
+                state = self._job_management_list_state(websocket_url)
+                # 筛选栏尚未渲染或正在加载时继续等待
+                if not state.get("hasFilter") or state.get("loading"):
+                    time.sleep(0.3)
+                    continue
+                # 当前不在「全部」标签时主动点击切换到「全部」
+                if state.get("activeTab") and not state["activeTab"].startswith("全部"):
+                    if not switched_to_all and state.get("allTab"):
+                        self._dispatch_mouse_click(websocket_url, state["allTab"]["x"], state["allTab"]["y"])
+                        switched_to_all = True
+                    time.sleep(0.4)
+                    continue
+                # 已采集到岗位卡片或确认列表为空时结束轮询
+                if state.get("items") or state.get("empty"):
+                    break
+                # 列表内容尚未稳定时短暂等待后重试
+                time.sleep(0.3)
+        finally:
+            # 若为临时打开的标签页则在读取完成后关闭
+            self._close_debug_tab(created_tab_id)
+
+        # 未能加载出职位管理筛选栏时返回失败结果
+        if not state.get("hasFilter") or state.get("loading"):
+            return {
+                "loaded": False,
+                "activeTab": state.get("activeTab", ""),
+                "jobs": [],
+                "total": 0,
+            }
+
+        # 归一化每条职位记录的状态枚举与统一展示名
+        normalized_jobs: list[dict[str, Any]] = []
+        for raw in state.get("items", []):
+            # 提取岗位标题、城市与原始薪资文案
+            title = " ".join(str(raw.get("title") or "").split())
+            city = " ".join(str(raw.get("city") or "").split())
+            salary = " ".join(str(raw.get("salary") or "").split())
+            # 去掉多薪后缀生成基础薪资文本
+            base_salary = re.sub(r"[·•]\s*\d+\s*薪$", "", salary).strip()
+            # 映射中文状态文案与样式类到英文枚举值
+            job_state = normalize_boss_job_state(raw.get("statusText", ""), raw.get("statusClass", ""))
+            # 按与推荐牛人一致的口径生成岗位展示名
+            display_name = format_boss_job_display_name(title, city, salary)
+            # 追加归一化后的岗位信息
+            normalized_jobs.append({
+                "title": title,
+                "city": city,
+                "salary": salary,
+                "baseSalary": base_salary,
+                "displayName": display_name,
+                "statusText": str(raw.get("statusText") or ""),
+                "statusClass": str(raw.get("statusClass") or ""),
+                "state": job_state,
+            })
+
+        # 返回职位管理页完整采集结果
+        return {
+            "loaded": True,
+            "activeTab": state.get("activeTab", ""),
+            "jobs": normalized_jobs,
+            "total": len(normalized_jobs),
+        }
+
+    def _locate_job_management_edit_button(self, websocket_url: str, card_index: int) -> dict[str, Any]:
+        """将职位管理页指定序号的岗位卡片滚入视口并读取其「编辑」按钮坐标。"""
+        # 构造定位卡片并计算编辑按钮页面坐标的脚本
+        expression = f"""
+(() => {{
+  const frame = document.querySelector('iframe[src*="/web/frame/job"]');
+  const doc = frame?.contentDocument || document;
+  const cards = Array.from(doc?.querySelectorAll('li.job-item-container') || []);
+  const card = cards[{int(card_index)}];
+  if (!card) return JSON.stringify({{ found: false, reason: 'card_not_found' }});
+  card.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+  const frameRect = frame ? frame.getBoundingClientRect() : {{ left: 0, top: 0 }};
+  const buttons = Array.from(card.querySelectorAll('.operation-container .operate-btn'));
+  const editBtn = buttons.find((node) => String(node.innerText || '').trim() === '编辑');
+  if (!editBtn) return JSON.stringify({{ found: false, reason: 'edit_button_not_found' }});
+  const rect = editBtn.getBoundingClientRect();
+  return JSON.stringify({{
+    found: rect.width > 0 && rect.height > 0,
+    x: frameRect.left + rect.left + rect.width / 2,
+    y: frameRect.top + rect.top + rect.height / 2
+  }});
+}})()
+""".strip()
+        # 在职位管理页执行脚本并返回按钮坐标信息
+        return self._evaluate_json(websocket_url, expression)
+
+    def _job_management_edit_state(self, websocket_url: str) -> dict[str, Any]:
+        """读取 BOSS 职位编辑页中的岗位名称与完整职位描述（JD）正文。"""
+        # 构造在职位编辑页 iframe 内提取岗位名与描述文本的脚本
+        expression = r"""
+(() => {
+  const frame = document.querySelector('iframe[src*="/web/frame/job/edit"]')
+    || document.querySelector('iframe[src*="/web/frame/job"]');
+  const doc = frame?.contentDocument || document;
+  const frameUrl = frame?.src || '';
+  const isEditPage = location.href.includes('/job/edit') || frameUrl.includes('/job/edit');
+  const bodyText = String(doc?.body?.innerText || '');
+  const loading = bodyText.includes('正在加载中');
+  const jobNameInput = doc?.querySelector('input[name="jobName"]');
+  const textareas = Array.from(doc?.querySelectorAll('textarea') || [])
+    .map((node) => String(node.value || '').trim())
+    .filter(Boolean);
+  const description = textareas.sort((a, b) => b.length - a.length)[0] || '';
+  return JSON.stringify({
+    url: location.href,
+    frameUrl,
+    isEditPage,
+    loading,
+    jobName: String(jobNameInput?.value || '').trim(),
+    description
+  });
+})()
+""".strip()
+        # 在编辑页执行脚本并返回采集到的 JD 状态
+        return self._evaluate_json(websocket_url, expression)
+
+    def capture_job_management_detail(
+        self,
+        job_name: str,
+        *,
+        url_contains: str | None = "/web/chat/job/list",
+        timeout: float = 20.0,
+    ) -> dict[str, Any]:
+        """从 BOSS 职位管理页定位指定岗位并进入编辑页抓取完整 JD 文本。"""
+        # 归一化目标岗位名称
+        target_job = " ".join(str(job_name or "").split())
+        # 岗位名称为空时直接报错
+        if not target_job:
+            raise ValueError("请先选择需要同步 JD 的 BOSS 岗位")
+
+        # 模拟模式下返回确定性的测试 JD 文本
+        if self.mock_dir is not None:
+            mock_desc = "岗位职责：\n1、负责日常业务跟进与执行。\n任职要求：\n1、大专及以上学历。\n2、1年以上相关工作经验。\n加分项：\n1、有 AI 工具使用经验优先。"
+            return {
+                "loaded": True,
+                "jobName": target_job,
+                "title": target_job,
+                "labels": ["深圳", "1-3年", "大专"],
+                "description": mock_desc,
+                "jdText": f"职位名称：{target_job}\n基本要求：深圳 / 1-3年 / 大专\n职位描述：\n{mock_desc}",
+                "state": "open",
+                "mock": True,
+            }
+
+        # 确定职位管理页路径片段
+        path_fragment = url_contains or "/web/chat/job/list"
+        # 始终临时打开独立职位管理标签页，避免跳转编辑页打断用户当前页面
+        created_tab_id = self._open_zhipin_tab("/web/chat/job/list")
+        # 记录是否已切换到「全部」标签页以查找非默认标签中的岗位
+        switched_to_all = False
+        # 保存匹配到的岗位卡片与编辑页采集结果
+        matched_card: dict[str, Any] | None = None
+        edit_state: dict[str, Any] = {}
+        try:
+            # 计算列表定位阶段的超时截止时间
+            list_deadline = time.monotonic() + timeout
+            websocket_url = ""
+            # 轮询等待职位管理列表渲染并查找目标岗位卡片
+            while time.monotonic() < list_deadline:
+                # 定位临时打开的职位管理标签页
+                page = self._find_zhipin_tab(path_fragment, tab_id=created_tab_id)
+                # 页面套接字未就绪时短暂等待
+                if page is None or not page.get("webSocketDebuggerUrl"):
+                    time.sleep(0.3)
+                    continue
+                # 读取当前职位管理列表状态
+                websocket_url = page["webSocketDebuggerUrl"]
+                list_state = self._job_management_list_state(websocket_url)
+                # 列表仍在加载或未渲染筛选区时继续等待
+                if not list_state.get("hasFilter") or list_state.get("loading"):
+                    time.sleep(0.3)
+                    continue
+                # 为当前列表卡片构建带序号的归一化记录
+                normalized_cards: list[dict[str, Any]] = []
+                for card_index, raw in enumerate(list_state.get("items", [])):
+                    title = " ".join(str(raw.get("title") or "").split())
+                    city = " ".join(str(raw.get("city") or "").split())
+                    salary = " ".join(str(raw.get("salary") or "").split())
+                    labels = [str(label).strip() for label in raw.get("labels", []) if str(label).strip()]
+                    job_state = normalize_boss_job_state(raw.get("statusText", ""), raw.get("statusClass", ""))
+                    display_name = format_boss_job_display_name(title, city, salary)
+                    normalized_cards.append({
+                        "cardIndex": card_index,
+                        "title": title,
+                        "city": city,
+                        "salary": salary,
+                        "labels": labels,
+                        "displayName": display_name,
+                        "state": job_state,
+                    })
+                # 复用推荐页与职位管理页的统一匹配规则定位目标岗位
+                matched_card = match_recommend_job_to_management(target_job, normalized_cards)
+                # 找到目标岗位卡片时退出列表轮询
+                if matched_card is not None:
+                    break
+                # 若当前非「全部」标签且未命中，则切到「全部」标签重试
+                if list_state.get("activeTab") and not list_state["activeTab"].startswith("全部"):
+                    if not switched_to_all and list_state.get("allTab"):
+                        self._dispatch_mouse_click(websocket_url, list_state["allTab"]["x"], list_state["allTab"]["y"])
+                        switched_to_all = True
+                        time.sleep(0.5)
+                        continue
+                # 列表已加载出卡片或确认为空但仍未命中时结束查找
+                if list_state.get("items") or list_state.get("empty"):
+                    break
+                # 列表尚未稳定时短暂等待后重试
+                time.sleep(0.3)
+
+            # 未在职位管理页找到目标岗位时返回失败结果
+            if matched_card is None or not websocket_url:
+                return {
+                    "loaded": False,
+                    "reason": "job_not_found",
+                    "jobName": target_job,
+                    "description": "",
+                    "jdText": "",
+                }
+
+            # 滚动目标卡片至视口并获取其「编辑」按钮坐标
+            edit_btn = self._locate_job_management_edit_button(websocket_url, matched_card["cardIndex"])
+            # 找不到可点击的编辑按钮时返回失败结果
+            if not edit_btn.get("found"):
+                return {
+                    "loaded": False,
+                    "reason": str(edit_btn.get("reason") or "edit_button_not_found"),
+                    "jobName": matched_card["displayName"],
+                    "description": "",
+                    "jdText": "",
+                }
+
+            # 点击「编辑」进入只读读取职位描述的编辑页
+            self._dispatch_mouse_click(websocket_url, edit_btn["x"], edit_btn["y"])
+            # 计算编辑页加载等待截止时间
+            edit_deadline = time.monotonic() + timeout
+            # 轮询等待编辑页中的职位描述文本框填充完成
+            while time.monotonic() < edit_deadline:
+                # 重新获取临时标签页句柄以兼容页面跳转
+                page = self._find_zhipin_tab("/web/chat/job", tab_id=created_tab_id)
+                if page is None or not page.get("webSocketDebuggerUrl"):
+                    time.sleep(0.3)
+                    continue
+                # 读取编辑页岗位名与职位描述文本
+                edit_state = self._job_management_edit_state(page["webSocketDebuggerUrl"])
+                if edit_state.get("isEditPage") and not edit_state.get("loading") and edit_state.get("description"):
+                    break
+                time.sleep(0.3)
+        finally:
+            # 读取结束后关闭临时新建的标签页，不修改 BOSS 任何内容
+            self._close_debug_tab(created_tab_id)
+
+        # 提取职位描述正文并校验非空
+        description = str(edit_state.get("description") or "").strip()
+        if not description:
+            return {
+                "loaded": False,
+                "reason": "description_empty",
+                "jobName": matched_card["displayName"],
+                "description": "",
+                "jdText": "",
+            }
+
+        # 组合岗位名称、卡片基本要求标签与完整职位描述作为标准 JD 文本
+        title = str(edit_state.get("jobName") or matched_card["title"]).strip()
+        labels = matched_card.get("labels", [])
+        jd_lines = [f"职位名称：{title}"]
+        if labels:
+            jd_lines.append("基本要求：" + " / ".join(labels))
+        jd_lines.append("职位描述：\n" + description)
+        # 返回完整的岗位 JD 采集结果
+        return {
+            "loaded": True,
+            "jobName": matched_card["displayName"],
+            "title": title,
+            "labels": labels,
+            "description": description,
+            "jdText": "\n".join(jd_lines),
+            "state": matched_card["state"],
+        }
+
+    def capture_recommend_job_filter_options(
+        self,
+        url_contains: str | None = "/web/chat/recommend",
+        *,
+        open_if_missing: bool = False,
+        timeout: float = 12.0,
+    ) -> dict[str, Any]:
         if self.mock_dir is not None:
             return {
                 "selected": "\u7535\u5546\u8fd0\u8425\u7ecf\u7406\uff08\u7f8e\u5986\uff09",
@@ -1504,21 +2072,46 @@ class ChromeDebugClient:
                 "mock": True,
             }
 
-        pages = self.list_pages()
-        page = self._select_page(pages, url_contains=url_contains)
-        websocket_url = page.get("webSocketDebuggerUrl")
-        if not websocket_url:
-            raise ValueError("Selected page does not have webSocketDebuggerUrl")
+        # 记录本次是否临时打开了推荐牛人标签页
+        created_tab_id = None
+        # 允许缺页自动打开时检查并按需新建推荐牛人标签页
+        if open_if_missing and self._find_zhipin_tab(url_contains or "/web/chat/recommend") is None:
+            created_tab_id = self._open_zhipin_tab("/web/chat/recommend")
 
-        state = self._recommend_job_filter_state(websocket_url)
-        if not state.get("opened") and state.get("trigger"):
-            trigger = state["trigger"]
-            self._dispatch_mouse_click(websocket_url, trigger["x"], trigger["y"])
-            for _ in range(15):
-                time.sleep(0.2)
+        try:
+            # 若刚打开临时标签页则轮询等待推荐页岗位下拉触发器就绪
+            if created_tab_id is not None:
+                deadline = time.monotonic() + timeout
+                websocket_url = ""
+                state: dict[str, Any] = {}
+                while time.monotonic() < deadline:
+                    page = self._find_zhipin_tab(url_contains or "/web/chat/recommend", tab_id=created_tab_id)
+                    if page and page.get("webSocketDebuggerUrl"):
+                        websocket_url = page["webSocketDebuggerUrl"]
+                        state = self._recommend_job_filter_state(websocket_url)
+                        if state.get("opened") or state.get("trigger") or state.get("selected"):
+                            break
+                    time.sleep(0.3)
+            else:
+                pages = self.list_pages()
+                page = self._select_page(pages, url_contains=url_contains)
+                websocket_url = page.get("webSocketDebuggerUrl")
+                if not websocket_url:
+                    raise ValueError("Selected page does not have webSocketDebuggerUrl")
                 state = self._recommend_job_filter_state(websocket_url)
-                if state.get("opened") and state.get("options"):
-                    break
+
+            # 若岗位下拉菜单尚未展开则点击触发器并等待选项渲染
+            if websocket_url and not state.get("opened") and state.get("trigger"):
+                trigger = state["trigger"]
+                self._dispatch_mouse_click(websocket_url, trigger["x"], trigger["y"])
+                for _ in range(15):
+                    time.sleep(0.2)
+                    state = self._recommend_job_filter_state(websocket_url)
+                    if state.get("opened") and state.get("options"):
+                        break
+        finally:
+            # 关闭本次临时新建的推荐牛人标签页
+            self._close_debug_tab(created_tab_id)
 
         return {
             "selected": state.get("selected", ""),
@@ -3630,6 +4223,118 @@ class ChromeDebugClient:
         finally:
             ws.close()
 
+    def _dispatch_human_mouse_click(
+        self,
+        websocket_url: str,
+        x: float,
+        y: float,
+        *,
+        width: float = 0.0,
+        height: float = 0.0,
+    ) -> dict[str, float]:
+        """通过 CDP 发送带曲线轨迹、按钮内随机落点与自然按压耗时的真实鼠标点击。"""
+        # 在按钮中心安全区域内做随机偏移，避免每次点击几何正中心
+        offset_x = random.uniform(-width * 0.25, width * 0.25) if width > 4 else 0.0
+        # 在按钮垂直方向安全区域内做随机偏移
+        offset_y = random.uniform(-height * 0.25, height * 0.25) if height > 4 else 0.0
+        # 计算最终目标落点横坐标
+        target_x = round(max(1.0, float(x) + offset_x), 2)
+        # 计算最终目标落点纵坐标
+        target_y = round(max(1.0, float(y) + offset_y), 2)
+
+        # 优先承接上次停放光标位置作为轨迹起点，无历史坐标时在附近自然偏移生成起点
+        if self._cursor_position is not None:
+            start_x, start_y = self._cursor_position
+        else:
+            # 随机决定起点在目标点左侧或右侧
+            direction = random.choice((-1.0, 1.0))
+            # 生成合理的初始水平偏移坐标
+            start_x = round(max(8.0, target_x + direction * random.uniform(90.0, 240.0)), 2)
+            # 生成合理的初始垂直偏移坐标
+            start_y = round(max(8.0, target_y + random.uniform(-160.0, 160.0)), 2)
+
+        # 计算起点到目标点的欧氏距离，用于动态决定轨迹步数
+        distance = math.hypot(target_x - start_x, target_y - start_y)
+        # 按距离映射移动步数，保持平稳不过慢也不过快
+        steps = max(10, min(24, int(distance / 28) + random.randint(8, 12)))
+        # 生成二次贝塞尔曲线中间控制点，使移动路径带轻微弧度
+        control_x = (start_x + target_x) / 2 + random.uniform(-45.0, 45.0)
+        # 生成控制点纵坐标偏移
+        control_y = (start_y + target_y) / 2 + random.uniform(-35.0, 35.0)
+
+        # 建立 CDP 连接并通过命令确认机制依次派发真实输入事件
+        ws = create_connection(websocket_url, timeout=10)
+        try:
+            # 按 ease-out 缓动节奏逐帧发送 mouseMoved 事件
+            for step in range(1, steps + 1):
+                # 计算线性进度比例
+                ratio = step / steps
+                # 应用二次缓出函数模拟人手减速接近目标
+                eased = 1.0 - (1.0 - ratio) ** 2
+                # 按二次贝塞尔公式插值当前帧横坐标
+                cur_x = ((1.0 - eased) ** 2) * start_x + 2 * (1.0 - eased) * eased * control_x + (eased ** 2) * target_x
+                # 按二次贝塞尔公式插值当前帧纵坐标
+                cur_y = ((1.0 - eased) ** 2) * start_y + 2 * (1.0 - eased) * eased * control_y + (eased ** 2) * target_y
+                # 仅在中间路径点叠加微小手部抖动，最后一帧精确落在目标点
+                if step < steps:
+                    cur_x = max(1.0, cur_x + random.uniform(-1.2, 1.2))
+                    cur_y = max(1.0, cur_y + random.uniform(-1.2, 1.2))
+                else:
+                    cur_x, cur_y = target_x, target_y
+                # 派发浏览器原生 mouseMoved 事件
+                self._send_cdp_command(
+                    ws,
+                    "Input.dispatchMouseEvent",
+                    {
+                        "type": "mouseMoved",
+                        "x": round(cur_x, 2),
+                        "y": round(cur_y, 2),
+                        "button": "none",
+                        "buttons": 0,
+                    },
+                )
+                # 每帧间隔加入微小随机时间抖动
+                time.sleep(random.uniform(0.008, 0.022))
+
+            # 光标悬停在按钮上后做短暂视觉确认停顿
+            time.sleep(random.uniform(0.08, 0.22))
+            # 派发浏览器原生左键按下事件（isTrusted=true）
+            self._send_cdp_command(
+                ws,
+                "Input.dispatchMouseEvent",
+                {
+                    "type": "mousePressed",
+                    "x": target_x,
+                    "y": target_y,
+                    "button": "left",
+                    "buttons": 1,
+                    "clickCount": 1,
+                },
+            )
+            # 模拟真实手指按压按键的停留耗时
+            time.sleep(random.uniform(0.055, 0.145))
+            # 派发浏览器原生左键抬起事件完成点击
+            self._send_cdp_command(
+                ws,
+                "Input.dispatchMouseEvent",
+                {
+                    "type": "mouseReleased",
+                    "x": target_x,
+                    "y": target_y,
+                    "button": "left",
+                    "buttons": 0,
+                    "clickCount": 1,
+                },
+            )
+        finally:
+            # 确保退出前关闭本次 CDP 会话连接
+            ws.close()
+
+        # 更新最近光标停放坐标供下一次交互连续移动
+        self._cursor_position = (target_x, target_y)
+        # 返回本次实际落点坐标用于审计与测试校验
+        return {"x": target_x, "y": target_y}
+
     def _dispatch_mouse_drag(self, websocket_url: str, start_x: float, start_y: float, end_x: float, end_y: float) -> None:
         ws = create_connection(websocket_url, timeout=10)
         try:
@@ -3667,27 +4372,112 @@ class ChromeDebugClient:
         finally:
             ws.close()
 
+    def _dispatch_human_mouse_wheel(
+        self,
+        websocket_url: str,
+        x: float,
+        y: float,
+        delta_y: float,
+        *,
+        width: float = 0.0,
+        height: float = 0.0,
+    ) -> None:
+        """通过 CDP 发送多格真实鼠标滚轮事件，替代直接赋值 scrollTop。"""
+        # 在简历滚动区域内部安全区选取随机悬停点
+        hover_x = round(max(4.0, float(x) + (random.uniform(-width * 0.18, width * 0.18) if width > 20 else 0.0)), 2)
+        # 计算垂直方向随机悬停坐标
+        hover_y = round(max(4.0, float(y) + (random.uniform(-height * 0.18, height * 0.18) if height > 20 else 0.0)), 2)
+        # 承接上次鼠标坐标，若无历史坐标则在悬停点附近偏移生成起点
+        if self._cursor_position is not None:
+            start_x, start_y = self._cursor_position
+        else:
+            start_x = round(max(8.0, hover_x + random.uniform(-120.0, 120.0)), 2)
+            start_y = round(max(8.0, hover_y + random.uniform(-90.0, 90.0)), 2)
+        # 将总滚动量拆分成 3 至 6 次自然滚轮格数，避免一次性大跨度跳变
+        wheel_ticks = max(3, min(6, int(abs(delta_y) / 110) + random.randint(2, 3)))
+        # 为每格滚轮分配随机权重使每步幅度略有波动
+        weights = [random.uniform(0.75, 1.25) for _ in range(wheel_ticks)]
+        total_weight = sum(weights)
+
+        # 建立 CDP 会话先移动光标进入滚动容器，再分段发送 mouseWheel
+        ws = create_connection(websocket_url, timeout=10)
+        try:
+            # 用 6 至 10 步将光标平滑移动到悬停点
+            move_steps = random.randint(6, 10)
+            for step in range(1, move_steps + 1):
+                ratio = step / move_steps
+                eased = 1.0 - (1.0 - ratio) ** 2
+                cur_x = start_x + (hover_x - start_x) * eased
+                cur_y = start_y + (hover_y - start_y) * eased
+                self._send_cdp_command(
+                    ws,
+                    "Input.dispatchMouseEvent",
+                    {
+                        "type": "mouseMoved",
+                        "x": round(cur_x, 2),
+                        "y": round(cur_y, 2),
+                        "button": "none",
+                        "buttons": 0,
+                    },
+                )
+                time.sleep(random.uniform(0.008, 0.02))
+
+            # 按随机权重逐格派发浏览器原生滚轮事件
+            dispatched = 0.0
+            for index, weight in enumerate(weights):
+                if index == wheel_ticks - 1:
+                    step_delta = round(float(delta_y) - dispatched, 2)
+                else:
+                    step_delta = round(float(delta_y) * (weight / total_weight), 2)
+                    dispatched += step_delta
+                self._send_cdp_command(
+                    ws,
+                    "Input.dispatchMouseEvent",
+                    {
+                        "type": "mouseWheel",
+                        "x": hover_x,
+                        "y": hover_y,
+                        "deltaX": 0,
+                        "deltaY": step_delta,
+                    },
+                )
+                time.sleep(random.uniform(0.035, 0.095))
+        finally:
+            # 结束前关闭本次 CDP 连接
+            ws.close()
+
+        # 更新光标历史位置供后续交互衔接
+        self._cursor_position = (hover_x, hover_y)
+
     def _dispatch_escape_key(self, websocket_url: str) -> None:
         ws = create_connection(websocket_url, timeout=10)
         try:
-            for event_type in ("keyDown", "keyUp"):
-                self._message_id += 1
-                ws.send(
-                    json.dumps(
-                        {
-                            "id": self._message_id,
-                            "method": "Input.dispatchKeyEvent",
-                            "params": {
-                                "type": event_type,
-                                "key": "Escape",
-                                "code": "Escape",
-                                "windowsVirtualKeyCode": 27,
-                                "nativeVirtualKeyCode": 27,
-                            },
-                        }
-                    )
-                )
-                time.sleep(0.05)
+            # 按下 Escape 键并等待 CDP 确认
+            self._send_cdp_command(
+                ws,
+                "Input.dispatchKeyEvent",
+                {
+                    "type": "keyDown",
+                    "key": "Escape",
+                    "code": "Escape",
+                    "windowsVirtualKeyCode": 27,
+                    "nativeVirtualKeyCode": 27,
+                },
+            )
+            # 随机按键按压耗时，消除固定 50ms 机械间隔
+            time.sleep(random.uniform(0.045, 0.115))
+            # 抬起 Escape 键并等待 CDP 确认
+            self._send_cdp_command(
+                ws,
+                "Input.dispatchKeyEvent",
+                {
+                    "type": "keyUp",
+                    "key": "Escape",
+                    "code": "Escape",
+                    "windowsVirtualKeyCode": 27,
+                    "nativeVirtualKeyCode": 27,
+                },
+            )
         finally:
             ws.close()
 
@@ -3868,138 +4658,65 @@ class ChromeDebugClient:
         index = 0 if card_index is None else card_index
         binding_token = uuid4().hex if strict_identity else ""
         self._recommend_binding_token = None
-        expression = f"""
-(async () => {{
-  const frame = document.querySelector('iframe[src*="/web/frame/recommend"]');
-  const doc = frame && frame.contentDocument ? frame.contentDocument : document;
-  const win = doc.defaultView || window;
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const text = (el) => el ? String(el.innerText || el.textContent || '').trim() : '';
-  const isVisible = (el) => {{
-    if (!el) return false;
-    const rect = el.getBoundingClientRect();
-    const style = win.getComputedStyle(el);
-    const viewportHeight = win.innerHeight || doc.documentElement.clientHeight || 0;
-    const viewportWidth = win.innerWidth || doc.documentElement.clientWidth || 0;
-    return rect.width > 0
-      && rect.height > 0
-      && rect.bottom >= -200
-      && rect.top <= viewportHeight + 2000
-      && rect.right >= 0
-      && rect.left <= viewportWidth
-      && style.display !== 'none'
-      && style.visibility !== 'hidden';
-  }};
-  const isSimilarRecommendItem = (el) => {{
-    const item = el?.matches?.('li.card-item') ? el : el?.closest?.('li.card-item');
-    if (!item) return false;
-    const titleText = text(item.querySelector('div.title, .title'));
-    const raw = text(item);
-    const hasSimilarTitle = (titleText.includes('\u4e3a\u4f60\u63a8\u8350') && titleText.includes('\u76f8\u4f3c'))
-      || (raw.includes('\u4e3a\u4f60\u63a8\u8350') && raw.includes('\u76f8\u4f3c'));
-    return hasSimilarTitle && item.querySelectorAll('div.geek-card, .geek-card').length > 0;
-  }};
-  const isInSimilarRecommendItem = (el) => {{
-    const item = el?.closest?.('li.card-item');
-    return Boolean(item && isSimilarRecommendItem(item));
-  }};
-  const isMainCandidateCard = (el) => {{
-    const raw = text(el);
-    if (raw.length <= 20) return false;
-    if (isSimilarRecommendItem(el) || isInSimilarRecommendItem(el)) return false;
-    const titleText = text(el.querySelector?.('div.title, .title'));
-    return !(titleText.includes('\u4e3a\u4f60\u63a8\u8350') && titleText.includes('\u76f8\u4f3c'));
-  }};
-  const primaryCards = Array.from(doc.querySelectorAll('li.card-item'))
-    .filter((el) => isVisible(el) && isMainCandidateCard(el));
-  const cards = (primaryCards.length ? primaryCards : Array.from(doc.querySelectorAll('[data-geekid], [data-geek-id], .geek-card, .recommend-card, .candidate-card')))
-    .filter((el) => isVisible(el) && isMainCandidateCard(el))
-    .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
-  const strict = {json.dumps(strict_identity)};
-  {_recommend_card_identity_javascript()}
-  {_recommend_detail_binding_javascript()}
-  if (strict && detailRoots().length) {{
-    return JSON.stringify({{opened:false, reason:'prior_detail_not_closed'}});
-  }}
-  const matches = cards.filter((el) => {{
-    const id = cardIdentity(el) || (!strict && el.getAttribute('data-id')) || '';
-    return {escaped_candidate_id} && id === {escaped_candidate_id};
-  }});
-  const target = strict ? (matches.length === 1 ? matches[0] : null) : (matches[0] || cards[{index}]);
-  if (!target) {{
-    return JSON.stringify({{ opened: false, reason: 'not_found', cardIndex: {index} }});
-  }}
-  target.scrollIntoView({{ block: 'center', inline: 'center' }});
-  await sleep(250);
-  const actualId = cardIdentity(target) || (!strict && target.getAttribute('data-id')) || '';
-  if (strict && (!target.isConnected || actualId !== {escaped_candidate_id})) {{
-    return JSON.stringify({{opened: false, reason: 'candidate_card_changed'}});
-  }}
-  const clickable = target.querySelector('.card-inner, .geek-info, .info-primary, .name, [class*="content"]') || target;
-  clickable.click();
-  await sleep(900);
-  let boundToken = '';
-  if (strict) {{
-    const root = uniqueDetailRoot();
-    if (root) {{
-      const key = Symbol.for('boss-agent.recommend-detail');
-      doc[key]?.dispose?.();
-      const binding = {{candidateId:actualId, card:target, root,
-        token:{json.dumps(binding_token)}, invalidated:false}};
-      const invalidate = event => {{
-        const el = event.target?.closest?.('li.card-item, .candidate-card-wrap, .close-btn, .boss-popup__close');
-        if (el) binding.invalidated = true;
-      }};
-      const observer = new MutationObserver(() => {{
-        if (!root.isConnected || uniqueDetailRoot() !== root) binding.invalidated = true;
-      }});
-      observer.observe(doc.body, {{childList:true, subtree:true}});
-      doc.addEventListener('click', invalidate, true);
-      binding.dispose = () => {{observer.disconnect(); doc.removeEventListener('click', invalidate, true);}};
-      doc[key] = binding;
-      boundToken = binding.token;
-    }}
-  }}
-  const frameRect = frame ? frame.getBoundingClientRect() : {{ left: 0, top: 0 }};
-  const rect = target.getBoundingClientRect();
-  const point = {{
-    x: frameRect.left + rect.left + Math.min(Math.max(40, rect.width * 0.35), rect.width - 20),
-    y: frameRect.top + rect.top + Math.min(Math.max(40, rect.height * 0.5), rect.height - 20),
-    left: frameRect.left + rect.left,
-    top: frameRect.top + rect.top,
-    width: rect.width,
-    height: rect.height
-  }};
-  return JSON.stringify({{
-    opened: true,
-    domClicked: true,
-    candidateId: actualId,
-    bindingToken: boundToken,
-    cardIndex: cards.indexOf(target),
-    point
-  }});
-}})()
-""".strip()
-        payload = self._evaluate_json(websocket_url, expression, timeout=10)
-        if payload.get("domClicked"):
+        # 先在页面中定位目标候选人卡片的安全点击区（避开打招呼按钮），不直接调用 DOM .click()
+        located = self._evaluate_json(
+            websocket_url,
+            build_locate_recommend_candidate_expression(
+                escaped_candidate_id,
+                card_index=index,
+                strict_identity=strict_identity,
+            ),
+            timeout=10,
+        )
+        # 卡片未定位成功（如旧详情未关、被遮挡、未找到或身份变更）直接返回
+        if not located.get("located"):
+            return {**located, "opened": False}
+
+        # 读取经过视口与遮挡校验的安全点击区域
+        point = located["point"]
+        # 点击前模拟短暂视觉定位停顿
+        time.sleep(random.uniform(0.25, 0.65))
+        # 通过 CDP 拟人鼠标轨迹点击卡片打开简历详情（isTrusted=true）
+        clicked_point = self._dispatch_human_mouse_click(
+            websocket_url,
+            float(point["x"]),
+            float(point["y"]),
+            width=float(point.get("width", 0.0)),
+            height=float(point.get("height", 0.0)),
+        )
+        # 点击后留出自然加载等待时间，让简历弹窗渲染完成
+        time.sleep(random.uniform(0.85, 1.35))
+
+        # 轮询确认详情弹窗已打开
+        detail: dict[str, Any] = {}
+        deadline = time.monotonic() + 3.5
+        while True:
             detail = self._evaluate_json(websocket_url, build_recommend_detail_open_state_expression_v2(), timeout=10)
-            payload["detailOpen"] = detail.get("detailOpen", False)
-            payload["detailState"] = detail
-            payload["opened"] = bool(detail.get("detailOpen"))
-            if payload["opened"]:
-                if strict_identity and payload.get("bindingToken") == binding_token:
-                    self._recommend_binding_token = binding_token
-                return payload
-        if strict_identity:
-            return payload
-        point = payload.get("point")
-        if point:
-            self._dispatch_mouse_click(websocket_url, point["x"], point["y"])
-            time.sleep(1.2)
-            detail = self._evaluate_json(websocket_url, build_recommend_detail_open_state_expression_v2(), timeout=10)
-            payload["detailOpen"] = detail.get("detailOpen", False)
-            payload["detailState"] = detail
-            payload["opened"] = bool(detail.get("detailOpen"))
+            if detail.get("detailOpen") or time.monotonic() >= deadline:
+                break
+            time.sleep(random.uniform(0.35, 0.65))
+
+        payload: dict[str, Any] = {
+            **located,
+            "opened": bool(detail.get("detailOpen")),
+            "detailOpen": bool(detail.get("detailOpen")),
+            "detailState": detail,
+            "method": "card_human_mouse_click",
+            "clickedPoint": clicked_point,
+        }
+        # 严格身份模式下，弹窗打开后立即建立卡片与详情容器的防串人事务绑定
+        if strict_identity and payload["opened"]:
+            bound = self._evaluate_json(
+                websocket_url,
+                build_bind_recommend_detail_expression(
+                    json.dumps(str(located.get("candidateId") or ""), ensure_ascii=False),
+                    binding_token,
+                ),
+                timeout=10,
+            )
+            payload["bindingToken"] = bound.get("bindingToken", "")
+            if bound.get("bound") and bound.get("bindingToken") == binding_token:
+                self._recommend_binding_token = binding_token
         return payload
 
     def capture_candidate_resume(
@@ -4200,17 +4917,86 @@ class ChromeDebugClient:
         if not tesseract:
             return {"status": "ocr_tesseract_not_found"}
 
-        try:
-            scrolled = self._evaluate_json(
-                websocket_url,
-                build_capture_recommend_canvas_scrolled_data_urls_expression(max_segments=24),
-                timeout=48,
-            )
-        except Exception as exc:
-            scrolled = {"found": False, "error": str(exc), "reason": "scrolled_capture_failed"}
+        # 通过真实鼠标滚轮 + CDP 视口区域截图分段采集简历，全程不调用 canvas.toDataURL
+        segments: list[dict[str, Any]] = []
+        positions: list[float] = []
+        last_scroll_container: dict[str, Any] = {}
+        fallback_reason = ""
+        max_segments = 24
+        previous_scroll_top: float | None = None
 
-        segments = [item for item in scrolled.get("segments", []) if isinstance(item, dict)]
-        if scrolled.get("found") and segments:
+        for _ in range(max_segments):
+            try:
+                view = self._evaluate_json(
+                    websocket_url,
+                    build_inspect_recommend_canvas_viewport_expression(),
+                    timeout=10,
+                )
+            except Exception as exc:
+                fallback_reason = str(exc) or "viewport_inspect_failed"
+                break
+            # 兼容旧单测直接桩返回分段列表的情形
+            if isinstance(view.get("segments"), list):
+                segments = [item for item in view["segments"] if isinstance(item, dict)]
+                last_scroll_container = view.get("scrollContainer", {})
+                break
+            if not view.get("found"):
+                fallback_reason = str(view.get("reason") or "canvas_not_found")
+                break
+            clip = view.get("clip") or {}
+            if float(clip.get("width", 0)) < 20 or float(clip.get("height", 0)) < 20:
+                fallback_reason = "canvas_clip_invalid"
+                break
+            # 按 Canvas 在视口内的可见区域直接截 PNG
+            data_url = self._capture_clip_screenshot(websocket_url, clip, scale=2.0)
+            scroll_info = view.get("scrollContainer") or {}
+            scroll_top = scroll_info.get("scrollTop")
+            if scroll_top is not None:
+                positions.append(scroll_top)
+            segments.append({
+                "status": "captured" if data_url else "capture_failed",
+                "found": True,
+                "readable": bool(data_url),
+                "scrollTop": scroll_top,
+                "width": view.get("width", clip.get("width", 0)),
+                "height": view.get("height", clip.get("height", 0)),
+                "cssWidth": clip.get("width", 0),
+                "cssHeight": clip.get("height", 0),
+                "dataUrl": data_url,
+            })
+            if scroll_info:
+                last_scroll_container = {**scroll_info, "positions": list(positions)}
+            # 无可滚动容器或已滚动至底部时结束采集
+            client_height = float(scroll_info.get("clientHeight", 0) or 0)
+            scroll_height = float(scroll_info.get("scrollHeight", 0) or 0)
+            if not scroll_info or scroll_height <= client_height + 6:
+                break
+            current_top = float(scroll_top or 0)
+            if current_top + client_height >= scroll_height - 6:
+                break
+            if previous_scroll_top is not None and current_top <= previous_scroll_top + 1:
+                break
+            previous_scroll_top = current_top
+            # 计算本段自然滚轮步距并向简历滚动容器派发真实 mouseWheel 事件
+            step_delta = max(160.0, client_height * random.uniform(0.68, 0.78))
+            wheel_target = scroll_info.get("wheelTarget") or {
+                "x": float(clip["x"]) + float(clip["width"]) / 2,
+                "y": float(clip["y"]) + float(clip["height"]) / 2,
+                "width": float(clip["width"]),
+                "height": float(clip["height"]),
+            }
+            self._dispatch_human_mouse_wheel(
+                websocket_url,
+                float(wheel_target["x"]),
+                float(wheel_target["y"]),
+                step_delta,
+                width=float(wheel_target.get("width", 0)),
+                height=float(wheel_target.get("height", 0)),
+            )
+            # 滚轮停止后等待页面平滑重绘完成
+            time.sleep(random.uniform(0.65, 1.25))
+
+        if segments:
             ocr_segments = []
             texts = []
             errors = []
@@ -4232,34 +5018,43 @@ class ChromeDebugClient:
                     "segments": ocr_segments,
                     "segmentCount": len(ocr_segments),
                     "successfulSegmentCount": len([item for item in ocr_segments if item.get("status") == "ok"]),
-                    "scrollContainer": scrolled.get("scrollContainer", {}),
+                    "scrollContainer": last_scroll_container,
                     "resumeSource": "detail+canvas_ocr_scrolled",
                     "tesseract": tesseract,
                 }
 
         fallback = self._capture_recommend_canvas_ocr_single(websocket_url, tesseract=tesseract)
-        if scrolled.get("reason") or scrolled.get("error"):
-            fallback["scrolledFallbackReason"] = scrolled.get("reason") or scrolled.get("error")
+        if fallback_reason:
+            fallback["scrolledFallbackReason"] = fallback_reason
         return fallback
 
     def _capture_recommend_canvas_ocr_single(self, websocket_url: str, tesseract: str | None = None) -> dict[str, Any]:
         self._vision_budget = 2
-        try:
-            canvas = self._evaluate_json(websocket_url, build_capture_recommend_canvas_data_url_expression(), timeout=10)
-        except Exception as exc:
-            return {"status": "ocr_canvas_capture_failed", "error": str(exc)}
-        if not canvas.get("found"):
-            return {"status": "ocr_canvas_not_found"}
-        if not canvas.get("readable", True):
-            return {"status": "ocr_canvas_unreadable", "error": str(canvas.get("error") or "")}
-        data_url = str(canvas.get("dataUrl") or "")
-        if "," not in data_url:
-            return {"status": "ocr_canvas_empty"}
-
         tesseract = tesseract or self._find_tesseract()
         if not tesseract:
             return {"status": "ocr_tesseract_not_found"}
 
+        # 优先按 Canvas 视口裁剪框直接通过 CDP 截屏，避免调用 canvas.toDataURL
+        try:
+            view = self._evaluate_json(websocket_url, build_inspect_recommend_canvas_viewport_expression(), timeout=10)
+        except Exception as exc:
+            return {"status": "ocr_canvas_capture_failed", "error": str(exc)}
+        if not view.get("found"):
+            return {"status": "ocr_canvas_not_found"}
+        clip = view.get("clip") or {}
+        if float(clip.get("width", 0)) < 20 or float(clip.get("height", 0)) < 20:
+            return {"status": "ocr_canvas_empty"}
+        data_url = self._capture_clip_screenshot(websocket_url, clip, scale=2.0)
+        if "," not in data_url:
+            return {"status": "ocr_canvas_empty"}
+
+        canvas = {
+            "width": view.get("width", clip.get("width", 0)),
+            "height": view.get("height", clip.get("height", 0)),
+            "cssWidth": clip.get("width", 0),
+            "cssHeight": clip.get("height", 0),
+            "dataUrl": data_url,
+        }
         result = self._ocr_canvas_data_url_segment(canvas, tesseract=tesseract)
         text = str(result.get("text") or "")
         if result.get("status") != "ok" or not text or "空白" in text[:12]:
@@ -4282,7 +5077,6 @@ class ChromeDebugClient:
                 **result,
                 "tesseract": tesseract,
             }
-        text = str(result.get("text") or "")
         return {
             "status": "ok",
             "text": text,
@@ -4292,6 +5086,29 @@ class ChromeDebugClient:
             "canvas": {key: canvas.get(key) for key in ("width", "height", "cssWidth", "cssHeight")},
             "resumeSource": "detail+canvas_ocr",
         }
+
+    def _capture_clip_screenshot(self, websocket_url: str, clip: dict[str, Any], scale: float = 2.0) -> str:
+        """按给定页面视口坐标框通过 CDP 直接裁剪截屏，返回 PNG Data URL。"""
+        # 组装 CDP captureScreenshot 所需的规范化裁剪参数
+        params = {
+            "format": "png",
+            "captureBeyondViewport": False,
+            "clip": {
+                "x": max(0.0, float(clip["x"])),
+                "y": max(0.0, float(clip["y"])),
+                "width": max(1.0, float(clip["width"])),
+                "height": max(1.0, float(clip["height"])),
+                "scale": float(scale),
+            },
+        }
+        # 通过 CDP 渲染管线直接截屏，不触碰页面内的 canvas API
+        ws = create_connection(websocket_url, timeout=60)
+        try:
+            response = self._send_cdp_command(ws, method="Page.captureScreenshot", params=params)
+        finally:
+            ws.close()
+        data = (response.get("result") or {}).get("data") or ""
+        return "data:image/png;base64," + data if data else ""
 
     def _capture_page_screenshot(self, websocket_url: str, scale: float = 2) -> str:
         ws = create_connection(websocket_url, timeout=60)
@@ -4395,16 +5212,28 @@ class ChromeDebugClient:
         }
 
     def _find_tesseract(self) -> str:
+        # 优先使用环境变量显式指定的 Tesseract 路径
         configured = os.environ.get("BOSS_TESSERACT_EXE")
         if configured and Path(configured).is_file():
             return configured
+        # 其次查找当前进程 PATH 中的 tesseract 命令
         on_path = shutil.which("tesseract")
         if on_path:
             return on_path
-        locations = [Path(r"D:\tesseract-ocr\tesseract.exe")]
-        locations.extend(Path(base) / "Tesseract-OCR" / "tesseract.exe"
-                         for name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
-                         if (base := os.environ.get(name)))
+        # 按操作系统拼接常见安装位置的候选路径
+        if sys.platform == "darwin":
+            # 覆盖 macOS Apple Silicon 与 Intel 芯片的 Homebrew 默认安装路径
+            locations = [
+                Path("/opt/homebrew/bin/tesseract"),
+                Path("/usr/local/bin/tesseract"),
+            ]
+        else:
+            # 保留 Windows 常见安装路径与历史自定义目录
+            locations = [Path(r"D:\tesseract-ocr\tesseract.exe")]
+            locations.extend(Path(base) / "Tesseract-OCR" / "tesseract.exe"
+                             for name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
+                             if (base := os.environ.get(name)))
+        # 返回首个存在的 Tesseract 可执行文件路径
         return next((str(path) for path in locations if path.is_file()), "")
 
     @staticmethod
@@ -4532,11 +5361,37 @@ class ChromeDebugClient:
         page = self._select_page(self.list_pages(), url_contains=url_contains)
         websocket_url = page["webSocketDebuggerUrl"]
         encoded_id = json.dumps(candidate_id, ensure_ascii=False)
-        result = self._evaluate_json(
-            websocket_url, build_click_recommend_card_greet_expression(encoded_id), timeout=10,
+        # 先在页面中定位目标按钮、滚入视口并校验未被遮挡，不直接调用 DOM .click()
+        located = self._evaluate_json(
+            websocket_url,
+            build_click_recommend_card_greet_expression(encoded_id, locate_only=True),
+            timeout=10,
         )
-        if not result.get("clicked"):
-            return result
+        # 若按钮未成功定位或已联系，直接透传定位结果不执行点击
+        if not located.get("located"):
+            return located
+        # 读取包含 iframe 偏移的真实视口坐标与尺寸
+        button = located["button"]
+        # 定位按钮后模拟人眼确认停顿再发起鼠标移动与点击
+        time.sleep(random.uniform(0.55, 1.35))
+        # 通过 CDP 拟人鼠标事件完成真实点击（isTrusted=true）
+        clicked_point = self._dispatch_human_mouse_click(
+            websocket_url,
+            float(button["x"]),
+            float(button["y"]),
+            width=float(button.get("width", 0.0)),
+            height=float(button.get("height", 0.0)),
+        )
+        # 构造本次真实鼠标点击的结果载荷
+        result = {
+            "candidateId": candidate_id,
+            "cardIndex": located.get("cardIndex", 0),
+            "clicked": True,
+            "method": "card_human_mouse_click",
+            "point": clicked_point,
+        }
+        # 点击后留出自然等待时间，避免 0ms 立即高频轮询
+        time.sleep(random.uniform(0.65, 1.15))
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             verified = self._evaluate_json(
@@ -4544,7 +5399,8 @@ class ChromeDebugClient:
             )
             if verified.get("candidateId") == candidate_id and self._is_recommend_greeted_status(verified.get("status")):
                 return {**result, "greeted": True, "status": verified["status"]}
-            time.sleep(0.4)
+            # 使用随机轮询间隔消除固定周期特征
+            time.sleep(random.uniform(0.65, 1.15))
         return {**result, "greeted": False, "reason": "send_unconfirmed"}
 
     @staticmethod
@@ -4570,43 +5426,53 @@ class ChromeDebugClient:
         if not before.get("detailOpen"):
             return {"closed": True, "alreadyClosed": True, "before": before}
 
-        self._dispatch_escape_key(websocket_url)
+        # 优先定位简历弹窗关闭按钮并通过 CDP 拟人鼠标点击关闭，替代机械按键与 DOM .click()
+        located = self._evaluate_json(
+            websocket_url, build_close_recommend_detail_expression_v2(locate_only=True), timeout=10,
+        )
+        point = located.get("button") or {}
         after: dict[str, Any] = {}
-        deadline = time.time() + 2.0
-        while time.time() < deadline:
-            time.sleep(0.3)
+        if point.get("x") is not None and point.get("y") is not None:
+            # 点击关闭按钮前模拟短暂自然停顿
+            time.sleep(random.uniform(0.2, 0.5))
+            # 通过 CDP 拟人鼠标轨迹点击关闭按钮（isTrusted=true）
+            self._dispatch_human_mouse_click(
+                websocket_url,
+                float(point["x"]),
+                float(point["y"]),
+                width=float(point.get("width", 0.0)),
+                height=float(point.get("height", 0.0)),
+            )
+            deadline = time.monotonic() + 2.8
+            while time.monotonic() < deadline:
+                time.sleep(random.uniform(0.32, 0.58))
+                after = self._evaluate_json(websocket_url, build_recommend_detail_open_state_expression_v2(), timeout=10)
+                if not after.get("detailOpen"):
+                    return {
+                        **located,
+                        "closed": True,
+                        "method": "human_mouse_click",
+                        "verifiedClosed": True,
+                        "before": before,
+                        "after": after,
+                    }
+
+        # 关闭按钮不可定位或点击后未关闭时，兜底发送带随机按压时长的 Escape 键
+        self._dispatch_escape_key(websocket_url)
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            time.sleep(random.uniform(0.32, 0.58))
             after = self._evaluate_json(websocket_url, build_recommend_detail_open_state_expression_v2(), timeout=10)
             if not after.get("detailOpen"):
-                return {"closed": True, "verifiedClosed": True, "escapeFirst": True, "before": before, "after": after}
-
-        payload = self._evaluate_json(websocket_url, build_close_recommend_detail_expression_v2(), timeout=10)
-        if payload.get("closed") and payload.get("method") == "dom_click":
-            deadline = time.time() + 3.0
-            while time.time() < deadline:
-                time.sleep(0.3)
-                after = self._evaluate_json(websocket_url, build_recommend_detail_open_state_expression_v2(), timeout=10)
-                if not after.get("detailOpen"):
-                    return {**payload, "verifiedClosed": True, "before": before, "after": after}
-            located = self._evaluate_json(
-                websocket_url, build_close_recommend_detail_expression_v2(locate_only=True), timeout=10,
-            )
-            point = located.get("button") or {}
-            if point.get("x") is not None and point.get("y") is not None:
-                self._dispatch_mouse_click(websocket_url, point["x"], point["y"])
-            else:
-                self._dispatch_escape_key(websocket_url)
-            deadline = time.time() + 3.0
-            while time.time() < deadline:
-                time.sleep(0.3)
-                after = self._evaluate_json(websocket_url, build_recommend_detail_open_state_expression_v2(), timeout=10)
-                if not after.get("detailOpen"):
-                    return {**payload, "verifiedClosed": True, "coordinateFallback": bool(point),
-                            "escapeFallback": not bool(point), "before": before, "after": after}
-            return {**payload, "closed": False, "verifiedClosed": False, "before": before, "after": after}
-        point = payload.get("button")
-        if not point:
-            return {**payload, "before": before}
-        return {**payload, "verifiedClosed": False, "before": before, "after": after}
+                return {
+                    **located,
+                    "closed": True,
+                    "verifiedClosed": True,
+                    "escapeFallback": True,
+                    "before": before,
+                    "after": after,
+                }
+        return {**located, "closed": False, "verifiedClosed": False, "before": before, "after": after}
 
     def greet_candidate(
         self,
@@ -6682,6 +7548,309 @@ def build_advance_recommend_viewport_expression(*, to_top: bool = False) -> str:
     return expression.replace("__to_top__", json.dumps(to_top))
 
 
+def build_locate_recommend_candidate_expression(
+    escaped_candidate_id: str,
+    card_index: int = 0,
+    *,
+    strict_identity: bool = False,
+) -> str:
+    """定位推荐牛人卡片的安全点击坐标（避开打招呼按钮），不直接触发 DOM .click()。"""
+    # 返回异步定位脚本，完成平滑滚动、视口与遮挡校验及安全坐标计算
+    return f"""
+(async () => {{
+  const frame = document.querySelector('iframe[src*="/web/frame/recommend"]');
+  const doc = frame && frame.contentDocument ? frame.contentDocument : document;
+  const win = doc.defaultView || window;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const text = (el) => el ? String(el.innerText || el.textContent || '').trim() : '';
+  const isVisible = (el) => {{
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const style = win.getComputedStyle(el);
+    const viewportHeight = win.innerHeight || doc.documentElement.clientHeight || 0;
+    const viewportWidth = win.innerWidth || doc.documentElement.clientWidth || 0;
+    return rect.width > 0
+      && rect.height > 0
+      && rect.bottom >= -200
+      && rect.top <= viewportHeight + 2000
+      && rect.right >= 0
+      && rect.left <= viewportWidth
+      && style.display !== 'none'
+      && style.visibility !== 'hidden';
+  }};
+  const isSimilarRecommendItem = (el) => {{
+    const item = el?.matches?.('li.card-item') ? el : el?.closest?.('li.card-item');
+    if (!item) return false;
+    const titleText = text(item.querySelector('div.title, .title'));
+    const raw = text(item);
+    const hasSimilarTitle = (titleText.includes('\u4e3a\u4f60\u63a8\u8350') && titleText.includes('\u76f8\u4f3c'))
+      || (raw.includes('\u4e3a\u4f60\u63a8\u8350') && raw.includes('\u76f8\u4f3c'));
+    return hasSimilarTitle && item.querySelectorAll('div.geek-card, .geek-card').length > 0;
+  }};
+  const isInSimilarRecommendItem = (el) => {{
+    const item = el?.closest?.('li.card-item');
+    return Boolean(item && isSimilarRecommendItem(item));
+  }};
+  const isMainCandidateCard = (el) => {{
+    const raw = text(el);
+    if (raw.length <= 20) return false;
+    if (isSimilarRecommendItem(el) || isInSimilarRecommendItem(el)) return false;
+    const titleText = text(el.querySelector?.('div.title, .title'));
+    return !(titleText.includes('\u4e3a\u4f60\u63a8\u8350') && titleText.includes('\u76f8\u4f3c'));
+  }};
+  const primaryCards = Array.from(doc.querySelectorAll('li.card-item'))
+    .filter((el) => isVisible(el) && isMainCandidateCard(el));
+  const cards = (primaryCards.length ? primaryCards : Array.from(doc.querySelectorAll('[data-geekid], [data-geek-id], .geek-card, .recommend-card, .candidate-card')))
+    .filter((el) => isVisible(el) && isMainCandidateCard(el))
+    .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+  const strict = {json.dumps(strict_identity)};
+  {_recommend_card_identity_javascript()}
+  {_recommend_detail_binding_javascript()}
+  if (strict && detailRoots().length) {{
+    return JSON.stringify({{located: false, opened: false, reason: 'prior_detail_not_closed'}});
+  }}
+  const matches = cards.filter((el) => {{
+    const id = cardIdentity(el) || (!strict && el.getAttribute('data-id')) || '';
+    return {escaped_candidate_id} && id === {escaped_candidate_id};
+  }});
+  const target = strict ? (matches.length === 1 ? matches[0] : null) : (matches[0] || cards[{int(card_index)}]);
+  if (!target) {{
+    return JSON.stringify({{located: false, opened: false, reason: 'not_found', cardIndex: {int(card_index)}}});
+  }}
+  const viewWidth = win.innerWidth || doc.documentElement?.clientWidth || 0;
+  const viewHeight = win.innerHeight || doc.documentElement?.clientHeight || 0;
+  const inViewport = (r) => r.width > 0 && r.height > 0
+    && r.top >= 4 && r.left >= 4
+    && (!viewHeight || r.bottom <= viewHeight - 4)
+    && (!viewWidth || r.right <= viewWidth - 4);
+  if (!inViewport(target.getBoundingClientRect()) && typeof target.scrollIntoView === 'function') {{
+    target.scrollIntoView({{ behavior: 'smooth', block: 'center', inline: 'nearest' }});
+    await sleep(280);
+  }}
+  const actualId = cardIdentity(target) || (!strict && target.getAttribute('data-id')) || '';
+  if (strict && (!target.isConnected || actualId !== {escaped_candidate_id})) {{
+    return JSON.stringify({{located: false, opened: false, reason: 'candidate_card_changed'}});
+  }}
+  const clickable = target.querySelector('.name, .geek-name, .info-primary, .geek-info, .card-inner, [class*="content"]') || target;
+  const clickRect = clickable.getBoundingClientRect();
+  const cardRect = target.getBoundingClientRect();
+  const box = (clickRect.width > 8 && clickRect.height > 8) ? clickRect : cardRect;
+  const actionButtons = Array.from(target.querySelectorAll('button.btn-greet, .btn-greet, button, [role="button"]'))
+    .filter(isVisible);
+  const overlapsAction = (px, py) => actionButtons.some((btn) => {{
+    const br = btn.getBoundingClientRect();
+    return px >= br.left - 6 && px <= br.right + 6 && py >= br.top - 6 && py <= br.bottom + 6;
+  }});
+  let safeWidth = Math.min(box.width * 0.45, Math.max(24, box.width - 24));
+  let safeHeight = Math.min(box.height * 0.45, Math.max(16, box.height - 16));
+  let localX = box.left + Math.min(Math.max(20, box.width * 0.3), box.width - 12);
+  let localY = box.top + box.height * 0.5;
+  if (overlapsAction(localX, localY)) {{
+    localX = cardRect.left + Math.min(Math.max(20, cardRect.width * 0.22), cardRect.width - 12);
+    localY = cardRect.top + Math.min(Math.max(18, cardRect.height * 0.35), cardRect.height - 12);
+    safeWidth = Math.min(40, cardRect.width * 0.2);
+    safeHeight = Math.min(24, cardRect.height * 0.25);
+  }}
+  if (localX < 4 || localY < 4 || (viewWidth && localX > viewWidth - 4) || (viewHeight && localY > viewHeight - 4)) {{
+    return JSON.stringify({{located: false, opened: false, reason: 'card_out_of_viewport'}});
+  }}
+  if (overlapsAction(localX, localY)) {{
+    return JSON.stringify({{located: false, opened: false, reason: 'card_click_point_overlaps_action'}});
+  }}
+  if (typeof doc.elementFromPoint === 'function') {{
+    const hit = doc.elementFromPoint(localX, localY);
+    const inTarget = Boolean(hit && (hit === target || target.contains?.(hit)));
+    const hitAction = Boolean(hit && hit.closest?.('button.btn-greet, .btn-greet, button, [role="button"]'));
+    if (!inTarget || hitAction) {{
+      return JSON.stringify({{located: false, opened: false, reason: 'card_occluded'}});
+    }}
+  }}
+  const frameRect = frame ? frame.getBoundingClientRect() : {{ left: 0, top: 0 }};
+  return JSON.stringify({{
+    located: true,
+    candidateId: actualId,
+    cardIndex: cards.indexOf(target),
+    point: {{
+      x: frameRect.left + localX,
+      y: frameRect.top + localY,
+      left: frameRect.left + localX - safeWidth / 2,
+      top: frameRect.top + localY - safeHeight / 2,
+      width: safeWidth,
+      height: safeHeight
+    }}
+  }});
+}})()
+""".strip()
+
+
+def build_bind_recommend_detail_expression(escaped_candidate_id: str, binding_token: str) -> str:
+    """在拟人鼠标点击打开简历弹窗后，建立卡片与详情容器的防串人事务绑定。"""
+    # 返回同步绑定脚本，挂载 MutationObserver 与 click 失效监听
+    return f"""
+(() => {{
+  const frame = document.querySelector('iframe[src*="/web/frame/recommend"]');
+  const doc = frame && frame.contentDocument ? frame.contentDocument : document;
+  {_recommend_card_identity_javascript()}
+  {_recommend_detail_binding_javascript()}
+  const root = uniqueDetailRoot();
+  if (!root) return JSON.stringify({{bound: false, detailOpen: false, reason: 'detail_not_open'}});
+  const candidates = Array.from(doc.querySelectorAll('li.card-item, [data-geekid], [data-geek-id]'))
+    .filter((el) => el.isConnected && cardIdentity(el) === {escaped_candidate_id});
+  const card = candidates.find((el) => el.matches?.('li.card-item')) || candidates[0] || null;
+  if (!card) return JSON.stringify({{bound: false, detailOpen: true, reason: 'candidate_card_missing'}});
+  const key = Symbol.for('boss-agent.recommend-detail');
+  doc[key]?.dispose?.();
+  const binding = {{
+    candidateId: {escaped_candidate_id},
+    card,
+    root,
+    token: {json.dumps(binding_token)},
+    invalidated: false
+  }};
+  const invalidate = (event) => {{
+    const el = event.target?.closest?.('li.card-item, .candidate-card-wrap, .close-btn, .boss-popup__close');
+    if (el) binding.invalidated = true;
+  }};
+  const observer = new MutationObserver(() => {{
+    if (!root.isConnected || uniqueDetailRoot() !== root) binding.invalidated = true;
+  }});
+  observer.observe(doc.body, {{ childList: true, subtree: true }});
+  doc.addEventListener('click', invalidate, true);
+  binding.dispose = () => {{ observer.disconnect(); doc.removeEventListener('click', invalidate, true); }};
+  doc[key] = binding;
+  return JSON.stringify({{bound: true, detailOpen: true, bindingToken: binding.token}});
+}})()
+""".strip()
+
+
+def build_inspect_recommend_canvas_viewport_expression() -> str:
+    """只读检测简历 Canvas 在视口内的可见裁剪框与滚动容器状态，不写 scrollTop、不调用 toDataURL。"""
+    # 返回只读视口与滚动状态探测脚本，供 CDP 真实滚轮与区域截图配合使用
+    return r"""
+(() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const style = el.ownerDocument.defaultView.getComputedStyle(el);
+    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+  };
+  const frame = Array.from(document.querySelectorAll('iframe[src*="/web/frame/recommend"]')).find(isVisible);
+  const doc = frame?.contentDocument || document;
+  const resumeFrame = Array.from(doc.querySelectorAll('iframe[src*="/web/frame/c-resume"]')).find(isVisible);
+  const resumeDoc = resumeFrame?.contentDocument || null;
+  const canvas = resumeDoc?.querySelector('canvas#resume') || resumeDoc?.querySelector('canvas')
+    || Array.from(doc.querySelectorAll('canvas')).find(isVisible) || null;
+  if (!canvas) {
+    return JSON.stringify({
+      found: false,
+      reason: 'canvas_not_found',
+      frameFound: Boolean(resumeFrame),
+      frameSrc: resumeFrame?.getAttribute('src') || ''
+    });
+  }
+  const scrollableScore = (el) => el ? Math.max(0, (el.scrollHeight || 0) - (el.clientHeight || 0)) : -1;
+  const parentScrollCandidates = Array.from(doc.querySelectorAll(
+    '.iframe-resume-detail, .resume-detail-chat, .resume-detail, .resume-detail-wrap, .resume-layout-wrap, .dialog-wrap.active, .boss-dialog__body, .resume-center-side, .resume-item-detail, div'
+  ))
+    .filter(isVisible)
+    .filter((el) => !resumeFrame || el.contains(resumeFrame))
+    .filter((el) => scrollableScore(el) > 40)
+    .sort((a, b) => scrollableScore(b) - scrollableScore(a));
+  const parentScrollContainer = parentScrollCandidates[0] || null;
+  const resumeScrollCandidates = resumeDoc
+    ? [
+        ...Array.from(resumeDoc.querySelectorAll('.resume-detail-wrap, .resume-layout-wrap, .resume-center-side, .resume-item-detail, .lib-standard-resume, main, section, article, div'))
+          .filter(isVisible),
+        resumeDoc.scrollingElement,
+        resumeDoc.documentElement,
+        resumeDoc.body
+      ].filter(Boolean).filter((el) => scrollableScore(el) > 40).sort((a, b) => scrollableScore(b) - scrollableScore(a))
+    : [];
+  const resumeScrollContainer = resumeScrollCandidates[0] || null;
+  const scrollContainer = scrollableScore(parentScrollContainer) >= scrollableScore(resumeScrollContainer)
+    ? parentScrollContainer
+    : resumeScrollContainer;
+
+  const topWidth = window.innerWidth || document.documentElement?.clientWidth || 1440;
+  const topHeight = window.innerHeight || document.documentElement?.clientHeight || 900;
+  const frameRect = frame ? frame.getBoundingClientRect() : { left: 0, top: 0, right: topWidth, bottom: topHeight };
+  const resumeFrameRect = resumeFrame
+    ? resumeFrame.getBoundingClientRect()
+    : { left: 0, top: 0, right: frameRect.right - frameRect.left, bottom: frameRect.bottom - frameRect.top };
+  const inResumeFrame = Boolean(resumeDoc && canvas.ownerDocument === resumeDoc);
+  const canvasRect = canvas.getBoundingClientRect();
+  const baseLeft = frameRect.left + (inResumeFrame ? resumeFrameRect.left : 0);
+  const baseTop = frameRect.top + (inResumeFrame ? resumeFrameRect.top : 0);
+
+  let clipLeft = Math.max(0, baseLeft + canvasRect.left);
+  let clipTop = Math.max(0, baseTop + canvasRect.top);
+  let clipRight = Math.min(topWidth, baseLeft + canvasRect.right);
+  let clipBottom = Math.min(topHeight, baseTop + canvasRect.bottom);
+
+  if (frame) {
+    clipLeft = Math.max(clipLeft, frameRect.left);
+    clipTop = Math.max(clipTop, frameRect.top);
+    clipRight = Math.min(clipRight, frameRect.right);
+    clipBottom = Math.min(clipBottom, frameRect.bottom);
+  }
+  if (inResumeFrame && resumeFrame) {
+    clipLeft = Math.max(clipLeft, frameRect.left + resumeFrameRect.left);
+    clipTop = Math.max(clipTop, frameRect.top + resumeFrameRect.top);
+    clipRight = Math.min(clipRight, frameRect.left + resumeFrameRect.right);
+    clipBottom = Math.min(clipBottom, frameRect.top + resumeFrameRect.bottom);
+  }
+  if (scrollContainer && typeof scrollContainer.getBoundingClientRect === 'function') {
+    const sRect = scrollContainer.getBoundingClientRect();
+    const sBaseLeft = frameRect.left + (scrollContainer.ownerDocument === resumeDoc ? resumeFrameRect.left : 0);
+    const sBaseTop = frameRect.top + (scrollContainer.ownerDocument === resumeDoc ? resumeFrameRect.top : 0);
+    clipLeft = Math.max(clipLeft, sBaseLeft + sRect.left);
+    clipTop = Math.max(clipTop, sBaseTop + sRect.top);
+    clipRight = Math.min(clipRight, sBaseLeft + sRect.right);
+    clipBottom = Math.min(clipBottom, sBaseTop + sRect.bottom);
+  }
+
+  const clipWidth = Math.max(0, clipRight - clipLeft);
+  const clipHeight = Math.max(0, clipBottom - clipTop);
+  let scrollInfo = null;
+  if (scrollContainer) {
+    const sRect = scrollContainer.getBoundingClientRect();
+    const sBaseLeft = frameRect.left + (scrollContainer.ownerDocument === resumeDoc ? resumeFrameRect.left : 0);
+    const sBaseTop = frameRect.top + (scrollContainer.ownerDocument === resumeDoc ? resumeFrameRect.top : 0);
+    const wLeft = Math.max(0, sBaseLeft + sRect.left);
+    const wTop = Math.max(0, sBaseTop + sRect.top);
+    const wRight = Math.min(topWidth, sBaseLeft + sRect.right);
+    const wBottom = Math.min(topHeight, sBaseTop + sRect.bottom);
+    scrollInfo = {
+      document: scrollContainer.ownerDocument === resumeDoc ? 'resumeFrame' : 'parent',
+      scrollTop: scrollContainer.scrollTop,
+      scrollHeight: scrollContainer.scrollHeight,
+      clientHeight: scrollContainer.clientHeight,
+      maxScrollTop: Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight),
+      wheelTarget: {
+        x: (wLeft + wRight) / 2,
+        y: (wTop + wBottom) / 2,
+        width: Math.max(0, wRight - wLeft),
+        height: Math.max(0, wBottom - wTop)
+      }
+    };
+  }
+  return JSON.stringify({
+    found: true,
+    width: canvas.width,
+    height: canvas.height,
+    frameSrc: resumeFrame?.getAttribute('src') || '',
+    clip: {
+      x: Math.round(clipLeft * 100) / 100,
+      y: Math.round(clipTop * 100) / 100,
+      width: Math.round(clipWidth * 100) / 100,
+      height: Math.round(clipHeight * 100) / 100
+    },
+    scrollContainer: scrollInfo
+  });
+})()
+""".strip()
+
+
 def build_verified_recommend_detail_expression(binding_token: str | None = None) -> str:
     """Read the native detail identity or the root created by a verified card open."""
     expression = r"""
@@ -7319,8 +8488,99 @@ def build_dismiss_recommend_popup_cards_expression() -> str:
 
 
 def build_click_recommend_card_greet_expression(
-    escaped_candidate_id: str, card_index: int = 0, *, verify_only: bool = False
+    escaped_candidate_id: str,
+    card_index: int = 0,
+    *,
+    verify_only: bool = False,
+    locate_only: bool = False,
 ) -> str:
+    # 定位模式需要平滑滚动后异步等待布局稳定，其余模式保持同步返回
+    if locate_only:
+        return f"""
+(async () => {{
+  const candidateId = {escaped_candidate_id};
+  const cardIndex = {int(card_index)};
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const frame = document.querySelector('iframe[src*="/web/frame/recommend"]');
+  const doc = frame?.contentDocument || document;
+  const win = doc.defaultView || window;
+  const text = (el) => el ? String(el.innerText || el.textContent || '').trim() : '';
+  const isVisible = (el) => {{
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const style = el.ownerDocument.defaultView.getComputedStyle(el);
+    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+  }};
+  const isSimilarRecommendItem = (el) => {{
+    const item = el?.matches?.('li.card-item') ? el : el?.closest?.('li.card-item');
+    if (!item) return false;
+    const titleText = text(item.querySelector('div.title, .title'));
+    const raw = text(item);
+    const hasSimilarTitle = (titleText.includes('\u4e3a\u4f60\u63a8\u8350') && titleText.includes('\u76f8\u4f3c'))
+      || (raw.includes('\u4e3a\u4f60\u63a8\u8350') && raw.includes('\u76f8\u4f3c'));
+    return hasSimilarTitle && item.querySelectorAll('div.geek-card, .geek-card').length > 0;
+  }};
+  const isMainCandidateCard = (el) => text(el).length > 20 && !isSimilarRecommendItem(el);
+  const primaryCards = Array.from(doc.querySelectorAll('li.card-item')).filter((el) => isVisible(el) && isMainCandidateCard(el));
+  const cards = (primaryCards.length
+    ? primaryCards
+    : Array.from(doc.querySelectorAll('[data-geekid], [data-id], .candidate-card-wrap, .geek-card, .card-inner, li, [class*="card"]')).filter((el) => isVisible(el) && isMainCandidateCard(el))
+  );
+  {_recommend_card_identity_javascript()}
+  const matches = cards.filter((el) => candidateId && cardIdentity(el) === candidateId);
+  const result = (fields) => JSON.stringify({{candidateId, cardIndex, clicked: false, located: false, ...fields}});
+  if (matches.length !== 1) return result({{reason: 'candidate_id_not_unique_or_missing'}});
+  const target = matches[0];
+  const buttons = Array.from(target.querySelectorAll('button.btn-greet, .btn-greet, button, [role="button"]'))
+    .filter(isVisible);
+  const observed = buttons.map(text);
+  const success = {json.dumps(CONFIRMED_CONTACT_STATES)};
+  const status = observed.find((label) => success.includes(label)) || '';
+  const pending = buttons.filter((button) => text(button) === '打招呼');
+  if (status) return result({{status, reason: 'already_contacted'}});
+  if (pending.length !== 1 || pending[0].disabled || pending[0].getAttribute('aria-disabled') === 'true') {{
+    return result({{reason: 'card_greet_button_not_found'}});
+  }}
+  const btn = pending[0];
+  const viewWidth = win.innerWidth || doc.documentElement?.clientWidth || 0;
+  const viewHeight = win.innerHeight || doc.documentElement?.clientHeight || 0;
+  const inViewport = (r) => r.width > 0 && r.height > 0
+    && r.top >= 4 && r.left >= 4
+    && (!viewHeight || r.bottom <= viewHeight - 4)
+    && (!viewWidth || r.right <= viewWidth - 4);
+  if (!inViewport(btn.getBoundingClientRect()) && typeof target.scrollIntoView === 'function') {{
+    target.scrollIntoView({{ behavior: 'smooth', block: 'center', inline: 'nearest' }});
+    await sleep(320);
+  }}
+  const rect = btn.getBoundingClientRect();
+  if (!inViewport(rect)) {{
+    return result({{reason: 'card_greet_button_out_of_viewport'}});
+  }}
+  const centerX = rect.left + rect.width / 2;
+  const centerY = rect.top + rect.height / 2;
+  if (typeof doc.elementFromPoint === 'function') {{
+    const hit = doc.elementFromPoint(centerX, centerY);
+    const sameTarget = Boolean(hit && (hit === btn || btn.contains?.(hit) || hit.contains?.(btn)));
+    if (!sameTarget) {{
+      return result({{reason: 'card_greet_button_occluded'}});
+    }}
+  }}
+  const frameRect = frame ? frame.getBoundingClientRect() : {{ left: 0, top: 0 }};
+  return result({{
+    located: true,
+    method: 'card_cdp_locate',
+    button: {{
+      x: frameRect.left + centerX,
+      y: frameRect.top + centerY,
+      left: frameRect.left + rect.left,
+      top: frameRect.top + rect.top,
+      width: rect.width,
+      height: rect.height
+    }}
+  }});
+}})()
+""".strip()
+
     return f"""
 (() => {{
   const candidateId = {escaped_candidate_id};

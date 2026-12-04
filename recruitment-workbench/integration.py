@@ -7,13 +7,20 @@ from functools import partial
 import json
 import os
 import re
+# 导入系统平台信息，用于区分 macOS 与 Windows 的 Chrome 路径
+import sys
 from pathlib import Path
 from threading import RLock, Thread
 import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from boss_agent.chrome_debug import ChromeDebugClient, launch_chrome
+from boss_agent.chrome_debug import (
+    BOSS_JOB_STATE_PRIORITY,
+    ChromeDebugClient,
+    launch_chrome,
+    match_recommend_job_to_management,
+)
 from boss_agent.cli import _reply_unread_with_knowledge, _request_resume_new_greetings, _summarize_pending_questions
 from boss_agent.drafting import draft_reply
 from urllib.error import HTTPError
@@ -32,8 +39,10 @@ from boss_agent.task_planner import plan_recruitment_task
 from boss_agent.resume_agent import _request_json_completion
 from boss_agent.scoring import score_conversation
 from boss_agent.task_parser import parse_recruitment_task
-from boss_agent.task_schema import Criterion, iter_criteria
+# 导入筛选任务与条件模型
+from boss_agent.task_schema import Criterion, RecruitmentTask, iter_criteria
 from boss_agent.task_snapshot import TaskSnapshots, digest
+from jd_importer import parse_jd_with_llm
 from matrix_weights import apply_matrix_weights
 from reviews import ReviewStore
 
@@ -77,6 +86,8 @@ class Workbench:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.lock = RLock()
         self.browser_launch_lock = RLock()
+        # 序列化 BOSS 职位管理 JD 抓取，避免并发请求互相干扰标签页
+        self.job_sync_lock = RLock()
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.file = directory / "state.json"
         self.snapshots = TaskSnapshots(directory / "task-snapshots.sqlite3")
@@ -84,6 +95,8 @@ class Workbench:
         self.state = (json.loads(self.file.read_text(encoding="utf-8")) if self.file.exists()
                       else {"jobs": [], "runs": [], "scheduler": False, "dispositions": {}})
         self.state.setdefault("job_policies", {})
+        # 初始化按岗位存储的核心要求与加分项缓存
+        self.state.setdefault("job_requirements", {})
         if "published_jobs" not in self.state:
             self.state["published_jobs"] = next(
                 (run.get("result", {}).get("job_names", []) for run in reversed(self.state["runs"])
@@ -126,6 +139,8 @@ class Workbench:
                              if not run.get("_snapshot_execution") or run["_snapshot_execution"]["owner"] == owner],
                     "scheduler": self.state["scheduler"], "dispositions": dict(self.state["dispositions"]),
                     "job_policies": dict(self.state["job_policies"]),
+                    # 返回按岗位缓存的核心要求与加分项，供招聘任务与新招呼页共享
+                    "job_requirements": {key: dict(value) for key, value in self.state["job_requirements"].items()},
                     "mode": "mock" if self.mock_dir else "live", "endpoint": self.endpoint,
                     "demo": self.demo, "example_request": DEMO_REQUEST if self.demo else None,
                     "configured_parser": ("ai" if not self.demo and os.environ.get("BOSS_TASK_AI_ENABLED", "").lower().strip()
@@ -163,6 +178,143 @@ class Workbench:
     def job_policy(self, job_id):
         with self.lock:
             return dict(self.state["job_policies"].get(str(job_id or ""), {}))
+
+    def resolve_job_name(self, payload):
+        """从入参的 job_id 或 job 字段解析统一的 BOSS 岗位展示名。"""
+        # 校验请求体为字典对象
+        if not isinstance(payload, dict):
+            raise ValueError("岗位要求请求格式无效")
+        # 优先根据任务快照中的 job_id 反查岗位名称
+        job_id = str(payload.get("job_id") or "").strip()
+        if job_id:
+            record = self.snapshots.job(job_id)
+            return " ".join(str(record["job_name"]).split())
+        # 否则直接使用入参传入的岗位展示名
+        job_name = " ".join(str(payload.get("job") or "").split())
+        if not job_name:
+            raise ValueError("请先选择需要同步的 BOSS 岗位")
+        return job_name
+
+    def parse_boss_jd(self, jd_text: str) -> dict:
+        """调用岗位 JD 大模型解析器将 BOSS 职位描述拆解为核心要求与加分项。"""
+        # 复用现有 JD 导入模块的大模型拆解逻辑
+        return parse_jd_with_llm(jd_text)
+
+    @staticmethod
+    def _normalize_requirement_rows(items, fallback_text, *, include_must_pass: bool) -> list[dict]:
+        """将前端或大模型传入的核心要求/加分项统一规整为结构化列表。"""
+        # 优先解析结构化条目列表
+        rows: list[dict] = []
+        if isinstance(items, list):
+            for entry in items:
+                if not isinstance(entry, dict):
+                    continue
+                text = str(entry.get("text") or "").strip()
+                if not text:
+                    continue
+                weight = max(1, min(10, round(float(entry.get("weight", 5)))))
+                row = {"text": text, "weight": weight}
+                if include_must_pass:
+                    row["must_pass"] = entry.get("must_pass") is True
+                rows.append(row)
+        # 未提供结构化条目时按纯文本逐行拆分为默认权重条目
+        elif isinstance(fallback_text, str):
+            for line in fallback_text.splitlines():
+                text = line.strip()
+                if not text:
+                    continue
+                row = {"text": text, "weight": 5}
+                if include_must_pass:
+                    row["must_pass"] = False
+                rows.append(row)
+        return rows
+
+    def save_job_requirements(self, payload):
+        """按岗位持久化核心要求与加分项，支持招聘任务页与新招呼页双向同步。"""
+        # 解析统一岗位名称作为缓存键
+        job_name = self.resolve_job_name(payload)
+        # 规整核心要求与加分项列表
+        core_rows = self._normalize_requirement_rows(
+            payload.get("core_requirements"),
+            payload.get("criteria"),
+            include_must_pass=True,
+        )
+        bonus_rows = self._normalize_requirement_rows(
+            payload.get("bonus_items"),
+            payload.get("preferences"),
+            include_must_pass=False,
+        )
+        # 提取来源标识，默认记为手动编辑
+        source = str(payload.get("source") or "manual").strip() or "manual"
+        with self.lock:
+            # 若已有历史记录则保留其最近一次同步的 BOSS 原文 JD
+            previous = self.state["job_requirements"].get(job_name, {})
+            raw_jd = str(payload.get("raw_jd") if "raw_jd" in payload else previous.get("raw_jd", ""))
+            # 组装按岗位持久化的核心要求与加分项记录
+            entry = {
+                "core_requirements": core_rows,
+                "bonus_items": bonus_rows,
+                "criteria": "\n".join(row["text"] for row in core_rows),
+                "preferences": "\n".join(row["text"] for row in bonus_rows),
+                "raw_jd": raw_jd,
+                "source": source,
+                "updated_at": stamp(),
+            }
+            # 写入状态并原子持久化到 state.json
+            self.state["job_requirements"][job_name] = entry
+            self.persist()
+            return {"job": job_name, **dict(entry)}
+
+    def sync_job_requirements(self, payload):
+        """按岗位同步核心要求与加分项：优先命中缓存，缺失或强制刷新时抓取 BOSS JD 并 AI 拆解。"""
+        # 解析目标岗位展示名与强制刷新标记
+        job_name = self.resolve_job_name(payload)
+        force = payload.get("force") is True
+        # 非强制刷新时优先命中本地已持久化的岗位要求缓存
+        if not force:
+            with self.lock:
+                cached = self.state["job_requirements"].get(job_name)
+                if cached and (cached.get("core_requirements") or cached.get("bonus_items")):
+                    return {"job": job_name, "cached": True, **dict(cached)}
+
+        # 串行化 BOSS 职位管理页抓取，避免并发切岗互相干扰临时标签页
+        with self.job_sync_lock:
+            # 进入串行区后再次检查缓存，直接复用并发刚完成的拆解结果
+            if not force:
+                with self.lock:
+                    cached = self.state["job_requirements"].get(job_name)
+                    if cached and (cached.get("core_requirements") or cached.get("bonus_items")):
+                        return {"job": job_name, "cached": True, **dict(cached)}
+
+            # 从 BOSS 职位管理页抓取目标岗位的完整 JD 文本
+            detail = self.client().capture_job_management_detail(job_name)
+            if not detail.get("loaded"):
+                reason = str(detail.get("reason") or "")
+                if reason == "job_not_found":
+                    raise ValueError(f"未在 BOSS 职位管理中找到岗位「{job_name}」，请确认岗位状态后重试")
+                if reason == "description_empty":
+                    raise ValueError(f"岗位「{job_name}」在 BOSS 职位管理中暂无职位描述内容")
+                raise ValueError(f"读取 BOSS 岗位「{job_name}」JD 失败，请确认 Chrome 已连接并登录 BOSS")
+
+            # 调用大模型将 BOSS JD 文本拆解为核心要求与加分项
+            jd_text = str(detail["jdText"]).strip()
+            parsed = self.parse_boss_jd(jd_text)
+            core_rows = self._normalize_requirement_rows(parsed.get("core_requirements"), None, include_must_pass=True)
+            bonus_rows = self._normalize_requirement_rows(parsed.get("bonus_items"), None, include_must_pass=False)
+            # 将拆解结果写入岗位缓存并原子持久化
+            with self.lock:
+                entry = {
+                    "core_requirements": core_rows,
+                    "bonus_items": bonus_rows,
+                    "criteria": "\n".join(row["text"] for row in core_rows),
+                    "preferences": "\n".join(row["text"] for row in bonus_rows),
+                    "raw_jd": jd_text,
+                    "source": "boss_job_management",
+                    "updated_at": stamp(),
+                }
+                self.state["job_requirements"][job_name] = entry
+                self.persist()
+                return {"job": job_name, "cached": False, **dict(entry)}
 
     def summarize_knowledge_questions(self, conversation):
         def request(payload):
@@ -241,7 +393,10 @@ class Workbench:
             previous = next((job for job in self.state["jobs"] if job["id"] == key), None)
             if key and previous is None:
                 raise ValueError("岗位已不存在")
+            # 优先保留入参显式传入的岗位状态，否则沿用原记录状态或默认为开放中
+            job_state = str(payload.get("state") or (previous.get("state") if previous else "open")).strip() or "open"
             job = {"id": key or uuid4().hex[:12], "name": name, "request": request,
+                   "state": job_state,
                    "enabled": bool(payload.get("enabled")), "interval": interval,
                    "next_run": time.time() + interval * 60 if interval else None}
             if previous:
@@ -512,7 +667,8 @@ class Workbench:
                 if any(run["status"] in {"queued", "running"} for run in self.state["runs"]):
                     continue
                 for job in self.state["jobs"]:
-                    if job["enabled"] and job["request"] and job["next_run"] and job["next_run"] <= time.time():
+                    # 仅对 BOSS 状态为开放中且启用定时预览的岗位触发自动筛选
+                    if job.get("state", "open") == "open" and job["enabled"] and job["request"] and job["next_run"] and job["next_run"] <= time.time():
                         job["next_run"] = time.time() + job["interval"] * 60
                         matches = [record for record in self.snapshots.jobs() if record["job_name"] == job["name"]]
                         if len(matches) == 1:
@@ -577,9 +733,22 @@ class Workbench:
             return status
 
     def launch_browser(self, path):
-        chrome = next((candidate for base in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
-                       if (folder := os.environ.get(base))
-                       and (candidate := Path(folder) / "Google/Chrome/Application/chrome.exe").is_file()), None)
+        # 按当前操作系统组装本机谷歌 Chrome 可执行文件的候选路径列表
+        if sys.platform == "darwin":
+            # macOS 优先检查系统级与当前用户级 Applications 目录下的 Chrome
+            candidates = [
+                Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            ]
+        else:
+            # Windows 从标准安装环境变量目录拼装 chrome.exe 路径
+            candidates = [
+                Path(folder) / "Google/Chrome/Application/chrome.exe"
+                for base in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
+                if (folder := os.environ.get(base))
+            ]
+        # 选取首个实际存在的 Chrome 可执行文件
+        chrome = next((candidate for candidate in candidates if candidate.is_file()), None)
         if chrome is None:
             raise FileNotFoundError("Chrome")
         port = urlsplit(self.endpoint).port
@@ -700,33 +869,114 @@ class Workbench:
             overrides[key] = int(value)
         return overrides
 
+    @classmethod
+    def _reanchor_source(cls, condition, source):
+        # 组合条件递归将整行原文写回所有叶子节点，保证矩阵权重对齐与展示一致
+        if hasattr(condition, "conditions"):
+            return replace(
+                condition,
+                conditions=[cls._reanchor_source(child, source) for child in condition.conditions],
+            )
+        # 叶子条件直接绑定整行原文作为来源文本
+        return replace(condition, source=source)
+
+    @classmethod
+    def _parse_greeting_line(cls, line, *, is_bonus):
+        # 加分项使用空格分隔的优先前缀，避免冒号污染解析值且明确归属加分项
+        raw = f"优先考虑 {line}" if is_bonus else line
+        # 逐行执行本地规则解析，保留敏感词、岗位与冲突校验结果
+        parsed = parse_recruitment_task(raw)
+        # 提取除未识别条件外的真实歧义项（如岗位冲突或互斥范围）
+        real_ambiguous = [
+            item for item in parsed.ambiguous_fields
+            if not item.startswith("unresolved_condition:")
+        ]
+        # 判断当前行是否包含规则无法结构化的自然语言片段
+        has_unresolved = any(
+            item.startswith("unresolved_condition:")
+            for item in parsed.ambiguous_fields
+        )
+        # 命中敏感条件或真实阻断项时原样返回，交由后续校验统一拦截
+        if parsed.unsupported_conditions or real_ambiguous:
+            return parsed.hard_filters, parsed.soft_preferences, parsed.job, real_ambiguous, parsed.unsupported_conditions
+        if is_bonus:
+            # 加分项完整解析且未因逗号泄漏为硬性条件时保留结构化结果并回填整行原文
+            if not has_unresolved and not parsed.hard_filters and parsed.soft_preferences:
+                anchored = [cls._reanchor_source(item, line) for item in parsed.soft_preferences]
+                return [], anchored, parsed.job, [], []
+            # 含逗号或无法结构化的加分项整行转为语义核验条件，交由大模型判定
+            return [], [Criterion("job_related_preference", "verify", line, line)], parsed.job, [], []
+        # 核心行若仅含岗位或执行指令且无未识别条件，不额外生成筛选条件
+        if not has_unresolved and not parsed.hard_filters and not parsed.soft_preferences:
+            return [], [], parsed.job, [], []
+        # 核心行可被规则完整结构化时保留结构化条件并回填整行原文
+        if not has_unresolved and parsed.hard_filters:
+            anchored_hard = [cls._reanchor_source(item, line) for item in parsed.hard_filters]
+            anchored_soft = [cls._reanchor_source(item, line) for item in parsed.soft_preferences]
+            return anchored_hard, anchored_soft, parsed.job, [], []
+        # 规则无法结构化的自然语言核心要求整行转为语义核验条件，交由大模型依据简历原文判定
+        return [Criterion("job_related_requirement", "verify", line, line)], [], parsed.job, [], []
+
     def new_greeting_task(self, payload):
+        # 逐行切分并清洗核心要求文本
         core = [line.strip() for line in payload["criteria"].splitlines() if line.strip()]
+        # 逐行切分并清洗加分项文本
         bonus = [line.strip() for line in payload.get("preferences", "").splitlines() if line.strip()]
+        # 核心要求为空时直接拒绝执行
         if not core:
             raise ValueError("请至少填写一条核心要求")
-        raw = "\n".join([*core, *(f"优先考虑：{line}" for line in bonus)])
-        parsed = parse_task_with_metadata(raw, enabled=True, select=True)
-        if parsed.metadata["mode"] != "ai":
-            parsed = parse_task_with_metadata(raw, enabled=False)
-        task = parsed.task
+        # 初始化汇总后的硬性条件、加分条件、声明岗位及校验阻断列表
+        hard_filters, soft_preferences, declared_jobs, ambiguous_fields, unsupported_conditions = [], [], [], [], []
+        # 逐行解析核心要求，保持每条要求顺序与归属不串行
+        for line in core:
+            hard, soft, parsed_job, ambiguous, unsupported = self._parse_greeting_line(line, is_bonus=False)
+            hard_filters.extend(hard)
+            soft_preferences.extend(soft)
+            if parsed_job:
+                declared_jobs.append(parsed_job)
+            ambiguous_fields.extend(ambiguous)
+            unsupported_conditions.extend(unsupported)
+        # 逐行解析加分项，避免单条加分内的逗号导致后半句丢失优先标记
+        for line in bonus:
+            hard, soft, parsed_job, ambiguous, unsupported = self._parse_greeting_line(line, is_bonus=True)
+            hard_filters.extend(hard)
+            soft_preferences.extend(soft)
+            if parsed_job:
+                declared_jobs.append(parsed_job)
+            ambiguous_fields.extend(ambiguous)
+            unsupported_conditions.extend(unsupported)
+        # 读取本次新招呼工作流选定的目标岗位
         job = payload["job"]
-        if task.job and task.job != job:
+        # 校验要求文本中显式声明的岗位是否与所选岗位一致
+        if any(declared != job for declared in declared_jobs):
             raise ValueError("筛选要求中指定的岗位与所选岗位不一致")
+        # 查询岗位快照中与当前岗位同名的记录
         records = [record for record in self.snapshots.jobs() if record["job_name"] == job]
+        # 存在同名岗位时禁止猜测使用哪套岗位策略
         if len(records) > 1:
             raise ValueError("存在同名岗位，无法确认使用哪套判定规则")
+        # 读取岗位默认判定策略
         policy = self.job_policy(records[0]["job_id"]) if records else {}
+        # 提取岗位默认策略中的判定参数
         settings = {key: policy[key] for key in ("decision_mode", "min_core_percent", "min_bonus_count", "min_bonus_percent") if key in policy}
-        # 本页表单的判定规则优先于岗位默认规则
+        # 本页表单提交的判定规则优先覆盖岗位默认规则
         settings.update(self.greeting_policy_overrides(payload))
-        task = replace(self.absorb_unresolved(task, bonus), job=job, **settings)
+        # 组装新招呼筛选任务对象
+        task = RecruitmentTask(
+            job=job,
+            hard_filters=hard_filters,
+            soft_preferences=soft_preferences,
+            max_checks=None,
+            target_success_count=None,
+            action="screen",
+            ambiguous_fields=list(dict.fromkeys(ambiguous_fields)),
+            unsupported_conditions=list(dict.fromkeys(unsupported_conditions)),
+            **settings,
+        )
+        # 智能矩阵权重模式下按逐行权重与必选标记回写任务条件
         if task.decision_mode == "matrix":
-            # 智能矩阵权重：逐行权重与「必须满足」标记来自本页提交的表单
             task = apply_matrix_weights(task, payload.get("core_weights"), payload.get("bonus_weights"))
-        if task.reference_conditions:
-            pending = "、".join(task.reference_conditions)[:240]
-            raise ValueError(f"以下条件未能自动判定，请明确后再执行：{pending}")
+        # 缺少有效核心条件或命中敏感词/规则冲突等阻断项时拒绝执行
         if not task.hard_filters or plan_recruitment_task(task, preview_only=True)["blockers"]:
             raise ValueError("筛选要求还不能执行，请在招聘任务中检查并明确核心要求")
         return task
@@ -847,20 +1097,105 @@ class Workbench:
                                             state_path=self.directory / "contact-state.json",
                                             resume_model=self.recognize_resume if self.model_only else None)
         if action == "sync":
-            snapshot = client.capture_recommend_job_filter_options()
-            if not snapshot.get("mock") and not (snapshot.get("opened") and snapshot.get("options")):
-                raise ValueError("岗位下拉列表未成功读取。请打开 BOSS「推荐牛人」后重试。")
+            # 先读取 BOSS 职位管理页当前账号可见的全部岗位及真实状态
+            management = client.capture_job_management_list()
+            # 职位管理页未成功加载时直接报错终止同步
+            if not management.get("loaded"):
+                raise ValueError("职位管理列表未成功读取。请确认 BOSS 已登录后重试。")
+            # 提取职位管理页全部岗位记录
+            management_jobs = management.get("jobs", [])
+            # 筛选出状态为开放中的岗位作为可操作白名单
+            open_management_jobs = [item for item in management_jobs if item.get("state") == "open"]
+            # 建立状态优先级索引，同名岗位优先保留更活跃的状态
+            priority_rank = {state: idx for idx, state in enumerate(BOSS_JOB_STATE_PRIORITY)}
+            # 汇总本次 BOSS 可见的全部岗位名称与最新状态映射
+            boss_states: dict[str, str] = {}
+            for item in management_jobs:
+                # 归一化岗位展示名
+                display_name = " ".join(str(item.get("displayName") or item.get("title") or "").split())
+                # 跳过无效空名称
+                if not display_name:
+                    continue
+                # 读取该岗位对应的英文状态枚举值
+                item_state = str(item.get("state") or "unknown")
+                # 同名岗位按状态优先级保留更活跃的一条
+                previous_state = boss_states.get(display_name)
+                if previous_state is None or priority_rank.get(item_state, 99) < priority_rank.get(previous_state, 99):
+                    boss_states[display_name] = item_state
+
+            # 存放通过开放中白名单校验的推荐页可核验岗位记录
+            open_job_records: list[dict] = []
+            # 仅在存在开放中岗位时读取推荐牛人岗位下拉以获取可核验 jobId
+            if open_management_jobs:
+                snapshot = client.capture_recommend_job_filter_options(open_if_missing=True)
+                if not snapshot.get("mock") and not (snapshot.get("opened") and snapshot.get("options")):
+                    raise ValueError("岗位下拉列表未成功读取。请打开 BOSS「推荐牛人」后重试。")
+                for record in snapshot.get("jobRecords", []):
+                    # 将推荐页岗位选项与职位管理页记录进行匹配核验
+                    matched = match_recommend_job_to_management(record.get("text", ""), management_jobs)
+                    # 仅放行在职位管理页确认为开放中的岗位
+                    if matched is None or matched.get("state") != "open":
+                        continue
+                    open_job_records.append(record)
+                    # 归一化推荐页精确展示名并与职位管理页记录对齐，避免同一开放岗位重复入表
+                    rec_name = " ".join(str(record.get("text") or "").split())
+                    matched_display = " ".join(str(matched.get("displayName") or "").split())
+                    if rec_name and matched_display and matched_display != rec_name and boss_states.get(matched_display) == "open":
+                        boss_states.pop(matched_display, None)
+                    if rec_name:
+                        boss_states[rec_name] = "open"
+                # 若存在开放中岗位但推荐页未匹配到任何可核验记录则明确报错
+                if not open_job_records:
+                    raise ValueError("已读取到开放中岗位，但未能与 BOSS「推荐牛人」岗位列表核验匹配，请刷新后重试。")
+
             with self.lock:
-                records = self.snapshots.sync_jobs(snapshot.get("jobRecords", []), require_verified=True)
-                names = sorted({record["job_name"] for record in records})
-                existing = {job["name"] for job in self.state["jobs"]}
-                for name in names:
-                    if name not in existing:
-                        self.save_job({"name": name})
-                self.state["published_jobs"] = names
+                # 仅将开放中且可核验的岗位写入 SQLite 快照表供筛选预览与上下文校验
+                records = self.snapshots.sync_jobs(open_job_records, require_verified=bool(open_job_records))
+                # 汇总开放中可用岗位名称列表
+                open_names = sorted({record["job_name"] for record in records})
+                # 建立本地已有岗位按名称的索引
+                existing_by_name = {job["name"]: job for job in self.state["jobs"]}
+                # 统计本次同步的新增、状态更新与标删数量
+                added = 0
+                updated = 0
+                deleted = 0
+                # 先遍历本地已有岗位刷新最新状态，不在当前 BOSS 列表中的标为 delete
+                for job in self.state["jobs"]:
+                    if job["name"] in boss_states:
+                        new_state = boss_states[job["name"]]
+                        if job.get("state") != new_state:
+                            updated += 1
+                        job["state"] = new_state
+                    else:
+                        if job.get("state") != "delete":
+                            deleted += 1
+                        job["state"] = "delete"
+                # 再追加本次在 BOSS 新出现的全部岗位（包含非开放状态）
+                for name, job_state in sorted(boss_states.items()):
+                    if name not in existing_by_name:
+                        self.state["jobs"].append({
+                            "id": uuid4().hex[:12],
+                            "name": name,
+                            "request": "",
+                            "state": job_state,
+                            "enabled": False,
+                            "interval": 0,
+                            "next_run": None,
+                        })
+                        added += 1
+                # 可操作业务岗位列表仅保留开放中的岗位
+                self.state["published_jobs"] = open_names
+                # 原子持久化最新工作台状态
                 self.persist()
-            return {"source":"BOSS 推荐牛人岗位列表","job_names":names,
-                    "found":len(names),"added":sum(name not in existing for name in names)}
+            return {
+                "source": "BOSS 职位管理（开放中岗位）",
+                "job_names": open_names,
+                "found": len(open_names),
+                "total_boss_jobs": len(boss_states),
+                "added": added,
+                "updated": updated,
+                "deleted": deleted,
+            }
         if action in NEW_GREETING_ACTIONS:
             send = action == "new-greeting-reply"
             if send:
