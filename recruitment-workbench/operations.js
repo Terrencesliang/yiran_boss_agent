@@ -200,7 +200,7 @@ function bossJobStatePill(jobState) {
 }
 operationPages.jobs=()=>{
   const jobs=workspace.jobs
-    .filter(j=>(j.state || "open")!=="delete")
+    .filter(j=>(j.state || "open")==="open")
     .slice()
     .sort((a,b)=>(bossJobStateRank[a.state || "open"] ?? 9)-(bossJobStateRank[b.state || "open"] ?? 9));
   const job=workspace.edit||{name:"",request:"",enabled:false,interval:0};
