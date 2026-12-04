@@ -3,6 +3,8 @@
 set -euo pipefail
 
 # 定义默认参数与 Conda 环境名称
+ACTION="start"
+ACTION_SET=0
 DEMO=0
 NO_OPEN=0
 SETUP_ONLY=0
@@ -12,10 +14,16 @@ CONDA_ENV="${BOSS_CONDA_ENV:-YIRAN}"
 # 输出命令行参数使用说明
 usage() {
     cat <<'EOF'
-用法: ./start-workbench.sh [选项]
+用法:
+  ./start-workbench.sh [start] [选项]
+  ./start-workbench.sh stop [--demo] [--port <端口>]
+
+命令:
+  start           启动工作台（默认命令，可省略）
+  stop            停止工作台
 
 选项:
-  --demo          以离线演示模式启动（默认端口 8767）
+  --demo          选择离线演示模式（默认端口 8767）
   --no-open       启动后不自动打开浏览器
   --setup-only    仅检查并准备本机运行环境，不启动服务
   --port <端口>   指定监听端口（1-65535，默认连接模式 8766 / 演示模式 8767）
@@ -30,6 +38,17 @@ EOF
 # 解析命令行参数
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        start|stop)
+            # 记录显式指定的操作，并拦截重复子命令
+            if [[ "$ACTION_SET" -eq 1 ]]; then
+                echo "错误: 不能同时指定多个命令" >&2
+                usage >&2
+                exit 1
+            fi
+            ACTION="$1"
+            ACTION_SET=1
+            shift
+            ;;
         --demo)
             # 启用离线演示模式
             DEMO=1
@@ -68,6 +87,13 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# 停止命令只接受模式与端口选项，避免忽略无意义的启动参数
+if [[ "$ACTION" == "stop" && ( "$NO_OPEN" -eq 1 || "$SETUP_ONLY" -eq 1 ) ]]; then
+    echo "错误: stop 命令不支持 --no-open 或 --setup-only" >&2
+    usage >&2
+    exit 1
+fi
+
 # 未指定端口时按运行模式分配默认端口
 if [[ -z "$PORT" ]]; then
     if [[ "$DEMO" -eq 1 ]]; then
@@ -87,6 +113,75 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVER="$SCRIPT_DIR/recruitment-workbench/server.py"
 URL="http://127.0.0.1:$PORT"
+
+# 按模式选择运行时目录，启停命令共用同一 PID 文件
+if [[ "$DEMO" -eq 1 ]]; then
+    RUNTIME_DIR="$SCRIPT_DIR/recruitment-workbench/.demo-runtime"
+else
+    RUNTIME_DIR="$SCRIPT_DIR/recruitment-workbench/.runtime"
+fi
+PID_FILE="$RUNTIME_DIR/launcher-$PORT.pid"
+
+# 判断 PID 是否对应当前项目在目标端口上的工作台进程
+is_expected_workbench_process() {
+    local pid="$1"
+    local process_command
+    process_command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+    [[ -n "$process_command" ]] \
+        && [[ "$process_command" == *"$SERVER"* ]] \
+        && [[ " $process_command " == *" --port $PORT "* ]]
+}
+
+# 根据 PID 文件安全停止工作台，必要时在等待超时后强制退出
+stop_workbench() {
+    if [[ ! -f "$PID_FILE" ]]; then
+        echo "工作台未运行: $URL"
+        return 0
+    fi
+
+    local worker_pid
+    worker_pid="$(<"$PID_FILE")"
+    if ! [[ "$worker_pid" =~ ^[0-9]+$ ]]; then
+        rm -f "$PID_FILE"
+        echo "已清理无效 PID 文件: $PID_FILE"
+        return 0
+    fi
+
+    if ! kill -0 "$worker_pid" 2>/dev/null; then
+        rm -f "$PID_FILE"
+        echo "工作台已停止，已清理过期 PID 文件: $URL"
+        return 0
+    fi
+
+    if ! is_expected_workbench_process "$worker_pid"; then
+        rm -f "$PID_FILE"
+        echo "错误: PID $worker_pid 不是当前工作台进程，已清理 PID 文件且未终止该进程。" >&2
+        return 1
+    fi
+
+    echo "正在停止工作台: $URL (PID $worker_pid)"
+    kill "$worker_pid"
+
+    local deadline
+    deadline=$(( $(date +%s) + 5 ))
+    while kill -0 "$worker_pid" 2>/dev/null && (( $(date +%s) < deadline )); do
+        sleep 0.2
+    done
+
+    if kill -0 "$worker_pid" 2>/dev/null; then
+        echo "工作台未在 5 秒内退出，正在强制停止..."
+        kill -KILL "$worker_pid" 2>/dev/null || true
+    fi
+
+    rm -f "$PID_FILE"
+    echo "工作台已停止: $URL"
+}
+
+# 停止命令无需执行环境检查与依赖安装
+if [[ "$ACTION" == "stop" ]]; then
+    stop_workbench
+    exit $?
+fi
 
 # 将 Homebrew 常见目录补充到 PATH，避免非登录 Shell 找不到 brew 与 tesseract
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -361,12 +456,10 @@ if [[ "$SETUP_ONLY" -eq 1 ]]; then
     exit 0
 fi
 
-# 按模式选择运行时目录与启动参数
+# 按模式选择启动参数
 if [[ "$DEMO" -eq 1 ]]; then
-    RUNTIME_DIR="$SCRIPT_DIR/recruitment-workbench/.demo-runtime"
     MODE_FLAG="--demo"
 else
-    RUNTIME_DIR="$SCRIPT_DIR/recruitment-workbench/.runtime"
     MODE_FLAG="--model-only"
 fi
 
@@ -378,9 +471,9 @@ LOG_FILE="$RUNTIME_DIR/launcher-$PORT.stderr.log"
 (
     cd "$SCRIPT_DIR"
     nohup "$PYTHON" "$SERVER" --port "$PORT" "$MODE_FLAG" </dev/null >/dev/null 2>"$LOG_FILE" &
-    echo $! >"$RUNTIME_DIR/launcher-$PORT.pid"
+    echo $! >"$PID_FILE"
 )
-WORKER_PID="$(cat "$RUNTIME_DIR/launcher-$PORT.pid")"
+WORKER_PID="$(cat "$PID_FILE")"
 
 # 轮询等待服务端在 20 秒内启动完成
 DEADLINE=$(( $(date +%s) + 20 ))
