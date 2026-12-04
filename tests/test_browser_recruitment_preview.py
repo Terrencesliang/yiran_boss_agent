@@ -221,17 +221,28 @@ def test_live_preview_requires_explicit_opt_in(monkeypatch):
 def test_strict_open_does_not_use_coordinate_fallback(monkeypatch):
     client = ChromeDebugClient("http://127.0.0.1:9222")
     monkeypatch.setattr(client, "list_pages", lambda: [{"webSocketDebuggerUrl": "mock"}])
-
+    # 跳过真实等待，加速离线单测
+    monkeypatch.setattr("boss_agent.chrome_debug.time.sleep", lambda _: None)
+    # 模拟定位成功但弹窗未能打开的场景
     def simulate(_, expression, **kwargs):
         if "const strict" in expression:
             assert "const strict = true" in expression
             assert "matches.length === 1" in expression
             assert "actualId !==" in expression
-            return {"domClicked": True, "opened": True, "candidateId": "id", "point": {"x": 5, "y": 6}}
+            assert ".click()" not in expression
+            return {
+                "located": True,
+                "candidateId": "id",
+                "point": {"x": 120, "y": 180, "width": 80, "height": 40},
+            }
         return {"detailOpen": False}
     monkeypatch.setattr(client, "_evaluate_json", simulate)
+    # 校验改为走拟人点击且不会退回旧的 _dispatch_mouse_click 兜底
+    human_click = Mock(return_value={"x": 120.0, "y": 180.0})
+    monkeypatch.setattr(client, "_dispatch_human_mouse_click", human_click)
     monkeypatch.setattr(client, "_dispatch_mouse_click", Mock(side_effect=AssertionError("coordinate fallback")))
     assert client.open_recommend_candidate("id", strict_identity=True)["opened"] is False
+    human_click.assert_called_once_with("mock", 120.0, 180.0, width=80.0, height=40.0)
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="需要 Node 执行模拟 DOM")

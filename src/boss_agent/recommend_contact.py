@@ -5,11 +5,15 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+# 导入随机数与时间库，用于在关详情后和逐人发送之间插入拟人停顿
+import random
+import time
 from uuid import uuid4
 
 from boss_agent.candidate_adapter import adapt_recommend_candidate
 from boss_agent.chrome_debug import ChromeDebugClient
-from boss_agent.recommend_preview import load_preview_task
+# 复用推荐预览模块的真人候选人间停顿策略，保持全链路节奏一致
+from boss_agent.recommend_preview import _human_delay, load_preview_task
 from boss_agent.recommendation import prepare_recruitment_preview, rank_recruitment_preview
 from boss_agent.resume_model import with_recognized_resume, with_recognized_resume_for_task
 from boss_agent.task_schema import iter_criteria
@@ -82,6 +86,15 @@ def _close_detail(client, url_contains):
                 and not (result.get("after") or {}).get("detailOpen"))
 
 
+def _human_pause(client, low: float, high: float) -> None:
+    """在真实浏览器模式下插入随机短停顿，mock 模式保持 0 延迟。"""
+    # 模拟浏览器下直接跳过等待，不影响离线单测耗时
+    if client.mock_dir is not None:
+        return
+    # 在给定区间内随机等待，打破固定机械节奏
+    time.sleep(random.uniform(low, high))
+
+
 def _deliver(client, candidate_id, url_contains, state_path, state, key):
     row = {"candidate_id": candidate_id, "greeted": False}
     record = {"status": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}
@@ -135,6 +148,8 @@ def greet_current_candidate(client, candidate_id, job, job_id, url_contains, *, 
             return {**row, "reason": "page_challenge_detected"}, "page_challenge_detected"
         if not _close_detail(client, url_contains):
             return {**row, "reason": "detail_cleanup_unverified"}, "detail_cleanup_unverified"
+        # 关闭简历详情后模拟真人回到列表寻找按钮的自然停顿，避免 0 延迟直接点击
+        _human_pause(client, 1.2, 2.6)
         if not client.verify_recommend_job_context(job, job_id, url_contains):
             return {**row, "reason": "job_context_changed"}, "job_context_changed"
         current = [card for card in client.capture_recommend_candidates(max_count=1500, url_contains=url_contains)["candidates"]
@@ -192,7 +207,7 @@ def run_recruitment_contacts(
 
             if not context_ok():
                 raise ValueError("job_context_changed")
-            for candidate_id in candidate_ids:
+            for index, candidate_id in enumerate(candidate_ids):
                 key = json.dumps([job_id or task.job, candidate_id], ensure_ascii=False)
                 previous = state["contacts"].get(key, {})
                 row = {"candidate_id": candidate_id, "greeted": False}
@@ -240,6 +255,8 @@ def run_recruitment_contacts(
                 if not _close_detail(client, url_contains):
                     result["stop_reason"] = "detail_cleanup_unverified"
                     break
+                # 复验关闭详情后插入自然停顿，再点击列表卡片打招呼
+                _human_pause(client, 1.2, 2.6)
                 if not client.verify_recommend_job_context(task.job, job_id, url_contains):
                     result["stop_reason"] = "job_context_changed"
                     break
@@ -250,6 +267,11 @@ def run_recruitment_contacts(
                 result["results"].append(row)
                 if result["stop_reason"]:
                     break
+                # 批量发送仍有后续候选人时，按真人节奏停顿后再处理下一位
+                if index + 1 < len(candidate_ids):
+                    wait = _human_delay(client)
+                    if wait:
+                        time.sleep(wait)
             if not _close_detail(client, url_contains) and result["stop_reason"] is None:
                 result["stop_reason"] = "detail_cleanup_unverified"
         finally:
