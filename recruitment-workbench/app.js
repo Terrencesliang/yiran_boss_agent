@@ -671,7 +671,7 @@ document.addEventListener("click", event=>{
     scheduleTaskParse(true);
     (state.job?($("#core-lines") || $("#request")):$("#job"))?.focus();
   }
-  if(Object.hasOwn(button.dataset,"openJdImport")) {openJdImportDialog();return;}
+  if(Object.hasOwn(button.dataset,"openJdImport")) {openJdImportDialog(button.dataset.openJdImport || "tasks");return;}
   if(typeof handleEditorClick==="function")handleEditorClick(button.dataset);
 });
 $("#close-detail").addEventListener("click",()=>$("#detail").close());
@@ -939,8 +939,8 @@ content.addEventListener("submit",event=>{
   event.preventDefault();
   parseTask();
 });
-// 统一导入弹窗的本地交互状态（当前 Tab 与已选文件）
-const jdDialogState = {tab:"text", file:null};
+// 统一导入弹窗的本地交互状态（当前 Tab、已选文件与回填目标页面）
+const jdDialogState = {tab:"text", file:null, target:"tasks"};
 
 // 判断当前表单是否已填写筛选条件，用于决定导入前是否弹出覆盖确认
 function hasExistingCriteria() {
@@ -1000,10 +1000,11 @@ function setJdDialogBusy(busy) {
   if(cancelBtn)cancelBtn.disabled=busy;
   if(closeBtn)closeBtn.disabled=busy;
 }
-// 打开统一岗位 JD 导入弹窗
-function openJdImportDialog() {
+// 打开统一岗位 JD 导入弹窗（支持招聘任务页与新招呼自动回复页复用）
+function openJdImportDialog(target="tasks") {
   const dialog=$("#jd-import-dialog");
   if(!dialog || state.jdImporting)return;
+  jdDialogState.target=target==="chat"?"chat":"tasks";
   setJdDialogStatus("",false);
   setJdDialogBusy(false);
   switchJdImportTab(jdDialogState.tab);
@@ -1014,6 +1015,7 @@ function openJdImportDialog() {
 async function submitJdImport() {
   if(state.jdImporting)return;
   const dialog=$("#jd-import-dialog");
+  const isChatTarget=jdDialogState.target==="chat" && typeof applyGreetingJdImport==="function";
   let requestBody=null;
   let sourceLabel="";
   if(jdDialogState.tab==="text") {
@@ -1038,7 +1040,10 @@ async function submitJdImport() {
     sourceLabel=file.name;
     requestBody={filename:file.name,content_base64:await readFileAsBase64(file)};
   }
-  if(hasExistingCriteria() && typeof confirmAction==="function") {
+  const existing=isChatTarget && typeof hasGreetingExistingCriteria==="function"
+    ?hasGreetingExistingCriteria()
+    :hasExistingCriteria();
+  if(existing && typeof confirmAction==="function") {
     dialog?.close();
     const ok=await confirmAction("当前已填写筛选条件，导入新 JD 将覆盖现有核心要求与加分项，是否继续？","继续覆盖");
     if(!ok) {
@@ -1048,8 +1053,13 @@ async function submitJdImport() {
     if(dialog && !dialog.open)dialog.showModal();
   }
   state.jdImporting=true;
-  state.jdImportNote="";
-  state.jdImportError=false;
+  if(isChatTarget) {
+    workspace.greetingJdImportNote="";
+    workspace.greetingJdImportError=false;
+  } else {
+    state.jdImportNote="";
+    state.jdImportError=false;
+  }
   setJdDialogBusy(true);
   setJdDialogStatus("正在调用大模型拆解核心要求与加分项，请稍候…",false);
   try {
@@ -1060,22 +1070,26 @@ async function submitJdImport() {
     });
     const coreList=Array.isArray(data.core_requirements)?data.core_requirements:[];
     const bonusList=Array.isArray(data.bonus_items)?data.bonus_items:[];
-    state.matrixCore=coreList.length
-      ?coreList.map(item=>({text:String(item.text || "").trim(),must_pass:item.must_pass===true,weight:Number(item.weight) || 1}))
-      :[{text:"",must_pass:false,weight:5}];
-    state.matrixBonus=bonusList.length
-      ?bonusList.map(item=>({text:String(item.text || "").trim(),weight:Number(item.weight) || 1}))
-      :[{text:"",weight:5}];
-    state.request="";
-    syncMatrixToLines();
-    const mustCount=coreList.filter(item=>item.must_pass===true).length;
-    const mustNote=mustCount>0?"（含 "+mustCount+" 条硬性必选，可按需调整）":"（默认非必须满足，可按需勾选）";
-    state.jdImportNote="已从「"+sourceLabel+"」解析出 "+coreList.length+" 条核心要求、"+bonusList.length+" 条加分项"+mustNote;
-    state.jdImportError=false;
+    if(isChatTarget) {
+      applyGreetingJdImport(coreList,bonusList,sourceLabel);
+    } else {
+      state.matrixCore=coreList.length
+        ?coreList.map(item=>({text:String(item.text || "").trim(),must_pass:item.must_pass===true,weight:Number(item.weight) || 1}))
+        :[{text:"",must_pass:false,weight:5}];
+      state.matrixBonus=bonusList.length
+        ?bonusList.map(item=>({text:String(item.text || "").trim(),weight:Number(item.weight) || 1}))
+        :[{text:"",weight:5}];
+      state.request="";
+      syncMatrixToLines();
+      const mustCount=coreList.filter(item=>item.must_pass===true).length;
+      const mustNote=mustCount>0?"（含 "+mustCount+" 条硬性必选，可按需调整）":"（默认非必须满足，可按需勾选）";
+      state.jdImportNote="已从「"+sourceLabel+"」解析出 "+coreList.length+" 条核心要求、"+bonusList.length+" 条加分项"+mustNote;
+      state.jdImportError=false;
+    }
     if($("#jd-paste-text"))$("#jd-paste-text").value="";
     setJdSelectedFile(null);
     dialog?.close();
-    scheduleTaskParse(true);
+    if(!isChatTarget)scheduleTaskParse(true);
   } catch(error) {
     setJdDialogStatus(error.message || "岗位 JD 解析失败",true);
   } finally {
