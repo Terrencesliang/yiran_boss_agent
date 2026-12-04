@@ -39,7 +39,8 @@ from boss_agent.task_planner import plan_recruitment_task
 from boss_agent.resume_agent import _request_json_completion
 from boss_agent.scoring import score_conversation
 from boss_agent.task_parser import parse_recruitment_task
-from boss_agent.task_schema import Criterion, iter_criteria
+# 导入筛选任务与条件模型
+from boss_agent.task_schema import Criterion, RecruitmentTask, iter_criteria
 from boss_agent.task_snapshot import TaskSnapshots, digest
 from jd_importer import parse_jd_with_llm
 from matrix_weights import apply_matrix_weights
@@ -868,33 +869,114 @@ class Workbench:
             overrides[key] = int(value)
         return overrides
 
+    @classmethod
+    def _reanchor_source(cls, condition, source):
+        # 组合条件递归将整行原文写回所有叶子节点，保证矩阵权重对齐与展示一致
+        if hasattr(condition, "conditions"):
+            return replace(
+                condition,
+                conditions=[cls._reanchor_source(child, source) for child in condition.conditions],
+            )
+        # 叶子条件直接绑定整行原文作为来源文本
+        return replace(condition, source=source)
+
+    @classmethod
+    def _parse_greeting_line(cls, line, *, is_bonus):
+        # 加分项使用空格分隔的优先前缀，避免冒号污染解析值且明确归属加分项
+        raw = f"优先考虑 {line}" if is_bonus else line
+        # 逐行执行本地规则解析，保留敏感词、岗位与冲突校验结果
+        parsed = parse_recruitment_task(raw)
+        # 提取除未识别条件外的真实歧义项（如岗位冲突或互斥范围）
+        real_ambiguous = [
+            item for item in parsed.ambiguous_fields
+            if not item.startswith("unresolved_condition:")
+        ]
+        # 判断当前行是否包含规则无法结构化的自然语言片段
+        has_unresolved = any(
+            item.startswith("unresolved_condition:")
+            for item in parsed.ambiguous_fields
+        )
+        # 命中敏感条件或真实阻断项时原样返回，交由后续校验统一拦截
+        if parsed.unsupported_conditions or real_ambiguous:
+            return parsed.hard_filters, parsed.soft_preferences, parsed.job, real_ambiguous, parsed.unsupported_conditions
+        if is_bonus:
+            # 加分项完整解析且未因逗号泄漏为硬性条件时保留结构化结果并回填整行原文
+            if not has_unresolved and not parsed.hard_filters and parsed.soft_preferences:
+                anchored = [cls._reanchor_source(item, line) for item in parsed.soft_preferences]
+                return [], anchored, parsed.job, [], []
+            # 含逗号或无法结构化的加分项整行转为语义核验条件，交由大模型判定
+            return [], [Criterion("job_related_preference", "verify", line, line)], parsed.job, [], []
+        # 核心行若仅含岗位或执行指令且无未识别条件，不额外生成筛选条件
+        if not has_unresolved and not parsed.hard_filters and not parsed.soft_preferences:
+            return [], [], parsed.job, [], []
+        # 核心行可被规则完整结构化时保留结构化条件并回填整行原文
+        if not has_unresolved and parsed.hard_filters:
+            anchored_hard = [cls._reanchor_source(item, line) for item in parsed.hard_filters]
+            anchored_soft = [cls._reanchor_source(item, line) for item in parsed.soft_preferences]
+            return anchored_hard, anchored_soft, parsed.job, [], []
+        # 规则无法结构化的自然语言核心要求整行转为语义核验条件，交由大模型依据简历原文判定
+        return [Criterion("job_related_requirement", "verify", line, line)], [], parsed.job, [], []
+
     def new_greeting_task(self, payload):
+        # 逐行切分并清洗核心要求文本
         core = [line.strip() for line in payload["criteria"].splitlines() if line.strip()]
+        # 逐行切分并清洗加分项文本
         bonus = [line.strip() for line in payload.get("preferences", "").splitlines() if line.strip()]
+        # 核心要求为空时直接拒绝执行
         if not core:
             raise ValueError("请至少填写一条核心要求")
-        raw = "\n".join([*core, *(f"优先考虑：{line}" for line in bonus)])
-        parsed = parse_task_with_metadata(raw, enabled=True, select=True)
-        if parsed.metadata["mode"] != "ai":
-            parsed = parse_task_with_metadata(raw, enabled=False)
-        task = parsed.task
+        # 初始化汇总后的硬性条件、加分条件、声明岗位及校验阻断列表
+        hard_filters, soft_preferences, declared_jobs, ambiguous_fields, unsupported_conditions = [], [], [], [], []
+        # 逐行解析核心要求，保持每条要求顺序与归属不串行
+        for line in core:
+            hard, soft, parsed_job, ambiguous, unsupported = self._parse_greeting_line(line, is_bonus=False)
+            hard_filters.extend(hard)
+            soft_preferences.extend(soft)
+            if parsed_job:
+                declared_jobs.append(parsed_job)
+            ambiguous_fields.extend(ambiguous)
+            unsupported_conditions.extend(unsupported)
+        # 逐行解析加分项，避免单条加分内的逗号导致后半句丢失优先标记
+        for line in bonus:
+            hard, soft, parsed_job, ambiguous, unsupported = self._parse_greeting_line(line, is_bonus=True)
+            hard_filters.extend(hard)
+            soft_preferences.extend(soft)
+            if parsed_job:
+                declared_jobs.append(parsed_job)
+            ambiguous_fields.extend(ambiguous)
+            unsupported_conditions.extend(unsupported)
+        # 读取本次新招呼工作流选定的目标岗位
         job = payload["job"]
-        if task.job and task.job != job:
+        # 校验要求文本中显式声明的岗位是否与所选岗位一致
+        if any(declared != job for declared in declared_jobs):
             raise ValueError("筛选要求中指定的岗位与所选岗位不一致")
+        # 查询岗位快照中与当前岗位同名的记录
         records = [record for record in self.snapshots.jobs() if record["job_name"] == job]
+        # 存在同名岗位时禁止猜测使用哪套岗位策略
         if len(records) > 1:
             raise ValueError("存在同名岗位，无法确认使用哪套判定规则")
+        # 读取岗位默认判定策略
         policy = self.job_policy(records[0]["job_id"]) if records else {}
+        # 提取岗位默认策略中的判定参数
         settings = {key: policy[key] for key in ("decision_mode", "min_core_percent", "min_bonus_count", "min_bonus_percent") if key in policy}
-        # 本页表单的判定规则优先于岗位默认规则
+        # 本页表单提交的判定规则优先覆盖岗位默认规则
         settings.update(self.greeting_policy_overrides(payload))
-        task = replace(self.absorb_unresolved(task, bonus), job=job, **settings)
+        # 组装新招呼筛选任务对象
+        task = RecruitmentTask(
+            job=job,
+            hard_filters=hard_filters,
+            soft_preferences=soft_preferences,
+            max_checks=None,
+            target_success_count=None,
+            action="screen",
+            ambiguous_fields=list(dict.fromkeys(ambiguous_fields)),
+            unsupported_conditions=list(dict.fromkeys(unsupported_conditions)),
+            **settings,
+        )
+        # 智能矩阵权重模式下按逐行权重与必选标记回写任务条件
         if task.decision_mode == "matrix":
-            # 智能矩阵权重：逐行权重与「必须满足」标记来自本页提交的表单
             task = apply_matrix_weights(task, payload.get("core_weights"), payload.get("bonus_weights"))
-        if task.reference_conditions:
-            pending = "、".join(task.reference_conditions)[:240]
-            raise ValueError(f"以下条件未能自动判定，请明确后再执行：{pending}")
+        # 缺少有效核心条件或命中敏感词/规则冲突等阻断项时拒绝执行
         if not task.hard_filters or plan_recruitment_task(task, preview_only=True)["blockers"]:
             raise ValueError("筛选要求还不能执行，请在招聘任务中检查并明确核心要求")
         return task
