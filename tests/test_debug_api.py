@@ -2572,3 +2572,125 @@ def test_capture_recommend_canvas_ocr_scrolled_keeps_successful_segments(monkeyp
     assert result["successfulSegmentCount"] == 2
     assert "0\u6bb5\u5929\u732b\u8fd0\u8425" in result["text"]
     assert "1000\u6bb5\u5929\u732b\u8fd0\u8425" in result["text"]
+
+
+def test_normalize_boss_job_state_and_display_name() -> None:
+    """验证 BOSS 岗位中文状态映射、展示名拼接及推荐页匹配逻辑。"""
+    # 导入本次新增的 BOSS 岗位状态归一化与匹配函数
+    from boss_agent.chrome_debug import (
+        format_boss_job_display_name,
+        match_recommend_job_to_management,
+        normalize_boss_job_state,
+    )
+
+    # 校验常见中文状态与样式类名的英文枚举映射
+    assert normalize_boss_job_state("开放中", "status-box status-opening") == "open"
+    assert normalize_boss_job_state("待开放", "status-box status-wait-open") == "pending"
+    assert normalize_boss_job_state("审核中", "") == "reviewing"
+    assert normalize_boss_job_state("审核未通过", "") == "rejected"
+    assert normalize_boss_job_state("已关闭", "") == "closed"
+    assert normalize_boss_job_state("已失效", "status-box status-invalid") == "expired"
+    # 校验多薪后缀清洗后的展示名拼接结果
+    assert format_boss_job_display_name("客服专员", "深圳", "5-10K·13薪") == "客服专员 _ 深圳 5-10K"
+    assert format_boss_job_display_name("商务经理", "深圳", "20-25K") == "商务经理 _ 深圳 20-25K"
+    # 校验推荐牛人下拉文本与职位管理列表的精确匹配
+    management_jobs = [
+        {"title": "客服专员", "city": "深圳", "displayName": "客服专员 _ 深圳 5-10K", "state": "open"},
+        {"title": "初级AI客服专员", "city": "深圳", "displayName": "初级AI客服专员 _ 深圳 6-10K", "state": "pending"},
+    ]
+    matched_open = match_recommend_job_to_management("客服专员 _ 深圳 5-10K", management_jobs)
+    assert matched_open is not None and matched_open["state"] == "open"
+    matched_pending = match_recommend_job_to_management("初级AI客服专员 _ 深圳 6-10K", management_jobs)
+    assert matched_pending is not None and matched_pending["state"] == "pending"
+
+
+def test_workbench_sync_filters_open_jobs_and_tracks_all_states(tmp_path) -> None:
+    """验证工作台同步仅放行开放中岗位到业务列表，同时全量更新 state['jobs'] 的状态与标删。"""
+    # 引入 sys 与 Path 动态加载工作台模块
+    import sys
+    from pathlib import Path
+
+    # 计算仓库根目录与工作台目录路径
+    repo_root = Path(__file__).resolve().parents[1]
+    workbench_dir = repo_root / "recruitment-workbench"
+    # 将工作台目录加入模块搜索路径
+    if str(workbench_dir) not in sys.path:
+        sys.path.insert(0, str(workbench_dir))
+    # 导入工作台核心类
+    from integration import Workbench
+
+    # 构造带本地初始旧账号岗位的工作台实例
+    wb = Workbench(tmp_path / "runtime", repo_root, "http://127.0.0.1:9445")
+    wb.save_job({"name": "商务bd _ 杭州 12-17K", "request": "旧账号要求", "enabled": True, "interval": 30})
+    wb.save_job({"name": "客服专员 _ 深圳 5-10K", "request": "保留本地要求", "enabled": False, "interval": 0})
+
+    # 定义第一轮模拟 BOSS 客户端（含开放中、待开放、已失效，推荐页混入一个待开放岗位检验过滤）
+    class StubClientRound1:
+        def capture_job_management_list(self):
+            return {
+                "loaded": True,
+                "activeTab": "全部",
+                "jobs": [
+                    {"title": "客服专员", "city": "深圳", "displayName": "客服专员 _ 深圳 5-10K", "state": "open"},
+                    {"title": "电商人事AI助理", "city": "深圳", "displayName": "电商人事AI助理 _ 深圳 5-7K", "state": "open"},
+                    {"title": "初级AI客服专员", "city": "深圳", "displayName": "初级AI客服专员 _ 深圳 6-10K", "state": "pending"},
+                    {"title": "商务经理", "city": "深圳", "displayName": "商务经理 _ 深圳 20-25K", "state": "expired"},
+                ],
+                "total": 4,
+            }
+
+        def capture_recommend_job_filter_options(self, *, open_if_missing=False):
+            return {
+                "selected": "客服专员 _ 深圳 5-10K",
+                "opened": True,
+                "options": ["客服专员 _ 深圳 5-10K", "电商人事AI助理 _ 深圳 5-7K", "初级AI客服专员 _ 深圳 6-10K"],
+                "jobRecords": [
+                    {"text": "客服专员 _ 深圳 5-10K", "jobId": "job-open-1"},
+                    {"text": "电商人事AI助理 _ 深圳 5-7K", "jobId": "job-open-2"},
+                    {"text": "初级AI客服专员 _ 深圳 6-10K", "jobId": "job-pending-3"},
+                ],
+            }
+
+    # 替换工作台客户端并执行第一轮同步
+    wb.client = lambda: StubClientRound1()
+    res1 = wb.operation("run-sync-1", "sync", {})
+
+    # 校验业务可用列表与快照表只保留开放中岗位
+    assert res1["job_names"] == ["客服专员 _ 深圳 5-10K", "电商人事AI助理 _ 深圳 5-7K"]
+    assert wb.state["published_jobs"] == ["客服专员 _ 深圳 5-10K", "电商人事AI助理 _ 深圳 5-7K"]
+    assert sorted(row["job_name"] for row in wb.snapshots.jobs()) == ["客服专员 _ 深圳 5-10K", "电商人事AI助理 _ 深圳 5-7K"]
+
+    # 校验 state['jobs'] 保留旧岗位并标为 delete，同时全量记录新岗位及对应 state
+    by_name = {job["name"]: job for job in wb.state["jobs"]}
+    assert by_name["商务bd _ 杭州 12-17K"]["state"] == "delete"
+    assert by_name["商务bd _ 杭州 12-17K"]["request"] == "旧账号要求"
+    assert by_name["客服专员 _ 深圳 5-10K"]["state"] == "open"
+    assert by_name["客服专员 _ 深圳 5-10K"]["request"] == "保留本地要求"
+    assert by_name["电商人事AI助理 _ 深圳 5-7K"]["state"] == "open"
+    assert by_name["初级AI客服专员 _ 深圳 6-10K"]["state"] == "pending"
+    assert by_name["商务经理 _ 深圳 20-25K"]["state"] == "expired"
+
+    # 定义第二轮模拟客户端：模拟所有开放岗位均已关闭（0 个开放岗位）
+    class StubClientRound2:
+        def capture_job_management_list(self):
+            return {
+                "loaded": True,
+                "activeTab": "全部",
+                "jobs": [
+                    {"title": "客服专员", "city": "深圳", "displayName": "客服专员 _ 深圳 5-10K", "state": "closed"},
+                    {"title": "电商人事AI助理", "city": "深圳", "displayName": "电商人事AI助理 _ 深圳 5-7K", "state": "rejected"},
+                ],
+                "total": 2,
+            }
+
+    # 执行第二轮同步并校验状态翻转与开放列表清空
+    wb.client = lambda: StubClientRound2()
+    res2 = wb.operation("run-sync-2", "sync", {})
+    assert res2["job_names"] == []
+    assert wb.state["published_jobs"] == []
+    assert wb.snapshots.jobs() == []
+    by_name_2 = {job["name"]: job for job in wb.state["jobs"]}
+    assert by_name_2["客服专员 _ 深圳 5-10K"]["state"] == "closed"
+    assert by_name_2["电商人事AI助理 _ 深圳 5-7K"]["state"] == "rejected"
+    assert by_name_2["初级AI客服专员 _ 深圳 6-10K"]["state"] == "delete"
+

@@ -18,6 +18,103 @@ from websocket import create_connection
 from boss_agent.contact_policy import CONFIRMED_CONTACT_STATES, blocked_contact
 from boss_agent.job_agent import analyze_job_for_communication
 
+# 定义 BOSS 岗位状态优先级，用于在同名岗位去重时优先保留更活跃的状态
+BOSS_JOB_STATE_PRIORITY = (
+    "open",
+    "reviewing",
+    "pending",
+    "rejected",
+    "closed",
+    "expired",
+    "unknown",
+    "delete",
+)
+
+
+def normalize_boss_job_state(status_text: str, status_class: str = "") -> str:
+    """将 BOSS 职位管理页的中文状态文案或样式类名归一化为英文枚举值。"""
+    # 清洗状态文案中的多余空白字符
+    text = " ".join(str(status_text or "").split())
+    # 清洗样式类名字符串
+    css_class = str(status_class or "")
+    # 匹配开放中状态
+    if "开放中" in text or "status-opening" in css_class:
+        return "open"
+    # 匹配审核未通过状态，需置于审核中之前避免误匹配
+    if "审核未通过" in text or "未通过" in text or "status-reject" in css_class:
+        return "rejected"
+    # 匹配审核中状态
+    if "审核中" in text or "status-audit" in css_class or "status-review" in css_class:
+        return "reviewing"
+    # 匹配待开放状态
+    if "待开放" in text or "status-wait-open" in css_class:
+        return "pending"
+    # 匹配已关闭状态
+    if "已关闭" in text or "status-close" in css_class:
+        return "closed"
+    # 匹配已失效状态
+    if "已失效" in text or "status-invalid" in css_class:
+        return "expired"
+    # 未匹配到已知状态时返回 unknown
+    return "unknown"
+
+
+def format_boss_job_display_name(title: str, city: str = "", salary: str = "") -> str:
+    """按 BOSS 推荐牛人下拉列表一致的格式拼接岗位展示名。"""
+    # 归一化岗位标题空白
+    clean_title = " ".join(str(title or "").split())
+    # 归一化城市名空白
+    clean_city = " ".join(str(city or "").split())
+    # 去掉薪资后缀中的多薪标识（如 ·13薪）以对齐推荐牛人下拉文本
+    base_salary = re.sub(r"[·•]\s*\d+\s*薪$", "", " ".join(str(salary or "").split())).strip()
+    # 组装城市与基础薪资后缀
+    meta = " ".join(part for part in (clean_city, base_salary) if part)
+    # 若存在城市或薪资信息则按“岗位名 _ 城市 薪资”格式拼接
+    if meta:
+        return f"{clean_title} _ {meta}"
+    # 缺失附加信息时直接返回岗位标题
+    return clean_title
+
+
+def match_recommend_job_to_management(
+    recommend_text: str,
+    management_jobs: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """将推荐牛人下拉列表中的岗位选项匹配到职位管理页采集到的岗位记录。"""
+    # 归一化推荐页下拉文本
+    target = " ".join(str(recommend_text or "").split())
+    # 文本为空时直接返回空匹配
+    if not target:
+        return None
+    # 建立状态优先级索引，同名岗位优先命中更活跃的状态
+    priority_rank = {state: idx for idx, state in enumerate(BOSS_JOB_STATE_PRIORITY)}
+    # 先按完整展示名进行精确匹配
+    exact_matches = [
+        item for item in management_jobs
+        if " ".join(str(item.get("displayName") or "").split()) == target
+    ]
+    # 命中精确匹配时按状态优先级返回首项
+    if exact_matches:
+        return min(exact_matches, key=lambda item: priority_rank.get(str(item.get("state") or "unknown"), 99))
+    # 拆分推荐页“岗位名 _ 城市 薪资”结构用于兜底匹配
+    parts = target.split(" _ ", 1)
+    # 提取岗位标题
+    rec_title = parts[0].strip()
+    # 提取城市与薪资附加信息
+    rec_meta = parts[1].strip() if len(parts) > 1 else ""
+    # 按标题一致且城市兼容的规则筛选候选记录
+    fuzzy_matches = [
+        item for item in management_jobs
+        if " ".join(str(item.get("title") or "").split()) == rec_title
+        and (not item.get("city") or not rec_meta or str(item["city"]) in rec_meta)
+    ]
+    # 命中兜底匹配时按状态优先级返回首项
+    if fuzzy_matches:
+        return min(fuzzy_matches, key=lambda item: priority_rank.get(str(item.get("state") or "unknown"), 99))
+    # 均未命中时返回空
+    return None
+
+
 
 class ChromeDebugClient:
     def __init__(self, endpoint: str, mock_dir: Path | None = None) -> None:
@@ -1491,7 +1588,251 @@ class ChromeDebugClient:
                 "error": str(exc),
             }
 
-    def capture_recommend_job_filter_options(self, url_contains: str | None = "/web/chat/recommend") -> dict[str, Any]:
+    def _open_zhipin_tab(self, path: str) -> str | None:
+        """在本机 Chrome 调试会话中临时打开指定 BOSS 页面并返回标签页 ID。"""
+        # 解析当前调试端点以校验其为本机 HTTP 地址
+        endpoint = urlsplit(self.endpoint)
+        # 拒绝向非本机调试端点发起打开标签页请求
+        if endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("自动打开 BOSS 页面需要本机 Chrome 调试连接")
+        # 组装目标 BOSS 页面完整 URL 并编码
+        target = quote("https://www.zhipin.com" + path, safe=":/")
+        # 通过 CDP HTTP 接口打开新标签页
+        with urlopen(Request(f"{self.endpoint}/json/new?{target}", method="PUT"), timeout=5) as response:
+            # 读取并反序列化新建标签页元数据
+            payload = json.loads(response.read().decode("utf-8"))
+        # 返回新建标签页 ID 以便后续精准关闭
+        return payload.get("id") if isinstance(payload, dict) else None
+
+    def _close_debug_tab(self, tab_id: str | None) -> None:
+        """关闭由同步流程临时创建的 Chrome 标签页。"""
+        # 未记录临时标签页 ID 时无需关闭
+        if not tab_id:
+            return
+        # 调用 CDP 关闭标签页接口，忽略标签页已被手动关闭的网络边界异常
+        try:
+            with urlopen(f"{self.endpoint}/json/close/{tab_id}", timeout=5):
+                pass
+        except OSError:
+            pass
+
+    def _find_zhipin_tab(self, path_fragment: str, tab_id: str | None = None) -> dict[str, Any] | None:
+        """在当前 Chrome 页面列表中查找匹配的 BOSS 标签页。"""
+        # 拉取全部调试目标列表
+        pages = self.list_pages()
+        # 优先按显式创建的标签页 ID 匹配
+        if tab_id:
+            matched = next((page for page in pages if page.get("id") == tab_id), None)
+            if matched is not None:
+                return matched
+        # 退回到按页面类型与 URL 路径片段匹配
+        for page in pages:
+            # 跳过非顶层网页目标
+            if page.get("type") != "page":
+                continue
+            # 解析页面 URL 确认属于 BOSS 直聘域名并包含目标路径
+            url = page.get("url", "")
+            parsed = urlsplit(url)
+            if parsed.hostname in {"www.zhipin.com", "zhipin.com"} and path_fragment in parsed.path:
+                return page
+        # 未找到匹配标签页时返回空
+        return None
+
+    def _job_management_list_state(self, websocket_url: str) -> dict[str, Any]:
+        """读取 BOSS 职位管理页 iframe 中的标签栏与全部岗位卡片信息。"""
+        # 定义在职位管理页执行的 DOM 采集脚本
+        expression = r"""
+(() => {
+  const frame = document.querySelector('iframe[src*="/web/frame/job"]');
+  const doc = frame?.contentDocument || document;
+  const win = doc.defaultView || window;
+  const frameRect = frame ? frame.getBoundingClientRect() : { left: 0, top: 0 };
+  const norm = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+  const isVisible = (el) => {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const style = win.getComputedStyle(el);
+    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+  };
+  const center = (el) => {
+    const rect = el.getBoundingClientRect();
+    return {
+      x: frameRect.left + rect.left + rect.width / 2,
+      y: frameRect.top + rect.top + rect.height / 2
+    };
+  };
+  const bodyText = norm(doc?.body?.innerText || '');
+  const filterWrap = doc?.querySelector('.job-filter-container');
+  const tabs = Array.from(doc?.querySelectorAll('.job-filter-container .base-tabs .tab-item') || []);
+  const activeTabNode = tabs.find((el) => el.classList.contains('active')) || null;
+  const allTabNode = tabs.find((el) => norm(el.innerText).startsWith('全部')) || null;
+  const loading = bodyText.includes('正在加载中');
+  const cardNodes = Array.from(doc?.querySelectorAll('li.job-item-container') || []);
+  const items = cardNodes.map((el) => {
+    const title = norm(el.querySelector('.job-name')?.innerText || '');
+    const labels = Array.from(el.querySelectorAll('.info-labels .divider-label-text'))
+      .map((node) => norm(node.innerText))
+      .filter(Boolean);
+    const city = labels[0] || '';
+    const salary = labels.find((label) => /[KkwW万千元]|面议/.test(label)) || '';
+    const statusBox = el.querySelector('.job-status-wrapper .status-top .status-box')
+      || el.querySelector('.job-status-wrapper .status-top');
+    return {
+      title,
+      city,
+      salary,
+      labels,
+      statusText: norm(statusBox?.innerText || ''),
+      statusClass: String(statusBox?.className || '')
+    };
+  }).filter((item) => item.title);
+  const empty = !loading && Boolean(filterWrap) && items.length === 0
+    && (bodyText.includes('共0个职位') || bodyText.includes('暂无') || Boolean(doc?.querySelector('.empty-box, .no-data, .job-empty')));
+  return JSON.stringify({
+    url: location.href,
+    frameUrl: frame?.src || '',
+    hasFilter: Boolean(filterWrap),
+    loading,
+    empty,
+    activeTab: norm(activeTabNode?.innerText || ''),
+    allTab: allTabNode && isVisible(allTabNode) ? center(allTabNode) : null,
+    items
+  });
+})()
+""".strip()
+        # 在目标页面执行脚本并返回解析后的 JSON 状态
+        return self._evaluate_json(websocket_url, expression)
+
+    def capture_job_management_list(
+        self,
+        url_contains: str | None = "/web/chat/job/list",
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        """采集 BOSS 职位管理页全部可见岗位及其状态（开放中、待开放、已失效等）。"""
+        # 模拟模式下返回与 mock 推荐页对齐的模拟岗位列表
+        if self.mock_dir is not None:
+            return {
+                "loaded": True,
+                "activeTab": "全部",
+                "jobs": [
+                    {
+                        "title": "电商运营经理（美妆）",
+                        "city": "",
+                        "salary": "",
+                        "baseSalary": "",
+                        "displayName": "电商运营经理（美妆）",
+                        "statusText": "开放中",
+                        "statusClass": "status-box status-opening",
+                        "state": "open",
+                    },
+                    {
+                        "title": "高级天猫运营",
+                        "city": "",
+                        "salary": "",
+                        "baseSalary": "",
+                        "displayName": "高级天猫运营",
+                        "statusText": "开放中",
+                        "statusClass": "status-box status-opening",
+                        "state": "open",
+                    },
+                ],
+                "total": 2,
+                "mock": True,
+            }
+
+        # 确定职位管理页路径片段
+        path_fragment = url_contains or "/web/chat/job/list"
+        # 先查找是否已有打开的职位管理标签页
+        existing_page = self._find_zhipin_tab(path_fragment)
+        # 若未打开则临时新建职位管理标签页
+        created_tab_id = None if existing_page is not None else self._open_zhipin_tab("/web/chat/job/list")
+        # 记录本次切换「全部」标签的标志避免重复点击
+        switched_to_all = False
+        # 记录最近一次页面读取状态
+        state: dict[str, Any] = {}
+        try:
+            # 计算轮询截止时间
+            deadline = time.monotonic() + timeout
+            # 轮询等待职位管理页加载完成并切到「全部」标签
+            while time.monotonic() < deadline:
+                # 定位当前职位管理标签页
+                page = self._find_zhipin_tab(path_fragment, tab_id=created_tab_id)
+                # 尚未出现可用调试套接字时稍作等待
+                if page is None or not page.get("webSocketDebuggerUrl"):
+                    time.sleep(0.3)
+                    continue
+                # 提取页面调试地址并读取当前 DOM 状态
+                websocket_url = page["webSocketDebuggerUrl"]
+                state = self._job_management_list_state(websocket_url)
+                # 筛选栏尚未渲染或正在加载时继续等待
+                if not state.get("hasFilter") or state.get("loading"):
+                    time.sleep(0.3)
+                    continue
+                # 当前不在「全部」标签时主动点击切换到「全部」
+                if state.get("activeTab") and not state["activeTab"].startswith("全部"):
+                    if not switched_to_all and state.get("allTab"):
+                        self._dispatch_mouse_click(websocket_url, state["allTab"]["x"], state["allTab"]["y"])
+                        switched_to_all = True
+                    time.sleep(0.4)
+                    continue
+                # 已采集到岗位卡片或确认列表为空时结束轮询
+                if state.get("items") or state.get("empty"):
+                    break
+                # 列表内容尚未稳定时短暂等待后重试
+                time.sleep(0.3)
+        finally:
+            # 若为临时打开的标签页则在读取完成后关闭
+            self._close_debug_tab(created_tab_id)
+
+        # 未能加载出职位管理筛选栏时返回失败结果
+        if not state.get("hasFilter") or state.get("loading"):
+            return {
+                "loaded": False,
+                "activeTab": state.get("activeTab", ""),
+                "jobs": [],
+                "total": 0,
+            }
+
+        # 归一化每条职位记录的状态枚举与统一展示名
+        normalized_jobs: list[dict[str, Any]] = []
+        for raw in state.get("items", []):
+            # 提取岗位标题、城市与原始薪资文案
+            title = " ".join(str(raw.get("title") or "").split())
+            city = " ".join(str(raw.get("city") or "").split())
+            salary = " ".join(str(raw.get("salary") or "").split())
+            # 去掉多薪后缀生成基础薪资文本
+            base_salary = re.sub(r"[·•]\s*\d+\s*薪$", "", salary).strip()
+            # 映射中文状态文案与样式类到英文枚举值
+            job_state = normalize_boss_job_state(raw.get("statusText", ""), raw.get("statusClass", ""))
+            # 按与推荐牛人一致的口径生成岗位展示名
+            display_name = format_boss_job_display_name(title, city, salary)
+            # 追加归一化后的岗位信息
+            normalized_jobs.append({
+                "title": title,
+                "city": city,
+                "salary": salary,
+                "baseSalary": base_salary,
+                "displayName": display_name,
+                "statusText": str(raw.get("statusText") or ""),
+                "statusClass": str(raw.get("statusClass") or ""),
+                "state": job_state,
+            })
+
+        # 返回职位管理页完整采集结果
+        return {
+            "loaded": True,
+            "activeTab": state.get("activeTab", ""),
+            "jobs": normalized_jobs,
+            "total": len(normalized_jobs),
+        }
+
+    def capture_recommend_job_filter_options(
+        self,
+        url_contains: str | None = "/web/chat/recommend",
+        *,
+        open_if_missing: bool = False,
+        timeout: float = 12.0,
+    ) -> dict[str, Any]:
         if self.mock_dir is not None:
             return {
                 "selected": "\u7535\u5546\u8fd0\u8425\u7ecf\u7406\uff08\u7f8e\u5986\uff09",
@@ -1504,21 +1845,46 @@ class ChromeDebugClient:
                 "mock": True,
             }
 
-        pages = self.list_pages()
-        page = self._select_page(pages, url_contains=url_contains)
-        websocket_url = page.get("webSocketDebuggerUrl")
-        if not websocket_url:
-            raise ValueError("Selected page does not have webSocketDebuggerUrl")
+        # 记录本次是否临时打开了推荐牛人标签页
+        created_tab_id = None
+        # 允许缺页自动打开时检查并按需新建推荐牛人标签页
+        if open_if_missing and self._find_zhipin_tab(url_contains or "/web/chat/recommend") is None:
+            created_tab_id = self._open_zhipin_tab("/web/chat/recommend")
 
-        state = self._recommend_job_filter_state(websocket_url)
-        if not state.get("opened") and state.get("trigger"):
-            trigger = state["trigger"]
-            self._dispatch_mouse_click(websocket_url, trigger["x"], trigger["y"])
-            for _ in range(15):
-                time.sleep(0.2)
+        try:
+            # 若刚打开临时标签页则轮询等待推荐页岗位下拉触发器就绪
+            if created_tab_id is not None:
+                deadline = time.monotonic() + timeout
+                websocket_url = ""
+                state: dict[str, Any] = {}
+                while time.monotonic() < deadline:
+                    page = self._find_zhipin_tab(url_contains or "/web/chat/recommend", tab_id=created_tab_id)
+                    if page and page.get("webSocketDebuggerUrl"):
+                        websocket_url = page["webSocketDebuggerUrl"]
+                        state = self._recommend_job_filter_state(websocket_url)
+                        if state.get("opened") or state.get("trigger") or state.get("selected"):
+                            break
+                    time.sleep(0.3)
+            else:
+                pages = self.list_pages()
+                page = self._select_page(pages, url_contains=url_contains)
+                websocket_url = page.get("webSocketDebuggerUrl")
+                if not websocket_url:
+                    raise ValueError("Selected page does not have webSocketDebuggerUrl")
                 state = self._recommend_job_filter_state(websocket_url)
-                if state.get("opened") and state.get("options"):
-                    break
+
+            # 若岗位下拉菜单尚未展开则点击触发器并等待选项渲染
+            if websocket_url and not state.get("opened") and state.get("trigger"):
+                trigger = state["trigger"]
+                self._dispatch_mouse_click(websocket_url, trigger["x"], trigger["y"])
+                for _ in range(15):
+                    time.sleep(0.2)
+                    state = self._recommend_job_filter_state(websocket_url)
+                    if state.get("opened") and state.get("options"):
+                        break
+        finally:
+            # 关闭本次临时新建的推荐牛人标签页
+            self._close_debug_tab(created_tab_id)
 
         return {
             "selected": state.get("selected", ""),

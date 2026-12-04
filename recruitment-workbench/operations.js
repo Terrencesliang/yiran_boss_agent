@@ -186,15 +186,38 @@ function renderRun(item=selectedRun(), inline=false) {
   }
   return actionPanel(escape(actions[item.action])+" · "+escape(item.id),body);
 }
+const bossJobStateLabels={
+  open:"开放中",pending:"待开放",reviewing:"审核中",
+  rejected:"审核未通过",closed:"已关闭",expired:"已失效",
+  delete:"已删除",unknown:"未知状态",
+};
+const bossJobStateRank={open:0,reviewing:1,pending:2,rejected:3,closed:4,expired:5,unknown:6,delete:7};
+function bossJobStatePill(jobState) {
+  const code=jobState || "open";
+  const label=bossJobStateLabels[code] || code;
+  const tone=code==="open"?"PASS":code==="rejected"?"FAIL":code==="reviewing"?"CONFLICT":"";
+  return '<span class="pill'+(tone?" "+tone:"")+'">'+escape(label)+'</span>';
+}
 operationPages.jobs=()=>{
-  const jobs=workspace.jobs, job=workspace.edit||{name:"",request:"",enabled:false,interval:0};
-  const rows=jobs.map(j=>'<tr><td>'+escape(j.name)+'</td><td>'+escape(j.enabled?"启用":"停用")+
-    '</td><td>'+escape(j.interval?j.interval+" 分钟":"手动")+'</td><td>'+
-    button("编辑","edit-job",j.id)+' '+button("筛选预览","preview-job",j.id,true)+'</td></tr>').join("");
-  return title("岗位管理","同步推荐牛人的岗位，维护各岗位的筛选条件与运行计划。")+
+  const jobs=workspace.jobs
+    .filter(j=>(j.state || "open")!=="delete")
+    .slice()
+    .sort((a,b)=>(bossJobStateRank[a.state || "open"] ?? 9)-(bossJobStateRank[b.state || "open"] ?? 9));
+  const job=workspace.edit||{name:"",request:"",enabled:false,interval:0};
+  const sync=typeof syncStatus==="function"?syncStatus():"";
+  const rows=jobs.map(j=>{
+    const isOpen=(j.state || "open")==="open";
+    const previewBtn=isOpen?button("筛选预览","preview-job",j.id,true):
+      '<button type="button" class="button" disabled title="仅开放中的岗位支持筛选预览">筛选预览</button>';
+    return '<tr><td>'+escape(j.name)+'</td><td>'+bossJobStatePill(j.state)+'</td><td>'+
+      escape(j.enabled?"启用":"停用")+'</td><td>'+escape(j.interval?j.interval+" 分钟":"手动")+
+      '</td><td>'+button("编辑","edit-job",j.id)+' '+previewBtn+'</td></tr>';
+  }).join("");
+  return title("岗位管理","同步 BOSS 职位管理中的全部岗位及状态，仅开放中岗位进入可筛选业务列表。")+
     '<section class="panel"><div class="panel-top"><h2>岗位列表</h2><div class="controls">'+button(actions.sync,"op","sync")+
     button("新增岗位","edit-job","new",true)+'</div></div>'+
-    (rows?'<div class="table-wrap"><table><thead><tr><th>岗位</th><th>本地状态</th><th>调度</th><th>操作</th></tr></thead><tbody>'+rows+
+    (sync?'<p class="muted">'+escape(sync)+'</p>':'')+
+    (rows?'<div class="table-wrap"><table><thead><tr><th>岗位</th><th>BOSS 状态</th><th>定时预览</th><th>调度</th><th>操作</th></tr></thead><tbody>'+rows+
     '</tbody></table></div>':'<p class="empty">暂无岗位。可同步 BOSS 岗位或添加本地岗位。</p>')+'</section>'+
     '<section class="panel"><div class="panel-top"><h2>'+(job.id?"编辑岗位":"新增岗位")+'</h2></div><form class="form" id="job-form">'+
     '<input name="id" type="hidden" value="'+escape(job.id)+'"><label>岗位名称<input name="name" required value="'+escape(job.name)+
@@ -1170,6 +1193,7 @@ document.addEventListener("click",async event=>{
     if(data.editJob) {workspace.edit=workspace.jobs.find(j=>j.id===data.editJob)||null;render();}
     if(data.previewJob) {
       const job=workspace.jobs.find(j=>j.id===data.previewJob);
+      if((job?.state || "open")!=="open") throw new Error("仅开放中的岗位支持筛选预览");
       if(!job?.request) throw new Error("请先为岗位保存筛选要求");
       const matches=workspace.job_records.filter(record=>record.job_name===job.name);
       if(matches.length!==1) throw new Error("请在任务解析页选择可核验身份的岗位");
