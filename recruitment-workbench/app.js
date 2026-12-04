@@ -941,6 +941,8 @@ content.addEventListener("submit",event=>{
 });
 // 统一导入弹窗的本地交互状态（当前 Tab 与已选文件）
 const jdDialogState = {tab:"text", file:null};
+// 导入岗位 JD 后的回填目标：null 表示回填招聘任务页
+let jdImportHandler=null;
 
 // 判断当前表单是否已填写筛选条件，用于决定导入前是否弹出覆盖确认
 function hasExistingCriteria() {
@@ -1001,7 +1003,9 @@ function setJdDialogBusy(busy) {
   if(closeBtn)closeBtn.disabled=busy;
 }
 // 打开统一岗位 JD 导入弹窗
-function openJdImportDialog() {
+// handler：导入完成后的回填回调；缺省时回填到招聘任务页的矩阵条件
+function openJdImportDialog(handler) {
+  jdImportHandler=typeof handler==="function"?handler:null;
   const dialog=$("#jd-import-dialog");
   if(!dialog || state.jdImporting)return;
   setJdDialogStatus("",false);
@@ -1038,9 +1042,13 @@ async function submitJdImport() {
     sourceLabel=file.name;
     requestBody={filename:file.name,content_base64:await readFileAsBase64(file)};
   }
-  if(hasExistingCriteria() && typeof confirmAction==="function") {
+  const greetingTarget=Boolean(jdImportHandler);
+  const hasDraft=greetingTarget && String(workspace.newGreetingDraft?.criteria || "").trim();
+  if((greetingTarget ? hasDraft : hasExistingCriteria()) && typeof confirmAction==="function") {
     dialog?.close();
-    const ok=await confirmAction("当前已填写筛选条件，导入新 JD 将覆盖现有核心要求与加分项，是否继续？","继续覆盖");
+    const ok=await confirmAction(greetingTarget
+      ? "当前已填写核心要求，导入新 JD 将覆盖核心要求与加分项，是否继续？"
+      : "当前已填写筛选条件，导入新 JD 将覆盖现有核心要求与加分项，是否继续？","继续覆盖");
     if(!ok) {
       if(dialog && !dialog.open)dialog.showModal();
       return;
@@ -1060,6 +1068,20 @@ async function submitJdImport() {
     });
     const coreList=Array.isArray(data.core_requirements)?data.core_requirements:[];
     const bonusList=Array.isArray(data.bonus_items)?data.bonus_items:[];
+    if(greetingTarget) {
+      // 回填到「新招呼自动回复」，不触碰招聘任务页的条件
+      const jdSourceLabel=data.source_label||data.filename||sourceLabel;
+      jdImportHandler({cores:coreList,bonuses:bonusList,sourceLabel:jdSourceLabel});
+      const mustCount=coreList.filter(item=>item.must_pass===true).length;
+      state.jdImportNote="已从「"+jdSourceLabel+"」解析出 "+coreList.length+" 条核心要求、"+bonusList.length+" 条加分项"+
+        (mustCount>0?"（含 "+mustCount+" 条硬性必选，可按需调整）":"（默认非必须满足，可按需勾选）");
+      state.jdImportError=false;
+      if($("#jd-paste-text"))$("#jd-paste-text").value="";
+      setJdSelectedFile(null);
+      dialog?.close();
+      render();
+      return;
+    }
     state.matrixCore=coreList.length
       ?coreList.map(item=>({text:String(item.text || "").trim(),must_pass:item.must_pass===true,weight:Number(item.weight) || 1}))
       :[{text:"",must_pass:false,weight:5}];

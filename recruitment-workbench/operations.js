@@ -265,6 +265,24 @@ function refreshGreetingMatrix(kind) {
     if(pctEl)pctEl.textContent=(total>0 && !(isCore && row.must_pass)?Math.round(Math.max(1,Number(row.weight)||1)*100/total):0)+"%";
   });
 }
+// 导入 JD 的结果回填到「新招呼自动回复」：核心/加分项写回文本域，权重保留给矩阵模式
+function applyGreetingJdImport({cores,bonuses}){
+  const form=$("#new-greeting-form");
+  if(!form)return;
+  const coreText=cores.map(item=>String(item.text||"").trim()).filter(Boolean);
+  const bonusText=bonuses.map(item=>String(item.text||"").trim()).filter(Boolean);
+  form.elements.criteria.value=coreText.join("\n");
+  if(form.elements.preferences)form.elements.preferences.value=bonusText.join("\n");
+  workspace.greetingMatrix=null;
+  const store=greetingMatrixStore();
+  store.core=cores.map(item=>({text:String(item.text||"").trim(),
+    weight:Math.max(1,Math.min(10,Math.round(Number(item.weight)||1))),must_pass:item.must_pass===true}))
+    .filter(row=>row.text);
+  store.bonus=bonuses.map(item=>({text:String(item.text||"").trim(),
+    weight:Math.max(1,Math.min(10,Math.round(Number(item.weight)||1)))})).filter(row=>row.text);
+  saveNewGreetingDraft(Object.fromEntries(new FormData(form)));
+  render();
+}
 function newGreetingPanel() {
   if(workspace.mode==="mock") return "";
   const draft=workspace.newGreetingDraft||{};
@@ -286,9 +304,12 @@ function newGreetingPanel() {
     '<div class="form-note-row">'+
     '<p class="muted" id="greeting-policy-hint">'+escape(greetingHints[mode]||"")+'（优先级：本页选择 &gt; 岗位默认规则）</p>'+
     '<div class="controls">'+
+    '<button type="button" class="button is-small is-soft" data-import-greeting-jd="1">导入岗位 JD</button>'+
     '<button type="button" class="button is-small is-soft" data-use-greeting-requirements="1">复用该岗位的招聘要求</button>'+
     '<button type="button" class="button is-small" data-use-greeting-example="1">使用填写示例</button>'+
     '</div></div>'+
+    (state.jdImportNote?'<p class="task-jd-status'+(state.jdImportError?' is-error':'')+'" role="status">'+
+      escape(state.jdImportNote)+'</p>':'')+
     (matrix?
       '<div id="greeting-matrix-requirements">'+
         '<div class="policy-matrix">'+
@@ -493,6 +514,12 @@ document.addEventListener("click",async event=>{
       render();
       try {workspace.browser=await post("/api/browser/connect",{});}
       finally {workspace.browserConnecting=false;render();}
+    }
+    if(data.importGreetingJd){
+      const form=$("#new-greeting-form");
+      if(!form.elements.job.value)throw new Error("请先选择 BOSS 岗位");
+      openJdImportDialog(applyGreetingJdImport);
+      return;
     }
     if(data.useGreetingRequirements || data.useGreetingExample){
       const form=$("#new-greeting-form");
