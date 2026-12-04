@@ -2694,3 +2694,136 @@ def test_workbench_sync_filters_open_jobs_and_tracks_all_states(tmp_path) -> Non
     assert by_name_2["电商人事AI助理 _ 深圳 5-7K"]["state"] == "rejected"
     assert by_name_2["初级AI客服专员 _ 深圳 6-10K"]["state"] == "delete"
 
+
+def test_capture_job_management_detail_extracts_jd_and_closes_tab() -> None:
+    """验证从 BOSS 职位管理页定位目标岗位、点击编辑读取 JD 并关闭临时标签页。"""
+    # 导入待测的 Chrome 调试客户端类
+    from boss_agent.chrome_debug import ChromeDebugClient
+
+    # 记录测试期间打开、点击与关闭的交互痕迹
+    events: list[tuple] = []
+    client = ChromeDebugClient("http://127.0.0.1:9445")
+    client._open_zhipin_tab = lambda path: (events.append(("open", path)), "tab-jd-1")[1]
+    client._close_debug_tab = lambda tab_id: events.append(("close", tab_id))
+    client._find_zhipin_tab = lambda fragment, tab_id=None: {
+        "id": tab_id or "tab-jd-1",
+        "webSocketDebuggerUrl": "ws://127.0.0.1:9445/devtools/page/tab-jd-1",
+    }
+    client._job_management_list_state = lambda ws: {
+        "hasFilter": True,
+        "loading": False,
+        "empty": False,
+        "activeTab": "开放中",
+        "allTab": {"x": 100, "y": 50},
+        "items": [
+            {
+                "title": "客服专员",
+                "city": "深圳",
+                "salary": "5-10K·13薪",
+                "labels": ["深圳", "1年以内", "大专", "5-10K·13薪", "全职"],
+                "statusText": "开放中",
+                "statusClass": "status-box status-opening",
+            }
+        ],
+    }
+    client._locate_job_management_edit_button = lambda ws, idx: (
+        events.append(("locate", idx)),
+        {"found": True, "x": 1020, "y": 240},
+    )[1]
+    client._dispatch_mouse_click = lambda ws, x, y: events.append(("click", x, y))
+    client._job_management_edit_state = lambda ws: {
+        "isEditPage": True,
+        "loading": False,
+        "jobName": "客服专员",
+        "description": "任职要求：\n1、大专及以上学历\n加分项：\n1、有美妆客服经验",
+    }
+
+    # 执行目标岗位 JD 抓取
+    detail = client.capture_job_management_detail("客服专员 _ 深圳 5-10K", timeout=3.0)
+
+    # 校验抓取结果与临时标签页完整关闭
+    assert detail["loaded"] is True
+    assert detail["jobName"] == "客服专员 _ 深圳 5-10K"
+    assert detail["title"] == "客服专员"
+    assert "大专及以上学历" in detail["description"]
+    assert "基本要求：深圳 / 1年以内 / 大专 / 5-10K·13薪 / 全职" in detail["jdText"]
+    assert ("open", "/web/chat/job/list") in events
+    assert ("locate", 0) in events
+    assert ("click", 1020, 240) in events
+    assert ("close", "tab-jd-1") in events
+
+
+def test_workbench_job_requirements_sync_cache_and_save(tmp_path) -> None:
+    """验证岗位核心要求与加分项的 BOSS 抓取拆解、缓存命中、手动保存与强制刷新。"""
+    # 动态引入工作台核心模块
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    workbench_dir = repo_root / "recruitment-workbench"
+    if str(workbench_dir) not in sys.path:
+        sys.path.insert(0, str(workbench_dir))
+    from integration import Workbench
+
+    # 初始化临时工作台并同步一个可核验岗位记录
+    wb = Workbench(tmp_path / "runtime", repo_root, "http://127.0.0.1:9445")
+    records = wb.snapshots.sync_jobs([{"text": "客服专员 _ 深圳 5-10K", "jobId": "boss-cs-1"}], require_verified=True)
+    job_id = records[0]["job_id"]
+
+    # 记录 BOSS 抓取与大模型拆解的调用次数
+    calls = {"capture": 0, "parse": 0}
+
+    class StubClient:
+        def capture_job_management_detail(self, job_name):
+            calls["capture"] += 1
+            return {
+                "loaded": True,
+                "jobName": job_name,
+                "title": "客服专员",
+                "labels": ["深圳", "1年以内", "大专"],
+                "description": "大专及以上\n有美妆客服经验优先",
+                "jdText": "职位名称：客服专员\n职位描述：\n大专及以上\n有美妆客服经验优先",
+                "state": "open",
+            }
+
+    wb.client = lambda: StubClient()
+    wb.parse_boss_jd = lambda jd_text: (
+        calls.__setitem__("parse", calls["parse"] + 1),
+        {
+            "core_requirements": [{"text": "大专及以上学历", "weight": 8, "must_pass": True}],
+            "bonus_items": [{"text": "有美妆客服经验", "weight": 6}],
+        },
+    )[1]
+
+    # 首次同步应抓取 BOSS JD 并调用 AI 拆解且落盘缓存
+    first = wb.sync_job_requirements({"job": "客服专员 _ 深圳 5-10K"})
+    assert first["cached"] is False
+    assert first["criteria"] == "大专及以上学历"
+    assert first["preferences"] == "有美妆客服经验"
+    assert calls == {"capture": 1, "parse": 1}
+    assert "客服专员 _ 深圳 5-10K" in wb.overview()["job_requirements"]
+
+    # 二次通过 job_id 同步应直接命中缓存，不再重复抓页和调模型
+    second = wb.sync_job_requirements({"job_id": job_id})
+    assert second["cached"] is True
+    assert second["criteria"] == "大专及以上学历"
+    assert calls == {"capture": 1, "parse": 1}
+
+    # 在任一页面手动保存更新后，共享缓存应同步生效且保留原 JD 文本
+    saved = wb.save_job_requirements({
+        "job_id": job_id,
+        "criteria": "大专及以上学历\n1年以上电商客服经验",
+        "preferences": "有美妆客服经验\n熟悉千牛工具",
+        "source": "manual",
+    })
+    assert saved["criteria"] == "大专及以上学历\n1年以上电商客服经验"
+    assert saved["preferences"] == "有美妆客服经验\n熟悉千牛工具"
+    assert "职位名称：客服专员" in saved["raw_jd"]
+
+    # 显式强制刷新时应重新触发 BOSS 抓取与 AI 拆解
+    forced = wb.sync_job_requirements({"job": "客服专员 _ 深圳 5-10K", "force": True})
+    assert forced["cached"] is False
+    assert calls == {"capture": 2, "parse": 2}
+
+
+

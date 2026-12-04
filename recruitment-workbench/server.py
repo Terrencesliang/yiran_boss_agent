@@ -200,7 +200,7 @@ class Handler(BaseHTTPRequestHandler):
         plan_action = re.fullmatch(r"/api/plans/([a-f0-9]{32})/(confirm|revise|revoke|resize)", self.path)
         cancel_run = re.fullmatch(r"/api/runs/([A-Za-z0-9_-]{1,64})/cancel", self.path)
         run, study = RUN_REVIEW.fullmatch(self.path), STUDY_REVIEW.fullmatch(self.path)
-        if not (plan_action or cancel_run or run or study) and self.path not in {"/api/plan","/api/jobs","/api/runs","/api/scheduler","/api/disposition","/api/plans/invalidate","/api/browser/connect","/api/knowledge-faq","/api/job-policy","/api/rewrite","/api/jd-import"}:
+        if not (plan_action or cancel_run or run or study) and self.path not in {"/api/plan","/api/jobs","/api/runs","/api/scheduler","/api/disposition","/api/plans/invalidate","/api/browser/connect","/api/knowledge-faq","/api/job-policy","/api/job-requirements","/api/job-requirements/sync","/api/rewrite","/api/jd-import"}:
             self.send_error(404)
             return
         origin = self.headers.get("Origin")
@@ -214,6 +214,8 @@ class Handler(BaseHTTPRequestHandler):
                 max_length = 10_000_000
             elif self.path == "/api/knowledge-faq":
                 max_length = 600_000
+            elif self.path in {"/api/job-requirements", "/api/job-requirements/sync"}:
+                max_length = 100_000
             else:
                 max_length = 20_000
             if not 0 < length <= max_length:
@@ -236,6 +238,14 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if self.path == "/api/job-policy":
                     self.reply(workspace.save_job_policy(payload))
+                    return
+                # 同步 BOSS 职位管理页 JD 并由 AI 拆解为核心要求与加分项
+                if self.path == "/api/job-requirements/sync":
+                    self.reply(workspace.sync_job_requirements(payload))
+                    return
+                # 按岗位保存核心要求与加分项，供招聘任务与新招呼页共享
+                if self.path == "/api/job-requirements":
+                    self.reply(workspace.save_job_requirements(payload))
                     return
                 if self.path == "/api/rewrite":
                     self.reply(workspace.rewrite_requirements(payload))

@@ -1,5 +1,5 @@
 const operationPages = {};
-const workspace = {jobs:[], published_jobs:[], job_records:[], runs:[], scheduler:false, mode:"live", browser:null, selectedRun:"",
+const workspace = {jobs:[], published_jobs:[], job_records:[], job_requirements:{}, runs:[], scheduler:false, mode:"live", browser:null, selectedRun:"",
   conversation:"", message:"", jd:"", edit:null, connection:"pending", runQuery:""};
 const greetingDraftKey="workbench-new-greeting-draft";
 try {
@@ -20,6 +20,197 @@ try {
 function saveKnowledgeReplyDraft(fields) {
   workspace.knowledgeReplyDraft=fields;
   try {sessionStorage.setItem(knowledgeReplyDraftKey,JSON.stringify(fields));} catch {}
+}
+// 岗位核心要求与加分项同步的竞态序号、加载态与防抖回写队列
+const jobReqSyncSeq={tasks:0,chat:0};
+const jobReqSyncing={tasks:"",chat:""};
+const pendingJobReqSaves=new Map();
+// 根据招聘任务页的 job_id 反查统一 BOSS 岗位展示名
+function resolveTaskJobName(jobId) {
+  if(!jobId)return "";
+  const record=(workspace.job_records||[]).find(item=>item.job_id===jobId);
+  return record?.job_name || "";
+}
+// 将结构化条目或纯文本规整为统一的核心要求/加分项列表
+function normalizeRequirementRows(list, fallbackText, includeMustPass) {
+  const clampWeight=value=>Math.max(1,Math.min(10,Math.round(Number(value)||5)));
+  if(Array.isArray(list) && list.length){
+    return list
+      .map(item=>{
+        const text=String(item?.text||"").trim();
+        if(!text)return null;
+        const row={text,weight:clampWeight(item?.weight)};
+        if(includeMustPass)row.must_pass=item?.must_pass===true;
+        return row;
+      })
+      .filter(Boolean);
+  }
+  return String(fallbackText||"")
+    .split("\n")
+    .map(line=>line.trim())
+    .filter(Boolean)
+    .map(text=>includeMustPass?{text,weight:5,must_pass:false}:{text,weight:5});
+}
+// 生成包含结构化权重与纯文本双形态的岗位要求快照
+function buildRequirementSnapshot({coreRows=null,bonusRows=null,criteria="",preferences="",source="manual"}) {
+  const core=normalizeRequirementRows(coreRows,criteria,true);
+  const bonus=normalizeRequirementRows(bonusRows,preferences,false);
+  return {
+    core_requirements:core,
+    bonus_items:bonus,
+    criteria:core.map(row=>row.text).join("\n"),
+    preferences:bonus.map(row=>row.text).join("\n"),
+    source,
+  };
+}
+// 当两页选中同一岗位时，将一侧更新立即镜像到另一侧内存状态
+function mirrorJobRequirementsToOtherPage(originTarget, jobName, entry) {
+  if(!jobName || !entry)return;
+  const core=normalizeRequirementRows(entry.core_requirements,entry.criteria,true);
+  const bonus=normalizeRequirementRows(entry.bonus_items,entry.preferences,false);
+  const criteria=core.map(row=>row.text).join("\n");
+  const preferences=bonus.map(row=>row.text).join("\n");
+  if(originTarget!=="tasks" && resolveTaskJobName(state.job)===jobName){
+    state.request="";
+    state.coreLines=criteria;
+    state.bonusLines=preferences;
+    state.matrixCore=core.length?core.map(row=>({...row})):[{text:"",must_pass:false,weight:5}];
+    state.matrixBonus=bonus.length?bonus.map(row=>({...row})):[{text:"",weight:5}];
+    if(typeof persistTask==="function")persistTask();
+  }
+  if(originTarget!=="chat" && (workspace.newGreetingDraft?.job || "")===jobName){
+    workspace.greetingMatrix={
+      core:core.length?core.map(row=>({...row})):[{text:"",must_pass:false,weight:5}],
+      bonus:bonus.map(row=>({...row})),
+    };
+    saveNewGreetingDraft({...(workspace.newGreetingDraft||{}),job:jobName,criteria,preferences});
+  }
+}
+// 将同步结果回填到「招聘任务」页表单并触发任务解析
+function applyJobRequirementsToTasks(jobId, entry, note, isError=false) {
+  if(state.job!==jobId)return;
+  const core=normalizeRequirementRows(entry?.core_requirements,entry?.criteria,true);
+  const bonus=normalizeRequirementRows(entry?.bonus_items,entry?.preferences,false);
+  state.request="";
+  state.coreLines=core.map(row=>row.text).join("\n");
+  state.bonusLines=bonus.map(row=>row.text).join("\n");
+  state.matrixCore=core.length?core.map(row=>({...row})):[{text:"",must_pass:false,weight:5}];
+  state.matrixBonus=bonus.length?bonus.map(row=>({...row})):[{text:"",weight:5}];
+  state.jdImportNote=note || "";
+  state.jdImportError=Boolean(isError);
+  if(typeof persistTask==="function")persistTask();
+  if(state.page==="tasks")render();
+  if(typeof scheduleTaskParse==="function")scheduleTaskParse(Boolean(state.coreLines.trim() || state.bonusLines.trim()));
+}
+// 将同步结果回填到「新招呼自动回复」页表单
+function applyJobRequirementsToGreeting(jobName, entry, note, isError=false) {
+  if((workspace.newGreetingDraft?.job || "")!==jobName)return;
+  const core=normalizeRequirementRows(entry?.core_requirements,entry?.criteria,true);
+  const bonus=normalizeRequirementRows(entry?.bonus_items,entry?.preferences,false);
+  const criteria=core.map(row=>row.text).join("\n");
+  const preferences=bonus.map(row=>row.text).join("\n");
+  workspace.greetingMatrix={
+    core:core.length?core.map(row=>({...row})):[{text:"",must_pass:false,weight:5}],
+    bonus:bonus.map(row=>({...row})),
+  };
+  const form=$("#new-greeting-form");
+  const base=form?Object.fromEntries(new FormData(form)):(workspace.newGreetingDraft||{});
+  saveNewGreetingDraft({...base,job:jobName,criteria,preferences});
+  workspace.greetingJdImportNote=note || "";
+  workspace.greetingJdImportError=Boolean(isError);
+  if(state.page==="chat")render();
+}
+// 选岗或手动重拉时同步该岗位核心要求与加分项（优先命中缓存，否则抓取 BOSS JD 并 AI 拆解）
+async function syncJobRequirements({target, jobId="", jobName="", force=false}) {
+  const name=jobName || resolveTaskJobName(jobId);
+  if(!name)return;
+  const seq=++jobReqSyncSeq[target];
+  const cached=!force && workspace.job_requirements?.[name];
+  const hasCached=Boolean(cached && (
+    String(cached.criteria||"").trim() ||
+    String(cached.preferences||"").trim() ||
+    (cached.core_requirements||[]).length ||
+    (cached.bonus_items||[]).length
+  ));
+  if(hasCached){
+    const coreCount=normalizeRequirementRows(cached.core_requirements,cached.criteria,true).length;
+    const bonusCount=normalizeRequirementRows(cached.bonus_items,cached.preferences,false).length;
+    const note="已同步该岗位要求："+coreCount+" 条核心要求、"+bonusCount+" 条加分项";
+    if(target==="tasks")applyJobRequirementsToTasks(jobId,cached,note,false);
+    else applyJobRequirementsToGreeting(name,cached,note,false);
+    mirrorJobRequirementsToOtherPage(target,name,cached);
+    return;
+  }
+  if(workspace.demo===true)return;
+  jobReqSyncing[target]=name;
+  const loadingNote="正在从 BOSS 职位管理同步「"+name+"」JD 并 AI 拆解…";
+  if(target==="tasks"){
+    state.jdImportNote=loadingNote;
+    state.jdImportError=false;
+    if(state.page==="tasks")render();
+  }else{
+    workspace.greetingJdImportNote=loadingNote;
+    workspace.greetingJdImportError=false;
+    if(state.page==="chat")render();
+  }
+  try{
+    const reqBody=jobId?{job_id:jobId,force}:{job:name,force};
+    const data=await post("/api/job-requirements/sync",reqBody);
+    if(seq!==jobReqSyncSeq[target])return;
+    const resolvedName=data.job || name;
+    workspace.job_requirements={...(workspace.job_requirements||{}),[resolvedName]:data};
+    const coreCount=(data.core_requirements||[]).length;
+    const bonusCount=(data.bonus_items||[]).length;
+    const note=(data.cached?"已同步该岗位要求：":"已从 BOSS 职位管理同步「"+resolvedName+"」JD：")+
+      coreCount+" 条核心要求、"+bonusCount+" 条加分项";
+    if(target==="tasks")applyJobRequirementsToTasks(jobId,data,note,false);
+    else applyJobRequirementsToGreeting(resolvedName,data,note,false);
+    mirrorJobRequirementsToOtherPage(target,resolvedName,data);
+  }catch(error){
+    if(seq!==jobReqSyncSeq[target])return;
+    const errNote="同步岗位 JD 失败："+(error.message || "请重试");
+    if(target==="tasks"){
+      state.jdImportNote=errNote;
+      state.jdImportError=true;
+      if(state.page==="tasks")render();
+    }else{
+      workspace.greetingJdImportNote=errNote;
+      workspace.greetingJdImportError=true;
+      if(state.page==="chat")render();
+    }
+  }finally{
+    if(seq===jobReqSyncSeq[target]){
+      jobReqSyncing[target]="";
+      if((target==="tasks" && state.page==="tasks") || (target==="chat" && state.page==="chat"))render();
+    }
+  }
+}
+// 将任一页面的核心要求/加分项改动即时同步到本地缓存并防抖落盘到后端
+function scheduleSaveJobRequirements({originTarget, jobId="", jobName="", criteria="", preferences="", coreRows=null, bonusRows=null, source="manual", immediate=false}) {
+  const name=jobName || resolveTaskJobName(jobId);
+  if(!name || workspace.demo===true)return;
+  const snapshot=buildRequirementSnapshot({coreRows,bonusRows,criteria,preferences,source});
+  workspace.job_requirements={...(workspace.job_requirements||{}),[name]:{...(workspace.job_requirements?.[name]||{}),...snapshot}};
+  mirrorJobRequirementsToOtherPage(originTarget,name,snapshot);
+  const existing=pendingJobReqSaves.get(name);
+  if(existing?.timer)clearTimeout(existing.timer);
+  const flush=async ()=>{
+    const current=pendingJobReqSaves.get(name);
+    if(!current)return;
+    try{
+      const saved=await post("/api/job-requirements",{job:name,...current.snapshot});
+      if(pendingJobReqSaves.get(name)===current){
+        pendingJobReqSaves.delete(name);
+        workspace.job_requirements={...(workspace.job_requirements||{}),[name]:saved};
+      }
+    }catch{
+      if(pendingJobReqSaves.get(name)===current)pendingJobReqSaves.delete(name);
+    }
+  };
+  const record={snapshot,timer:null};
+  pendingJobReqSaves.set(name,record);
+  if(immediate)flush();
+  else record.timer=setTimeout(flush,400);
 }
 Object.assign(labels,{jobs:"岗位管理",runs:"运行记录",chat:"新招呼自动回复","knowledge-reply":"沟通知识库回复","knowledge-faq":"知识库维护",jd:"JD 助手",settings:"系统设置"});
 const actions={"knowledge-reply-preview":"预览知识库回复","knowledge-reply-send":"发送知识库回复","new-greeting-preview":"预览未读新招呼","new-greeting-reply":"新招呼自动回复",preview:"实时筛选预览",sync:"同步 BOSS 岗位",inbox:"读取未读会话","inbox-all":"读取全部会话",conversation:"查看会话",
@@ -47,6 +238,12 @@ async function refreshWorkspace(renderNow=false) {
   const exampleChanged=workspace.example_request!==data.example_request;
   const filtersChanged=Boolean(workspace.boss_page_filter_options)!==Boolean(data.boss_page_filter_options);
   Object.assign(workspace,data);
+  if(pendingJobReqSaves.size){
+    workspace.job_requirements={...(workspace.job_requirements||{})};
+    for(const [name,pending] of pendingJobReqSaves.entries()){
+      workspace.job_requirements[name]={...(workspace.job_requirements[name]||{}),...pending.snapshot};
+    }
+  }
   if (typeof reviewWorkspaceReady==="function") reviewWorkspaceReady();
   if (state.job && !workspace.job_records.some(job=>job.job_id===state.job)) {
     state.job="";
@@ -57,6 +254,19 @@ async function refreshWorkspace(renderNow=false) {
       ((jobsChanged || exampleChanged || filtersChanged) && state.page==="tasks")) render();
   else if ($("#run-list") && typeof productRunList==="function") $("#run-list").innerHTML=productRunList();
   if(typeof updateWorkspaceStatus==="function")updateWorkspaceStatus();
+  if(firstLoad && workspace.mode!=="mock"){
+    if(state.page==="chat"){
+      const draft=workspace.newGreetingDraft||{};
+      const selectedJob=workspace.published_jobs.includes(draft.job)?draft.job:"";
+      if(selectedJob && !String(draft.criteria||"").trim() && !String(draft.preferences||"").trim() && !jobReqSyncing.chat){
+        syncJobRequirements({target:"chat",jobName:selectedJob});
+      }
+    }else if(state.page==="tasks" && state.job){
+      if(!String(state.coreLines||"").trim() && !String(state.bonusLines||"").trim() && !jobReqSyncing.tasks){
+        syncJobRequirements({target:"tasks",jobId:state.job});
+      }
+    }
+  }
 }
 function actionPanel(name,body) {
   return '<section class="panel"><div class="panel-top"><h2>'+name+'</h2></div><div class="form">'+body+'</div></section>';
@@ -319,6 +529,9 @@ function applyGreetingJdImport(coreList, bonusList, sourceLabel) {
   const criteria=coreRows.map(row=>row.text).join("\n");
   const preferences=bonusRows.map(row=>row.text).join("\n");
   saveNewGreetingDraft({...baseFields,criteria,preferences});
+  if(baseFields.job){
+    scheduleSaveJobRequirements({originTarget:"chat",jobName:baseFields.job,criteria,preferences,coreRows,bonusRows,source:"jd_import",immediate:true});
+  }
   const mustCount=coreRows.filter(row=>row.must_pass===true).length;
   const mustNote=mustCount>0?"（含 "+mustCount+" 条硬性必选，可按需调整）":"（默认非必须满足，可按需勾选）";
   workspace.greetingJdImportNote="已从「"+sourceLabel+"」解析出 "+coreRows.length+" 条核心要求、"+bonusRows.length+" 条加分项"+mustNote;
@@ -478,7 +691,7 @@ function newGreetingPanel() {
         '<div class="task-card-head">'+
           '<h2>填写筛选条件与加分项</h2>'+
           '<div class="controls">'+
-            '<button type="button" class="button is-small is-soft" data-use-greeting-requirements="1">复用该岗位要求</button>'+
+            '<button type="button" class="button is-small is-soft" data-use-greeting-requirements="1"'+(!selectedJob || jobReqSyncing.chat?' disabled':'')+'>'+(jobReqSyncing.chat?'正在同步 JD…':'重新同步 BOSS JD')+'</button>'+
             '<button type="button" class="button is-small task-example-btn" data-use-greeting-example="1">填入示例</button>'+
           '</div>'+
         '</div>'+
@@ -1147,6 +1360,14 @@ document.addEventListener("click",async event=>{
       const rows=store[kind]||[];
       rows.splice(Number(index),1);
       if(!rows.length)rows.push({text:"",weight:5,must_pass:false});
+      const form=$("#new-greeting-form");
+      if(form){
+        const synced=syncGreetingMatrixToDraft(Object.fromEntries(new FormData(form)));
+        saveNewGreetingDraft(synced);
+        if(synced.job){
+          scheduleSaveJobRequirements({originTarget:"chat",jobName:synced.job,criteria:synced.criteria,preferences:synced.preferences,coreRows:store.core,bonusRows:store.bonus,source:"manual"});
+        }
+      }
       render();
       return;
     }
@@ -1238,40 +1459,29 @@ document.addEventListener("click",async event=>{
       try {workspace.browser=await post("/api/browser/connect",{});}
       finally {workspace.browserConnecting=false;render();}
     }
-    if(data.useGreetingRequirements || data.useGreetingExample){
+    if(data.useGreetingRequirements){
+      const form=$("#new-greeting-form");
+      const name=form?.elements?.job?.value || "";
+      if(!name)throw new Error("请先选择 BOSS 岗位");
+      await syncJobRequirements({target:"chat",jobName:name,force:true});
+      return;
+    }
+    if(data.useGreetingExample){
       const form=$("#new-greeting-form");
       const name=form.elements.job.value;
       const isMatrix=greetingMode()==="matrix";
-      let coreText="", bonusText="", reusedMatrix=null;
-      if(data.useGreetingExample){
-        coreText="本科及以上\n计算机类专业\n有 AI Agent 实操经验";
-        bonusText="人工智能或计算机科学与技术专业";
-      }else{
-        if(!name)throw new Error("请先选择 BOSS 岗位");
-        const taskJob=workspace.job_records.find(job=>job.job_id===state.job);
-        const sameJob=taskJob?.job_name===name;
-        const taskCore=sameJob?[state.request,state.coreLines].filter(value=>value?.trim()).join("\n"):"";
-        const saved=workspace.jobs.find(job=>job.name===name)?.request;
-        coreText=taskCore||saved||"";
-        bonusText=taskCore?(state.bonusLines||""):"";
-        if(isMatrix && sameJob && Array.isArray(state.matrixCore) && state.matrixCore.some(row=>String(row.text||"").trim())) {
-          reusedMatrix={
-            core:state.matrixCore.map(row=>({text:String(row.text||"").trim(),weight:Math.max(1,Math.min(10,Number(row.weight)||1)),must_pass:Boolean(row.must_pass)})).filter(row=>row.text),
-            bonus:(state.matrixBonus||[]).map(row=>({text:String(row.text||"").trim(),weight:Math.max(1,Math.min(10,Number(row.weight)||1))})).filter(row=>row.text),
-          };
-          coreText=reusedMatrix.core.map(row=>row.text).join("\n");
-          bonusText=reusedMatrix.bonus.map(row=>row.text).join("\n");
-        }
-        if(!coreText.trim())throw new Error("该岗位暂无可复用的要求。可使用示例或逐条填写。");
-      }
+      const coreText="本科及以上\n计算机类专业\n有 AI Agent 实操经验";
+      const bonusText="人工智能或计算机科学与技术专业";
       if(isMatrix){
-        workspace.greetingMatrix=reusedMatrix || null;
+        workspace.greetingMatrix=null;
         saveNewGreetingDraft({...Object.fromEntries(new FormData(form)),criteria:coreText,preferences:bonusText});
+        if(name)scheduleSaveJobRequirements({originTarget:"chat",jobName:name,criteria:coreText,preferences:bonusText,source:"manual",immediate:true});
         render();
       }else{
         form.elements.criteria.value=coreText;
         form.elements.preferences.value=bonusText;
         saveNewGreetingDraft(Object.fromEntries(new FormData(form)));
+        if(name)scheduleSaveJobRequirements({originTarget:"chat",jobName:name,criteria:coreText,preferences:bonusText,source:"manual",immediate:true});
         refreshGreetingSide();
         form.elements.criteria.focus();
       }
@@ -1331,7 +1541,22 @@ content.addEventListener("input",event=>{
   }
   if(event.target.form?.id==="new-greeting-form"){
     const fields=Object.fromEntries(new FormData(event.target.form));
-    saveNewGreetingDraft(greetingMode()==="matrix"?syncGreetingMatrixToDraft(fields):fields);
+    const isMatrix=greetingMode()==="matrix";
+    const nextDraft=isMatrix?syncGreetingMatrixToDraft(fields):fields;
+    saveNewGreetingDraft(nextDraft);
+    const reqChanged=Boolean(event.target.dataset?.gmField) || ["criteria","preferences"].includes(event.target.name);
+    if(reqChanged && nextDraft.job){
+      const store=isMatrix?greetingMatrixStore():null;
+      scheduleSaveJobRequirements({
+        originTarget:"chat",
+        jobName:nextDraft.job,
+        criteria:nextDraft.criteria,
+        preferences:nextDraft.preferences,
+        coreRows:store?.core || null,
+        bonusRows:store?.bonus || null,
+        source:"manual",
+      });
+    }
     refreshGreetingSide();
   }
   if(event.target.id==="chat-message")workspace.message=event.target.value;
@@ -1353,7 +1578,16 @@ content.addEventListener("change",event=>{
     const mode=event.target.value;
     let fields={...Object.fromEntries(new FormData(event.target.form)),decision_mode:mode};
     if(prevMode==="matrix" && mode!=="matrix") fields=syncGreetingMatrixToDraft(fields);
-    if(mode==="matrix")workspace.greetingMatrix=null;
+    if(mode==="matrix"){
+      const cached=workspace.job_requirements?.[fields.job];
+      if(cached && cached.criteria===String(fields.criteria||"") && cached.preferences===String(fields.preferences||"")){
+        const core=normalizeRequirementRows(cached.core_requirements,cached.criteria,true);
+        const bonus=normalizeRequirementRows(cached.bonus_items,cached.preferences,false);
+        workspace.greetingMatrix={core:core.length?core:[{text:"",must_pass:false,weight:5}],bonus};
+      }else{
+        workspace.greetingMatrix=null;
+      }
+    }
     saveNewGreetingDraft(fields);
     render();
     return;
@@ -1361,7 +1595,15 @@ content.addEventListener("change",event=>{
   if(event.target.dataset?.gmField==="must_pass" && event.target.form?.id==="new-greeting-form"){
     const store=greetingMatrixStore();
     const row=(store[event.target.dataset.gmKind]||[])[Number(event.target.dataset.gmIndex)];
-    if(row){row.must_pass=event.target.checked;render();}
+    if(row){
+      row.must_pass=event.target.checked;
+      const synced=syncGreetingMatrixToDraft(Object.fromEntries(new FormData(event.target.form)));
+      saveNewGreetingDraft(synced);
+      if(synced.job){
+        scheduleSaveJobRequirements({originTarget:"chat",jobName:synced.job,criteria:synced.criteria,preferences:synced.preferences,coreRows:store.core,bonusRows:store.bonus,source:"manual"});
+      }
+      render();
+    }
     return;
   }
   if(event.target.dataset?.gmField==="weight" && event.target.form?.id==="new-greeting-form"){
@@ -1383,15 +1625,23 @@ content.addEventListener("change",event=>{
         event.target.setCustomValidity("");
       }
       refreshGreetingMatrix(event.target.dataset.gmKind);
+      const synced=syncGreetingMatrixToDraft(Object.fromEntries(new FormData(event.target.form)));
+      saveNewGreetingDraft(synced);
+      if(synced.job){
+        scheduleSaveJobRequirements({originTarget:"chat",jobName:synced.job,criteria:synced.criteria,preferences:synced.preferences,coreRows:store.core,bonusRows:store.bonus,source:"manual"});
+      }
     }
     return;
   }
   if(event.target.form?.id==="new-greeting-form" && event.target.name==="job"){
-    const job=workspace.jobs.find(item=>item.name===event.target.value);
+    const nextJob=event.target.value;
     workspace.greetingMatrix=null;
+    workspace.greetingJdImportNote="";
+    workspace.greetingJdImportError=false;
     saveNewGreetingDraft({...Object.fromEntries(new FormData(event.target.form)),
-      job:event.target.value,criteria:job?.request||"",preferences:""});
+      job:nextJob,criteria:"",preferences:""});
     render();
+    if(nextJob)syncJobRequirements({target:"chat",jobName:nextJob});
   }
   if(event.target.id==="conversation-target"){workspace.conversation=event.target.value;render();}
 });

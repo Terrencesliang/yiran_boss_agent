@@ -41,6 +41,7 @@ from boss_agent.scoring import score_conversation
 from boss_agent.task_parser import parse_recruitment_task
 from boss_agent.task_schema import Criterion, iter_criteria
 from boss_agent.task_snapshot import TaskSnapshots, digest
+from jd_importer import parse_jd_with_llm
 from matrix_weights import apply_matrix_weights
 from reviews import ReviewStore
 
@@ -84,6 +85,8 @@ class Workbench:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.lock = RLock()
         self.browser_launch_lock = RLock()
+        # 序列化 BOSS 职位管理 JD 抓取，避免并发请求互相干扰标签页
+        self.job_sync_lock = RLock()
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.file = directory / "state.json"
         self.snapshots = TaskSnapshots(directory / "task-snapshots.sqlite3")
@@ -91,6 +94,8 @@ class Workbench:
         self.state = (json.loads(self.file.read_text(encoding="utf-8")) if self.file.exists()
                       else {"jobs": [], "runs": [], "scheduler": False, "dispositions": {}})
         self.state.setdefault("job_policies", {})
+        # 初始化按岗位存储的核心要求与加分项缓存
+        self.state.setdefault("job_requirements", {})
         if "published_jobs" not in self.state:
             self.state["published_jobs"] = next(
                 (run.get("result", {}).get("job_names", []) for run in reversed(self.state["runs"])
@@ -133,6 +138,8 @@ class Workbench:
                              if not run.get("_snapshot_execution") or run["_snapshot_execution"]["owner"] == owner],
                     "scheduler": self.state["scheduler"], "dispositions": dict(self.state["dispositions"]),
                     "job_policies": dict(self.state["job_policies"]),
+                    # 返回按岗位缓存的核心要求与加分项，供招聘任务与新招呼页共享
+                    "job_requirements": {key: dict(value) for key, value in self.state["job_requirements"].items()},
                     "mode": "mock" if self.mock_dir else "live", "endpoint": self.endpoint,
                     "demo": self.demo, "example_request": DEMO_REQUEST if self.demo else None,
                     "configured_parser": ("ai" if not self.demo and os.environ.get("BOSS_TASK_AI_ENABLED", "").lower().strip()
@@ -170,6 +177,143 @@ class Workbench:
     def job_policy(self, job_id):
         with self.lock:
             return dict(self.state["job_policies"].get(str(job_id or ""), {}))
+
+    def resolve_job_name(self, payload):
+        """从入参的 job_id 或 job 字段解析统一的 BOSS 岗位展示名。"""
+        # 校验请求体为字典对象
+        if not isinstance(payload, dict):
+            raise ValueError("岗位要求请求格式无效")
+        # 优先根据任务快照中的 job_id 反查岗位名称
+        job_id = str(payload.get("job_id") or "").strip()
+        if job_id:
+            record = self.snapshots.job(job_id)
+            return " ".join(str(record["job_name"]).split())
+        # 否则直接使用入参传入的岗位展示名
+        job_name = " ".join(str(payload.get("job") or "").split())
+        if not job_name:
+            raise ValueError("请先选择需要同步的 BOSS 岗位")
+        return job_name
+
+    def parse_boss_jd(self, jd_text: str) -> dict:
+        """调用岗位 JD 大模型解析器将 BOSS 职位描述拆解为核心要求与加分项。"""
+        # 复用现有 JD 导入模块的大模型拆解逻辑
+        return parse_jd_with_llm(jd_text)
+
+    @staticmethod
+    def _normalize_requirement_rows(items, fallback_text, *, include_must_pass: bool) -> list[dict]:
+        """将前端或大模型传入的核心要求/加分项统一规整为结构化列表。"""
+        # 优先解析结构化条目列表
+        rows: list[dict] = []
+        if isinstance(items, list):
+            for entry in items:
+                if not isinstance(entry, dict):
+                    continue
+                text = str(entry.get("text") or "").strip()
+                if not text:
+                    continue
+                weight = max(1, min(10, round(float(entry.get("weight", 5)))))
+                row = {"text": text, "weight": weight}
+                if include_must_pass:
+                    row["must_pass"] = entry.get("must_pass") is True
+                rows.append(row)
+        # 未提供结构化条目时按纯文本逐行拆分为默认权重条目
+        elif isinstance(fallback_text, str):
+            for line in fallback_text.splitlines():
+                text = line.strip()
+                if not text:
+                    continue
+                row = {"text": text, "weight": 5}
+                if include_must_pass:
+                    row["must_pass"] = False
+                rows.append(row)
+        return rows
+
+    def save_job_requirements(self, payload):
+        """按岗位持久化核心要求与加分项，支持招聘任务页与新招呼页双向同步。"""
+        # 解析统一岗位名称作为缓存键
+        job_name = self.resolve_job_name(payload)
+        # 规整核心要求与加分项列表
+        core_rows = self._normalize_requirement_rows(
+            payload.get("core_requirements"),
+            payload.get("criteria"),
+            include_must_pass=True,
+        )
+        bonus_rows = self._normalize_requirement_rows(
+            payload.get("bonus_items"),
+            payload.get("preferences"),
+            include_must_pass=False,
+        )
+        # 提取来源标识，默认记为手动编辑
+        source = str(payload.get("source") or "manual").strip() or "manual"
+        with self.lock:
+            # 若已有历史记录则保留其最近一次同步的 BOSS 原文 JD
+            previous = self.state["job_requirements"].get(job_name, {})
+            raw_jd = str(payload.get("raw_jd") if "raw_jd" in payload else previous.get("raw_jd", ""))
+            # 组装按岗位持久化的核心要求与加分项记录
+            entry = {
+                "core_requirements": core_rows,
+                "bonus_items": bonus_rows,
+                "criteria": "\n".join(row["text"] for row in core_rows),
+                "preferences": "\n".join(row["text"] for row in bonus_rows),
+                "raw_jd": raw_jd,
+                "source": source,
+                "updated_at": stamp(),
+            }
+            # 写入状态并原子持久化到 state.json
+            self.state["job_requirements"][job_name] = entry
+            self.persist()
+            return {"job": job_name, **dict(entry)}
+
+    def sync_job_requirements(self, payload):
+        """按岗位同步核心要求与加分项：优先命中缓存，缺失或强制刷新时抓取 BOSS JD 并 AI 拆解。"""
+        # 解析目标岗位展示名与强制刷新标记
+        job_name = self.resolve_job_name(payload)
+        force = payload.get("force") is True
+        # 非强制刷新时优先命中本地已持久化的岗位要求缓存
+        if not force:
+            with self.lock:
+                cached = self.state["job_requirements"].get(job_name)
+                if cached and (cached.get("core_requirements") or cached.get("bonus_items")):
+                    return {"job": job_name, "cached": True, **dict(cached)}
+
+        # 串行化 BOSS 职位管理页抓取，避免并发切岗互相干扰临时标签页
+        with self.job_sync_lock:
+            # 进入串行区后再次检查缓存，直接复用并发刚完成的拆解结果
+            if not force:
+                with self.lock:
+                    cached = self.state["job_requirements"].get(job_name)
+                    if cached and (cached.get("core_requirements") or cached.get("bonus_items")):
+                        return {"job": job_name, "cached": True, **dict(cached)}
+
+            # 从 BOSS 职位管理页抓取目标岗位的完整 JD 文本
+            detail = self.client().capture_job_management_detail(job_name)
+            if not detail.get("loaded"):
+                reason = str(detail.get("reason") or "")
+                if reason == "job_not_found":
+                    raise ValueError(f"未在 BOSS 职位管理中找到岗位「{job_name}」，请确认岗位状态后重试")
+                if reason == "description_empty":
+                    raise ValueError(f"岗位「{job_name}」在 BOSS 职位管理中暂无职位描述内容")
+                raise ValueError(f"读取 BOSS 岗位「{job_name}」JD 失败，请确认 Chrome 已连接并登录 BOSS")
+
+            # 调用大模型将 BOSS JD 文本拆解为核心要求与加分项
+            jd_text = str(detail["jdText"]).strip()
+            parsed = self.parse_boss_jd(jd_text)
+            core_rows = self._normalize_requirement_rows(parsed.get("core_requirements"), None, include_must_pass=True)
+            bonus_rows = self._normalize_requirement_rows(parsed.get("bonus_items"), None, include_must_pass=False)
+            # 将拆解结果写入岗位缓存并原子持久化
+            with self.lock:
+                entry = {
+                    "core_requirements": core_rows,
+                    "bonus_items": bonus_rows,
+                    "criteria": "\n".join(row["text"] for row in core_rows),
+                    "preferences": "\n".join(row["text"] for row in bonus_rows),
+                    "raw_jd": jd_text,
+                    "source": "boss_job_management",
+                    "updated_at": stamp(),
+                }
+                self.state["job_requirements"][job_name] = entry
+                self.persist()
+                return {"job": job_name, "cached": False, **dict(entry)}
 
     def summarize_knowledge_questions(self, conversation):
         def request(payload):

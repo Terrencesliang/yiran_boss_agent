@@ -1826,6 +1826,225 @@ class ChromeDebugClient:
             "total": len(normalized_jobs),
         }
 
+    def _locate_job_management_edit_button(self, websocket_url: str, card_index: int) -> dict[str, Any]:
+        """将职位管理页指定序号的岗位卡片滚入视口并读取其「编辑」按钮坐标。"""
+        # 构造定位卡片并计算编辑按钮页面坐标的脚本
+        expression = f"""
+(() => {{
+  const frame = document.querySelector('iframe[src*="/web/frame/job"]');
+  const doc = frame?.contentDocument || document;
+  const cards = Array.from(doc?.querySelectorAll('li.job-item-container') || []);
+  const card = cards[{int(card_index)}];
+  if (!card) return JSON.stringify({{ found: false, reason: 'card_not_found' }});
+  card.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+  const frameRect = frame ? frame.getBoundingClientRect() : {{ left: 0, top: 0 }};
+  const buttons = Array.from(card.querySelectorAll('.operation-container .operate-btn'));
+  const editBtn = buttons.find((node) => String(node.innerText || '').trim() === '编辑');
+  if (!editBtn) return JSON.stringify({{ found: false, reason: 'edit_button_not_found' }});
+  const rect = editBtn.getBoundingClientRect();
+  return JSON.stringify({{
+    found: rect.width > 0 && rect.height > 0,
+    x: frameRect.left + rect.left + rect.width / 2,
+    y: frameRect.top + rect.top + rect.height / 2
+  }});
+}})()
+""".strip()
+        # 在职位管理页执行脚本并返回按钮坐标信息
+        return self._evaluate_json(websocket_url, expression)
+
+    def _job_management_edit_state(self, websocket_url: str) -> dict[str, Any]:
+        """读取 BOSS 职位编辑页中的岗位名称与完整职位描述（JD）正文。"""
+        # 构造在职位编辑页 iframe 内提取岗位名与描述文本的脚本
+        expression = r"""
+(() => {
+  const frame = document.querySelector('iframe[src*="/web/frame/job/edit"]')
+    || document.querySelector('iframe[src*="/web/frame/job"]');
+  const doc = frame?.contentDocument || document;
+  const frameUrl = frame?.src || '';
+  const isEditPage = location.href.includes('/job/edit') || frameUrl.includes('/job/edit');
+  const bodyText = String(doc?.body?.innerText || '');
+  const loading = bodyText.includes('正在加载中');
+  const jobNameInput = doc?.querySelector('input[name="jobName"]');
+  const textareas = Array.from(doc?.querySelectorAll('textarea') || [])
+    .map((node) => String(node.value || '').trim())
+    .filter(Boolean);
+  const description = textareas.sort((a, b) => b.length - a.length)[0] || '';
+  return JSON.stringify({
+    url: location.href,
+    frameUrl,
+    isEditPage,
+    loading,
+    jobName: String(jobNameInput?.value || '').trim(),
+    description
+  });
+})()
+""".strip()
+        # 在编辑页执行脚本并返回采集到的 JD 状态
+        return self._evaluate_json(websocket_url, expression)
+
+    def capture_job_management_detail(
+        self,
+        job_name: str,
+        *,
+        url_contains: str | None = "/web/chat/job/list",
+        timeout: float = 20.0,
+    ) -> dict[str, Any]:
+        """从 BOSS 职位管理页定位指定岗位并进入编辑页抓取完整 JD 文本。"""
+        # 归一化目标岗位名称
+        target_job = " ".join(str(job_name or "").split())
+        # 岗位名称为空时直接报错
+        if not target_job:
+            raise ValueError("请先选择需要同步 JD 的 BOSS 岗位")
+
+        # 模拟模式下返回确定性的测试 JD 文本
+        if self.mock_dir is not None:
+            mock_desc = "岗位职责：\n1、负责日常业务跟进与执行。\n任职要求：\n1、大专及以上学历。\n2、1年以上相关工作经验。\n加分项：\n1、有 AI 工具使用经验优先。"
+            return {
+                "loaded": True,
+                "jobName": target_job,
+                "title": target_job,
+                "labels": ["深圳", "1-3年", "大专"],
+                "description": mock_desc,
+                "jdText": f"职位名称：{target_job}\n基本要求：深圳 / 1-3年 / 大专\n职位描述：\n{mock_desc}",
+                "state": "open",
+                "mock": True,
+            }
+
+        # 确定职位管理页路径片段
+        path_fragment = url_contains or "/web/chat/job/list"
+        # 始终临时打开独立职位管理标签页，避免跳转编辑页打断用户当前页面
+        created_tab_id = self._open_zhipin_tab("/web/chat/job/list")
+        # 记录是否已切换到「全部」标签页以查找非默认标签中的岗位
+        switched_to_all = False
+        # 保存匹配到的岗位卡片与编辑页采集结果
+        matched_card: dict[str, Any] | None = None
+        edit_state: dict[str, Any] = {}
+        try:
+            # 计算列表定位阶段的超时截止时间
+            list_deadline = time.monotonic() + timeout
+            websocket_url = ""
+            # 轮询等待职位管理列表渲染并查找目标岗位卡片
+            while time.monotonic() < list_deadline:
+                # 定位临时打开的职位管理标签页
+                page = self._find_zhipin_tab(path_fragment, tab_id=created_tab_id)
+                # 页面套接字未就绪时短暂等待
+                if page is None or not page.get("webSocketDebuggerUrl"):
+                    time.sleep(0.3)
+                    continue
+                # 读取当前职位管理列表状态
+                websocket_url = page["webSocketDebuggerUrl"]
+                list_state = self._job_management_list_state(websocket_url)
+                # 列表仍在加载或未渲染筛选区时继续等待
+                if not list_state.get("hasFilter") or list_state.get("loading"):
+                    time.sleep(0.3)
+                    continue
+                # 为当前列表卡片构建带序号的归一化记录
+                normalized_cards: list[dict[str, Any]] = []
+                for card_index, raw in enumerate(list_state.get("items", [])):
+                    title = " ".join(str(raw.get("title") or "").split())
+                    city = " ".join(str(raw.get("city") or "").split())
+                    salary = " ".join(str(raw.get("salary") or "").split())
+                    labels = [str(label).strip() for label in raw.get("labels", []) if str(label).strip()]
+                    job_state = normalize_boss_job_state(raw.get("statusText", ""), raw.get("statusClass", ""))
+                    display_name = format_boss_job_display_name(title, city, salary)
+                    normalized_cards.append({
+                        "cardIndex": card_index,
+                        "title": title,
+                        "city": city,
+                        "salary": salary,
+                        "labels": labels,
+                        "displayName": display_name,
+                        "state": job_state,
+                    })
+                # 复用推荐页与职位管理页的统一匹配规则定位目标岗位
+                matched_card = match_recommend_job_to_management(target_job, normalized_cards)
+                # 找到目标岗位卡片时退出列表轮询
+                if matched_card is not None:
+                    break
+                # 若当前非「全部」标签且未命中，则切到「全部」标签重试
+                if list_state.get("activeTab") and not list_state["activeTab"].startswith("全部"):
+                    if not switched_to_all and list_state.get("allTab"):
+                        self._dispatch_mouse_click(websocket_url, list_state["allTab"]["x"], list_state["allTab"]["y"])
+                        switched_to_all = True
+                        time.sleep(0.5)
+                        continue
+                # 列表已加载出卡片或确认为空但仍未命中时结束查找
+                if list_state.get("items") or list_state.get("empty"):
+                    break
+                # 列表尚未稳定时短暂等待后重试
+                time.sleep(0.3)
+
+            # 未在职位管理页找到目标岗位时返回失败结果
+            if matched_card is None or not websocket_url:
+                return {
+                    "loaded": False,
+                    "reason": "job_not_found",
+                    "jobName": target_job,
+                    "description": "",
+                    "jdText": "",
+                }
+
+            # 滚动目标卡片至视口并获取其「编辑」按钮坐标
+            edit_btn = self._locate_job_management_edit_button(websocket_url, matched_card["cardIndex"])
+            # 找不到可点击的编辑按钮时返回失败结果
+            if not edit_btn.get("found"):
+                return {
+                    "loaded": False,
+                    "reason": str(edit_btn.get("reason") or "edit_button_not_found"),
+                    "jobName": matched_card["displayName"],
+                    "description": "",
+                    "jdText": "",
+                }
+
+            # 点击「编辑」进入只读读取职位描述的编辑页
+            self._dispatch_mouse_click(websocket_url, edit_btn["x"], edit_btn["y"])
+            # 计算编辑页加载等待截止时间
+            edit_deadline = time.monotonic() + timeout
+            # 轮询等待编辑页中的职位描述文本框填充完成
+            while time.monotonic() < edit_deadline:
+                # 重新获取临时标签页句柄以兼容页面跳转
+                page = self._find_zhipin_tab("/web/chat/job", tab_id=created_tab_id)
+                if page is None or not page.get("webSocketDebuggerUrl"):
+                    time.sleep(0.3)
+                    continue
+                # 读取编辑页岗位名与职位描述文本
+                edit_state = self._job_management_edit_state(page["webSocketDebuggerUrl"])
+                if edit_state.get("isEditPage") and not edit_state.get("loading") and edit_state.get("description"):
+                    break
+                time.sleep(0.3)
+        finally:
+            # 读取结束后关闭临时新建的标签页，不修改 BOSS 任何内容
+            self._close_debug_tab(created_tab_id)
+
+        # 提取职位描述正文并校验非空
+        description = str(edit_state.get("description") or "").strip()
+        if not description:
+            return {
+                "loaded": False,
+                "reason": "description_empty",
+                "jobName": matched_card["displayName"],
+                "description": "",
+                "jdText": "",
+            }
+
+        # 组合岗位名称、卡片基本要求标签与完整职位描述作为标准 JD 文本
+        title = str(edit_state.get("jobName") or matched_card["title"]).strip()
+        labels = matched_card.get("labels", [])
+        jd_lines = [f"职位名称：{title}"]
+        if labels:
+            jd_lines.append("基本要求：" + " / ".join(labels))
+        jd_lines.append("职位描述：\n" + description)
+        # 返回完整的岗位 JD 采集结果
+        return {
+            "loaded": True,
+            "jobName": matched_card["displayName"],
+            "title": title,
+            "labels": labels,
+            "description": description,
+            "jdText": "\n".join(jd_lines),
+            "state": matched_card["state"],
+        }
+
     def capture_recommend_job_filter_options(
         self,
         url_contains: str | None = "/web/chat/recommend",

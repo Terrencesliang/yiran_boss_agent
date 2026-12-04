@@ -531,7 +531,12 @@ function tasks() {
         '<section class="task-card task-criteria-card">'+
           '<div class="task-card-head">'+
             '<h2>填写筛选条件与加分项</h2>'+
-            '<button type="button" class="button is-small task-example-btn" data-use-example>填入示例</button>'+
+            '<div class="controls">'+
+              (typeof workspace!=="undefined" && workspace.mode!=="mock"?
+                '<button type="button" class="button is-small is-soft" data-resync-task-jd="1"'+(!state.job || (typeof jobReqSyncing!=="undefined" && jobReqSyncing.tasks)?' disabled':'')+'>'+
+                (typeof jobReqSyncing!=="undefined" && jobReqSyncing.tasks?'正在同步 JD…':'重新同步 BOSS JD')+'</button>':"")+
+              '<button type="button" class="button is-small task-example-btn" data-use-example>填入示例</button>'+
+            '</div>'+
           '</div>'+
           '<div id="requirements-slot">'+requirementsEditor(activePolicyMode())+'</div>'+
           '<input type="hidden" id="request" value="'+escape(state.request)+'">'+
@@ -609,6 +614,19 @@ function navigate(page, updateUrl=true) {
   state.page=page;
   state.message="";
   render();
+  if(typeof workspace!=="undefined" && workspace.connection==="online" && workspace.mode!=="mock" && typeof syncJobRequirements==="function"){
+    if(page==="chat"){
+      const draft=workspace.newGreetingDraft||{};
+      const selectedJob=workspace.published_jobs.includes(draft.job)?draft.job:"";
+      if(selectedJob && !String(draft.criteria||"").trim() && !String(draft.preferences||"").trim() && !jobReqSyncing.chat){
+        syncJobRequirements({target:"chat",jobName:selectedJob});
+      }
+    }else if(page==="tasks" && state.job){
+      if(!String(state.coreLines||"").trim() && !String(state.bonusLines||"").trim() && !jobReqSyncing.tasks){
+        syncJobRequirements({target:"tasks",jobId:state.job});
+      }
+    }
+  }
 }
 function render() {
   const pageRenderer=corePages[state.page] || (typeof operationPages==="undefined"?null:operationPages[state.page]);
@@ -651,6 +669,10 @@ document.addEventListener("click", event=>{
     input?.focus();
   }
   if(button.dataset.editPlan && !state.plan?.changing && typeof beginConditionEdit==="function") {beginConditionEdit();updatePlanResult();}
+  if(Object.hasOwn(button.dataset,"resyncTaskJd")) {
+    if(state.job && typeof syncJobRequirements==="function")syncJobRequirements({target:"tasks",jobId:state.job,force:true});
+    return;
+  }
   if(Object.hasOwn(button.dataset,"useExample")) {
     const exampleText=workspace.example_request || "本科及以上，计算机类专业，人力资源经验不超过一年";
     state.request="";
@@ -667,6 +689,9 @@ document.addEventListener("click", event=>{
     } else {
       if($("#core-lines"))$("#core-lines").value=state.coreLines;
       if($("#bonus-lines"))$("#bonus-lines").value="";
+    }
+    if(state.job && typeof scheduleSaveJobRequirements==="function"){
+      scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,source:"manual",immediate:true});
     }
     scheduleTaskParse(true);
     (state.job?($("#core-lines") || $("#request")):$("#job"))?.focus();
@@ -739,11 +764,23 @@ content.addEventListener("change",event=>{
   }
   if(event.target.id==="job") {
     state.job=event.target.value;
+    state.request="";
+    state.coreLines="";
+    state.bonusLines="";
+    state.matrixCore=null;
+    state.matrixBonus=null;
+    state.jdImportNote="";
+    state.jdImportError=false;
     const slot=document.querySelector("#job-policy-slot");
     if(slot)slot.innerHTML=jobPolicyPanel();
     const reqSlot=document.querySelector("#requirements-slot");
     if(reqSlot)reqSlot.innerHTML=requirementsEditor(activePolicyMode());
-    scheduleTaskParse(true);
+    if(state.job && typeof syncJobRequirements==="function") {
+      scheduleTaskParse(false);
+      syncJobRequirements({target:"tasks",jobId:state.job});
+    } else {
+      scheduleTaskParse(false);
+    }
   }
 });
 let parseTimer;
@@ -1081,6 +1118,9 @@ async function submitJdImport() {
         :[{text:"",weight:5}];
       state.request="";
       syncMatrixToLines();
+      if(state.job && typeof scheduleSaveJobRequirements==="function"){
+        scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,coreRows:state.matrixCore,bonusRows:state.matrixBonus,source:"jd_import",immediate:true});
+      }
       const mustCount=coreList.filter(item=>item.must_pass===true).length;
       const mustNote=mustCount>0?"（含 "+mustCount+" 条硬性必选，可按需调整）":"（默认非必须满足，可按需勾选）";
       state.jdImportNote="已从「"+sourceLabel+"」解析出 "+coreList.length+" 条核心要求、"+bonusList.length+" 条加分项"+mustNote;
@@ -1194,6 +1234,9 @@ content.addEventListener("input",event=>{
       // 文本从空变非空或清空时同步刷新总分与占比
       refreshMatrixMetrics(kind);
       persistTask();
+      if(state.job && typeof scheduleSaveJobRequirements==="function"){
+        scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,coreRows:state.matrixCore,bonusRows:state.matrixBonus,source:"manual"});
+      }
       scheduleTaskParse(!event.isComposing);
     } else if(list[index] && field==="weight") {
       // 校验单条分值范围必须为 1~10 的整数，非法时即时提示“请输入 1-10”
@@ -1211,6 +1254,9 @@ content.addEventListener("input",event=>{
           list[index].weight=parsed;
           refreshMatrixMetrics(kind);
           persistTask();
+          if(state.job && typeof scheduleSaveJobRequirements==="function"){
+            scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,coreRows:state.matrixCore,bonusRows:state.matrixBonus,source:"manual"});
+          }
           scheduleTaskParse(false);
         }
       }
@@ -1224,6 +1270,9 @@ content.addEventListener("input",event=>{
   state.matrixBonus=null;
   state.rewriteCount=0;
   persistTask();
+  if(state.job && typeof scheduleSaveJobRequirements==="function"){
+    scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,source:"manual"});
+  }
   scheduleTaskParse(!event.isComposing);
 });
 
@@ -1240,6 +1289,9 @@ content.addEventListener("change",event=>{
       if(slot)slot.innerHTML=requirementsEditor("matrix");
       if(scroller)scroller.scrollTop=prevTop;
       persistTask();
+      if(state.job && typeof scheduleSaveJobRequirements==="function"){
+        scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,coreRows:state.matrixCore,bonusRows:state.matrixBonus,source:"manual"});
+      }
       scheduleTaskParse(true);
     }
     return;
@@ -1266,6 +1318,9 @@ content.addEventListener("change",event=>{
       }
       refreshMatrixMetrics(kind);
       persistTask();
+      if(state.job && typeof scheduleSaveJobRequirements==="function"){
+        scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,coreRows:state.matrixCore,bonusRows:state.matrixBonus,source:"manual"});
+      }
       scheduleTaskParse(false);
     }
     return;
@@ -1361,6 +1416,9 @@ content.addEventListener("click",event=>{
     const slot=document.querySelector("#requirements-slot");
     if(slot)slot.innerHTML=requirementsEditor("matrix");
     persistTask();
+    if(state.job && typeof scheduleSaveJobRequirements==="function"){
+      scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,coreRows:state.matrixCore,bonusRows:state.matrixBonus,source:"manual"});
+    }
     scheduleTaskParse(true);
     return;
   }
