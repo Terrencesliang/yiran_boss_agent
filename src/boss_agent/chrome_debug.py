@@ -6,6 +6,8 @@ import os
 import re
 import shutil
 import subprocess
+# 导入系统平台标识，用于按操作系统定位本地 Tesseract 可执行文件
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -4980,16 +4982,28 @@ class ChromeDebugClient:
         }
 
     def _find_tesseract(self) -> str:
+        # 优先使用环境变量显式指定的 Tesseract 路径
         configured = os.environ.get("BOSS_TESSERACT_EXE")
         if configured and Path(configured).is_file():
             return configured
+        # 其次查找当前进程 PATH 中的 tesseract 命令
         on_path = shutil.which("tesseract")
         if on_path:
             return on_path
-        locations = [Path(r"D:\tesseract-ocr\tesseract.exe")]
-        locations.extend(Path(base) / "Tesseract-OCR" / "tesseract.exe"
-                         for name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
-                         if (base := os.environ.get(name)))
+        # 按操作系统拼接常见安装位置的候选路径
+        if sys.platform == "darwin":
+            # 覆盖 macOS Apple Silicon 与 Intel 芯片的 Homebrew 默认安装路径
+            locations = [
+                Path("/opt/homebrew/bin/tesseract"),
+                Path("/usr/local/bin/tesseract"),
+            ]
+        else:
+            # 保留 Windows 常见安装路径与历史自定义目录
+            locations = [Path(r"D:\tesseract-ocr\tesseract.exe")]
+            locations.extend(Path(base) / "Tesseract-OCR" / "tesseract.exe"
+                             for name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
+                             if (base := os.environ.get(name)))
+        # 返回首个存在的 Tesseract 可执行文件路径
         return next((str(path) for path in locations if path.is_file()), "")
 
     @staticmethod
