@@ -7,6 +7,8 @@ from functools import partial
 import json
 import os
 import re
+# 导入系统平台信息，用于区分 macOS 与 Windows 的 Chrome 路径
+import sys
 from pathlib import Path
 from threading import RLock, Thread
 import time
@@ -577,9 +579,22 @@ class Workbench:
             return status
 
     def launch_browser(self, path):
-        chrome = next((candidate for base in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
-                       if (folder := os.environ.get(base))
-                       and (candidate := Path(folder) / "Google/Chrome/Application/chrome.exe").is_file()), None)
+        # 按当前操作系统组装本机谷歌 Chrome 可执行文件的候选路径列表
+        if sys.platform == "darwin":
+            # macOS 优先检查系统级与当前用户级 Applications 目录下的 Chrome
+            candidates = [
+                Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            ]
+        else:
+            # Windows 从标准安装环境变量目录拼装 chrome.exe 路径
+            candidates = [
+                Path(folder) / "Google/Chrome/Application/chrome.exe"
+                for base in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
+                if (folder := os.environ.get(base))
+            ]
+        # 选取首个实际存在的 Chrome 可执行文件
+        chrome = next((candidate for candidate in candidates if candidate.is_file()), None)
         if chrome is None:
             raise FileNotFoundError("Chrome")
         port = urlsplit(self.endpoint).port
