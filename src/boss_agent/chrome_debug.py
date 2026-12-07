@@ -135,6 +135,11 @@ class ChromeDebugClient:
         # 记录上一次 CDP 鼠标停放坐标，用于生成连续的拟人移动轨迹
         self._cursor_position: tuple[float, float] | None = None
 
+    @staticmethod
+    def _connect_cdp(websocket_url: str, timeout: float = 5):
+        # 禁止 websocket-client 自动附带 Origin 头，使移除 --remote-allow-origins=* 后后端仍可直连 Chrome
+        return create_connection(websocket_url, timeout=timeout, suppress_origin=True)
+
     def version(self) -> dict[str, Any]:
         return self._get_json("/json/version", "version.json")
 
@@ -173,7 +178,7 @@ class ChromeDebugClient:
                     websocket = page["webSocketDebuggerUrl"]
                     state = self._chat_job_filter_state(websocket)
                     if state.get("trigger") or state.get("selected"):
-                        with closing(create_connection(websocket, timeout=5)) as connection:
+                        with closing(self._connect_cdp(websocket, timeout=5)) as connection:
                             self._send_cdp_command(connection, "Page.bringToFront", {})
                         return True
             time.sleep(0.3)
@@ -200,7 +205,7 @@ class ChromeDebugClient:
 })()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -234,7 +239,7 @@ class ChromeDebugClient:
 
         expression = build_capture_conversation_expression()
 
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -282,7 +287,7 @@ class ChromeDebugClient:
 }})()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -333,7 +338,7 @@ class ChromeDebugClient:
 })()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -406,7 +411,7 @@ class ChromeDebugClient:
 })()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -441,7 +446,7 @@ class ChromeDebugClient:
         if not websocket_url:
             raise ValueError("Selected page does not have webSocketDebuggerUrl")
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             self._send_cdp_command(ws, "Network.enable", {})
             response = self._send_cdp_command(
@@ -529,7 +534,7 @@ class ChromeDebugClient:
 })()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -651,7 +656,7 @@ class ChromeDebugClient:
 }})()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -745,7 +750,7 @@ class ChromeDebugClient:
 }})()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -840,7 +845,7 @@ class ChromeDebugClient:
 }})()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -918,7 +923,7 @@ class ChromeDebugClient:
 }})()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -994,7 +999,7 @@ class ChromeDebugClient:
 })()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -2270,7 +2275,7 @@ class ChromeDebugClient:
 })()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -2506,7 +2511,7 @@ class ChromeDebugClient:
 })()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -2533,7 +2538,7 @@ class ChromeDebugClient:
         if not websocket_url:
             raise ValueError("Selected page does not have webSocketDebuggerUrl")
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             self._send_cdp_command(ws, method="Page.bringToFront", params={})
             preview_response = self._send_cdp_command(
@@ -2633,7 +2638,7 @@ class ChromeDebugClient:
             return
         self.release_recommend_page()
         page = self._select_page(self.list_pages(), url_contains=url_contains)
-        ws = create_connection(page["webSocketDebuggerUrl"], timeout=10)
+        ws = self._connect_cdp(page["webSocketDebuggerUrl"], timeout=10)
         try:
             response = self._send_cdp_command(ws, "Page.bringToFront", {})
             if response.get("error"):
@@ -4182,7 +4187,7 @@ class ChromeDebugClient:
         return self._evaluate_json(websocket_url, expression, timeout=30)
 
     def _dispatch_mouse_click(self, websocket_url: str, x: float, y: float) -> None:
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             def send_event(params: dict[str, Any]) -> None:
                 self._message_id += 1
@@ -4243,7 +4248,7 @@ class ChromeDebugClient:
         control_y = (start_y + target_y) / 2 + random.uniform(-35.0, 35.0)
 
         # 建立 CDP 连接并通过命令确认机制依次派发真实输入事件
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             # 按 ease-out 缓动节奏逐帧发送 mouseMoved 事件
             for step in range(1, steps + 1):
@@ -4316,7 +4321,7 @@ class ChromeDebugClient:
         return {"x": target_x, "y": target_y}
 
     def _dispatch_mouse_drag(self, websocket_url: str, start_x: float, start_y: float, end_x: float, end_y: float) -> None:
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             def send_event(params: dict[str, Any]) -> None:
                 self._message_id += 1
@@ -4334,7 +4339,7 @@ class ChromeDebugClient:
             ws.close()
 
     def _dispatch_mouse_drag_precise(self, websocket_url: str, start_x: float, start_y: float, end_x: float, end_y: float) -> None:
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             def send_event(params: dict[str, Any], delay_seconds: float = 0.035) -> None:
                 self._message_id += 1
@@ -4380,7 +4385,7 @@ class ChromeDebugClient:
         total_weight = sum(weights)
 
         # 建立 CDP 会话先移动光标进入滚动容器，再分段发送 mouseWheel
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             # 用 6 至 10 步将光标平滑移动到悬停点
             move_steps = random.randint(6, 10)
@@ -4430,7 +4435,7 @@ class ChromeDebugClient:
         self._cursor_position = (hover_x, hover_y)
 
     def _dispatch_escape_key(self, websocket_url: str) -> None:
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             # 按下 Escape 键并等待 CDP 确认
             self._send_cdp_command(
@@ -5136,7 +5141,7 @@ class ChromeDebugClient:
             },
         }
         # 通过 CDP 渲染管线直接截屏，不触碰页面内的 canvas API
-        ws = create_connection(websocket_url, timeout=60)
+        ws = self._connect_cdp(websocket_url, timeout=60)
         try:
             response = self._send_cdp_command(ws, method="Page.captureScreenshot", params=params)
         finally:
@@ -5145,7 +5150,7 @@ class ChromeDebugClient:
         return "data:image/png;base64," + data if data else ""
 
     def _capture_page_screenshot(self, websocket_url: str, scale: float = 2) -> str:
-        ws = create_connection(websocket_url, timeout=60)
+        ws = self._connect_cdp(websocket_url, timeout=60)
         try:
             response = self._send_cdp_command(ws, method="Page.captureScreenshot",
                                               params={"format": "png", "captureBeyondViewport": False,
@@ -5586,7 +5591,7 @@ class ChromeDebugClient:
                 return message
 
     def _evaluate_json(self, websocket_url: str, expression: str, timeout: float = 5) -> dict[str, Any]:
-        ws = create_connection(websocket_url, timeout=timeout)
+        ws = self._connect_cdp(websocket_url, timeout=timeout)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -6116,7 +6121,6 @@ def build_chrome_launch_command(
     command = [
         str(chrome_path),
         f"--remote-debugging-port={port}",
-        "--remote-allow-origins=*",
         f"--user-data-dir={user_data_dir}",
     ]
     command.extend(urls or [])

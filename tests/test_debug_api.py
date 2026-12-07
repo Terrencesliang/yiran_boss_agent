@@ -95,8 +95,23 @@ def test_build_chrome_launch_command_uses_remote_debugging_flags() -> None:
 
     assert command[0].endswith("chrome.exe")
     assert "--remote-debugging-port=9222" in command
-    assert "--remote-allow-origins=*" in command
+    assert "--remote-allow-origins=*" not in command
     assert "--user-data-dir=D:\\BOSS直聘\\boss-agent\\.chrome-profile" in command
+
+
+def test_connect_cdp_suppresses_origin_header(monkeypatch) -> None:
+    captured = {}
+
+    def fake_create_connection(url, **kwargs):
+        captured["url"] = url
+        captured["kwargs"] = kwargs
+        return object()
+
+    monkeypatch.setattr("boss_agent.chrome_debug.create_connection", fake_create_connection)
+    ChromeDebugClient._connect_cdp("ws://127.0.0.1:9445/devtools/page/1", timeout=7)
+
+    assert captured["url"] == "ws://127.0.0.1:9445/devtools/page/1"
+    assert captured["kwargs"] == {"timeout": 7, "suppress_origin": True}
 
 
 def test_classify_page_detects_boss_chat_page() -> None:
