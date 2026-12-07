@@ -157,7 +157,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply({"error": str(error)}, 409)
             return
         if path == "/api/workspace":
-            summary = self.server.workbench.overview(owner=self.owner(required=False))
+            owner = self.owner(required=False)
+            summary = self.server.workbench.overview(owner=owner)
+            if owner is None:
+                # 未建会话时仅返回启动脚本探活所需的非敏感运行模式字段，不暴露候选人与运行结果
+                self.reply({
+                    "demo": summary.get("demo", False),
+                    "mode": summary.get("mode", "live"),
+                    "configured_parser": summary.get("configured_parser", "rule"),
+                    "session_required": True,
+                })
+                return
             self.reply({**summary, "boss_page_filter_options": BOSS_PAGE_FILTERS,
                         "boss_major_groups": {**BOSS_MAJOR_GROUPS, "页面快捷选项": BOSS_MAJOR_SHORTCUTS},
                         "review_study_enabled": getattr(self.server, "review_study", None) is not None})
@@ -166,6 +176,11 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(self.server.workbench.browser_status())
             return
         if path == "/api/reports":
+            try:
+                self.review_owner()
+            except ReviewAccessError as error:
+                self.reply({"error": str(error)}, 403)
+                return
             self.reply([] if getattr(self.server.workbench, "mock_dir", None) is not None else local_reports())
             return
         if path == "/api/catalog":
@@ -222,9 +237,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("任务内容过长或为空")
             payload = json.loads(self.rfile.read(length))
             workspace = self.server.workbench
+            if self.headers.get("X-Workbench") != "local-ui":
+                raise ValueError("请从工作台提交操作")
+            # 统一要求所有 POST 写操作与任务解析携带有效本地会话 Cookie
+            owner = self.review_owner()
             if self.path != "/api/plan":
-                if self.headers.get("X-Workbench") != "local-ui":
-                    raise ValueError("请从工作台提交操作")
                 if run or study:
                     if not isinstance(payload, dict):
                         raise ValueError("复核请求必须是对象")
@@ -234,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(self.change_plan(workspace, plan_action, payload))
                     return
                 if cancel_run:
-                    self.reply(workspace.cancel(cancel_run[1], owner=self.owner()))
+                    self.reply(workspace.cancel(cancel_run[1], owner=owner))
                     return
                 if self.path == "/api/job-policy":
                     self.reply(workspace.save_job_policy(payload))
@@ -264,7 +281,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = {
                     "/api/jobs": lambda: workspace.save_job(payload),
                     "/api/runs": lambda: workspace.enqueue(payload["action"], payload,
-                                                          owner=self.owner() if payload["action"] in {"preview", "greet"} else None),
+                                                          owner=owner if payload["action"] in {"preview", "greet"} else None),
                     "/api/scheduler": lambda: workspace.scheduler(payload["enabled"]),
                     "/api/disposition": lambda: workspace.disposition(payload["id"], payload["status"]),
                 }[self.path]()
@@ -273,9 +290,6 @@ class Handler(BaseHTTPRequestHandler):
             text, job = payload["request"], payload.get("job", "")
             record = None
             if "job_id" in payload:
-                if self.headers.get("X-Workbench") != "local-ui":
-                    raise ValueError("请从工作台提交操作")
-                owner = self.owner()
                 tab, generation = self.tab_revision(payload)
                 record = workspace.snapshots.job(payload["job_id"])
                 workspace.snapshots.invalidate(owner, tab, generation)
@@ -301,7 +315,13 @@ class Handler(BaseHTTPRequestHandler):
             if task.job and task.job != job:
                 raise ValueError("所选岗位与招聘指令中的岗位不一致。")
             task = replace(task, job=job, boss_page_filters=validate_boss_page_filters(payload.get("boss_page_filters", {})))
-            task = workspace.absorb_unresolved(task, payload.get("bonus_lines") or (), payload.get("core_lines") or ())
+            task = workspace.absorb_unresolved(
+                task,
+                payload.get("bonus_lines") or (),
+                payload.get("core_lines") or (),
+                metadata=parsed.metadata,
+                raw_text=text,
+            )
             # 勾选“筛选后自动打招呼”时，按工作台开关补足联系意图与人数上限
             task = workspace.auto_greet_task(task, payload.get("auto_greet") is True)
             # 按岗位配置的判定规则（核心全满足 / 核心达标+加分项补足 / 智能矩阵权重）
@@ -331,6 +351,8 @@ class Handler(BaseHTTPRequestHandler):
                 plan["blockers"].append("preview_requires_matching_rules")
                 plan["status"] = "needs_clarification"
             self.reply(result)
+        except ReviewAccessError as error:
+            self.reply({"error": str(error)}, 403)
         except (TypeError, ValueError, KeyError, AttributeError) as error:
             self.reply({"error": str(error)}, 400)
 

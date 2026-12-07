@@ -2446,14 +2446,18 @@ def _sleep_operation_delay(operation_delay_seconds: float) -> None:
 
 
 def _screenable_chat_resume_text(text: str) -> str:
+    # 过滤在线简历弹窗顶部操作栏文案与独立加载占位行，避免误杀有效简历正文
     chrome_labels = {"收藏", "取消收藏", "转发", "举报", "继续沟通", "不合适", "打招呼", "在线简历", "关闭"}
+    loading_line_pattern = re.compile(r"^(?:正在加载(?:中)?|加载中|loading)[.…]*$", re.I)
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    cleaned = "\n".join(line for line in lines if line not in chrome_labels)
-    if re.search(r"正在加载|加载中|^loading\b", cleaned, re.I | re.M):
-        return ""
-    # Canvas OCR often returns only the popup toolbar when the CV has not rendered.
+    cleaned_lines = [
+        line for line in lines
+        if line not in chrome_labels and not loading_line_pattern.match(line)
+    ]
+    cleaned = "\n".join(cleaned_lines)
+    # 画布未渲染完成时常只剩弹窗按钮或极短片段，校验长度与常见简历信号词
     if len(re.sub(r"\s+", "", cleaned)) < 10 or not re.search(
-        r"教育经历|工作经历|实习|项目经历|个人优势|专业|学历|本科|大专|硕士|博士|毕业|职责|任职|技能",
+        r"教育经历|工作经历|实习|项目经历|个人优势|专业|学历|本科|大专|硕士|博士|毕业|职责|任职|技能|求职期望|期望职位|年龄|岁|经验|在职|离职|公司",
         cleaned,
     ):
         return ""

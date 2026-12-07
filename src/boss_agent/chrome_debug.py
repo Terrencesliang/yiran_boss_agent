@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import base64
 import json
@@ -135,6 +135,11 @@ class ChromeDebugClient:
         # 记录上一次 CDP 鼠标停放坐标，用于生成连续的拟人移动轨迹
         self._cursor_position: tuple[float, float] | None = None
 
+    @staticmethod
+    def _connect_cdp(websocket_url: str, timeout: float = 5):
+        # 禁止 websocket-client 自动附带 Origin 头，使移除 --remote-allow-origins=* 后后端仍可直连 Chrome
+        return create_connection(websocket_url, timeout=timeout, suppress_origin=True)
+
     def version(self) -> dict[str, Any]:
         return self._get_json("/json/version", "version.json")
 
@@ -173,7 +178,7 @@ class ChromeDebugClient:
                     websocket = page["webSocketDebuggerUrl"]
                     state = self._chat_job_filter_state(websocket)
                     if state.get("trigger") or state.get("selected"):
-                        with closing(create_connection(websocket, timeout=5)) as connection:
+                        with closing(self._connect_cdp(websocket, timeout=5)) as connection:
                             self._send_cdp_command(connection, "Page.bringToFront", {})
                         return True
             time.sleep(0.3)
@@ -200,7 +205,7 @@ class ChromeDebugClient:
 })()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -234,7 +239,7 @@ class ChromeDebugClient:
 
         expression = build_capture_conversation_expression()
 
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -282,7 +287,7 @@ class ChromeDebugClient:
 }})()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -295,8 +300,9 @@ class ChromeDebugClient:
         runtime_result = response.get("result", {}).get("result", {})
         if "value" not in runtime_result:
             return {
-                "closed": False,
-                "selector": "resume_panel",
+                "filled": False,
+                "selector": ".chat-input",
+                "body": body,
                 "reason": "runtime_evaluate_no_value",
                 "response": response,
             }
@@ -310,7 +316,7 @@ class ChromeDebugClient:
             return {
                 "clicked": True,
                 "selector": ".op a.btn",
-                "text": "鍚屾剰",
+                "text": "同意",
             }
 
         pages = self.list_pages()
@@ -322,17 +328,17 @@ class ChromeDebugClient:
         expression = """
 (() => {
   const candidates = Array.from(document.querySelectorAll('.op a.btn, a.btn, button'))
-    .filter((el) => (el.innerText || '').trim() === '鍚屾剰');
+    .filter((el) => (el.innerText || '').trim() === '同意');
   const target = candidates[0];
   if (!target) {
-    return JSON.stringify({clicked: false, selector: '.op a.btn', text: '鍚屾剰', reason: 'not_found'});
+    return JSON.stringify({clicked: false, selector: '.op a.btn', text: '同意', reason: 'not_found'});
   }
   target.click();
-  return JSON.stringify({clicked: true, selector: '.op a.btn', text: '鍚屾剰'});
+  return JSON.stringify({clicked: true, selector: '.op a.btn', text: '同意'});
 })()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -342,35 +348,19 @@ class ChromeDebugClient:
         finally:
             ws.close()
 
-        result = response["result"]["result"]["value"]
-        payload = json.loads(result)
-        if not payload.get("closed"):
-            try:
-                self._dispatch_escape_key(websocket_url)
-                time.sleep(0.4)
-                verify = self._evaluate_json(
-                    websocket_url,
-                    """
-(() => {
-  const isVisible = (el) => {
-    if (!el) return false;
-    const rect = el.getBoundingClientRect();
-    const style = window.getComputedStyle(el);
-    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-  };
-  const stillOpen = Array.from(document.querySelectorAll('.resume-common-dialog, .search-resume, .boss-popup__wrapper, .dialog-wrap.active'))
-    .some(isVisible);
-  return JSON.stringify({ stillOpen });
-})()
-""".strip(),
-                    timeout=5,
-                )
-                if not verify.get("stillOpen"):
-                    return {**payload, "closed": True, "escapeFallback": True}
-                return {**payload, "escapeFallback": True, "verify": verify}
-            except Exception as exc:
-                return {**payload, "escapeFallback": False, "escapeError": str(exc)}
-        return payload
+        runtime_result = response.get("result", {}).get("result", {})
+        if "value" not in runtime_result:
+            return {
+                "clicked": False,
+                "selector": ".op a.btn",
+                "text": "同意",
+                "reason": "runtime_evaluate_no_value",
+                "response": response,
+            }
+        result = runtime_result["value"]
+        if isinstance(result, dict):
+            return result
+        return json.loads(result)
 
     def detect_resume_consent_prompt(self, url_contains: str | None = None) -> dict[str, Any]:
         if self.mock_dir is not None:
@@ -403,14 +393,14 @@ class ChromeDebugClient:
       && style.display !== 'none';
   };
   const agreeButton = Array.from(document.querySelectorAll('.op a.btn, a.btn, button'))
-    .find((el) => text(el) === '鍚屾剰' && isVisible(el));
+    .find((el) => text(el) === '同意' && isVisible(el));
   const rejectButton = Array.from(document.querySelectorAll('.op a.btn, a.btn, button'))
-    .find((el) => text(el) === '鎷掔粷' && isVisible(el));
+    .find((el) => text(el) === '拒绝' && isVisible(el));
   const container = agreeButton?.closest('.item-resume, .message-item, .op') || rejectButton?.closest('.item-resume, .message-item, .op');
   const containerText = text(container);
   const promptVisible = Boolean(
     (agreeButton && rejectButton)
-    || containerText.includes('瀵规柟鎯冲彂閫侀檮浠剁畝鍘嗙粰鎮紝鎮ㄦ槸鍚﹀悓鎰?)
+    || containerText.includes('对方想发送附件简历给您，您是否同意')
   );
   return JSON.stringify({
     visible: promptVisible,
@@ -421,7 +411,7 @@ class ChromeDebugClient:
 })()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -434,8 +424,10 @@ class ChromeDebugClient:
         runtime_result = response.get("result", {}).get("result", {})
         if "value" not in runtime_result:
             return {
-                "closed": False,
-                "selector": "resume_panel",
+                "visible": False,
+                "text": "",
+                "hasAgreeButton": False,
+                "hasRejectButton": False,
                 "reason": "runtime_evaluate_no_value",
                 "response": response,
             }
@@ -454,7 +446,7 @@ class ChromeDebugClient:
         if not websocket_url:
             raise ValueError("Selected page does not have webSocketDebuggerUrl")
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             self._send_cdp_command(ws, "Network.enable", {})
             response = self._send_cdp_command(
@@ -504,7 +496,7 @@ class ChromeDebugClient:
 
     def capture_inbox(self, url_contains: str | None = None, filter_label: str | None = None) -> dict[str, Any]:
         if self.mock_dir is not None:
-            fixture_name = "inbox_all_today.json" if filter_label == "鍏ㄩ儴" else "inbox_unread.json"
+            fixture_name = "inbox_all_today.json" if filter_label == "全部" else "inbox_unread.json"
             return json.loads((self.mock_dir / fixture_name).read_text(encoding="utf-8"))
 
         pages = self.list_pages()
@@ -542,7 +534,7 @@ class ChromeDebugClient:
 })()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -559,7 +551,7 @@ class ChromeDebugClient:
         return payload
 
     def capture_unread_inbox(self, url_contains: str | None = None) -> dict[str, Any]:
-        return self.capture_inbox(url_contains=url_contains, filter_label="鏈")
+        return self.capture_inbox(url_contains=url_contains, filter_label="未读")
 
     def capture_inbox_scrolled(
         self,
@@ -664,7 +656,7 @@ class ChromeDebugClient:
 }})()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -758,7 +750,7 @@ class ChromeDebugClient:
 }})()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -853,7 +845,7 @@ class ChromeDebugClient:
 }})()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -931,7 +923,7 @@ class ChromeDebugClient:
 }})()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -1007,7 +999,7 @@ class ChromeDebugClient:
 })()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -1080,9 +1072,9 @@ class ChromeDebugClient:
     def capture_job_filter_options(self, url_contains: str | None = None) -> dict[str, Any]:
         if self.mock_dir is not None:
             return {
-                "selected": "鍏ㄩ儴鑱屼綅",
+                "selected": "全部职位",
                 "opened": False,
-                "options": ["鍏ㄩ儴鑱屼綅", "鏂囧憳 _ 鐝犳捣 5-6K"],
+                "options": ["全部职位", "文员 _ 珠海 5-6K"],
             }
 
         pages = self.list_pages()
@@ -1110,7 +1102,7 @@ class ChromeDebugClient:
                 "switched": True,
                 "jobText": job_text,
                 "selected": job_text,
-                "options": ["鍏ㄩ儴鑱屼綅", "鏂囧憳 _ 鐝犳捣 5-6K"],
+                "options": ["全部职位", "文员 _ 珠海 5-6K"],
             }
 
         pages = self.list_pages()
@@ -2133,7 +2125,7 @@ class ChromeDebugClient:
                 "jobText": job_text,
                 "selected": job_text,
                 "jobId": expected_job_id,
-                "options": [job_text, "缁惧じ绗傞崚鍡涙敘閿涘牏绶ㄦ俊鍡礆"],
+                "options": [job_text, "线上分销（美妆）"],
                 "mock": True,
             }
 
@@ -2283,7 +2275,7 @@ class ChromeDebugClient:
 })()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -2369,7 +2361,7 @@ class ChromeDebugClient:
   const candidates = [];
   for (const root of roots) {
     for (const el of Array.from(root.querySelectorAll('button, a, span, div, [role="button"]'))) {
-      const label = text(el).replace(/\s+/g, '');
+      const label = text(el).replace(/\\s+/g, '');
       if (label === '在线简历') {
         const rect = el.getBoundingClientRect();
         candidates.push({ el, area: rect.width * rect.height });
@@ -2432,7 +2424,7 @@ class ChromeDebugClient:
     || document;
   const commonButton = document.querySelector('.conversation-operate .toolbar-icon.changyongyu')
     || Array.from(root.querySelectorAll('.operate-icon-item, button, a, span, div, [role="button"]'))
-      .find((el) => isVisible(el) && text(el).replace(/\s+/g, '') === '常用语');
+      .find((el) => isVisible(el) && text(el).replace(/\\s+/g, '') === '常用语');
   if (!commonButton) {
     return JSON.stringify({
       clicked: false,
@@ -2466,7 +2458,7 @@ class ChromeDebugClient:
     .filter(isVisible)
     .map((el) => ({ el, value: text(el), className: String(el.className || '') }))
     .filter((item) => {
-      const value = item.value.replace(/\s+/g, ' ').trim();
+      const value = item.value.replace(/\\s+/g, ' ').trim();
       if (!value) return false;
       if (value.includes('常用语') || value.includes('快捷回复') || value.includes('话术')) return false;
       if (value.includes('添加') || value.includes('管理') || value.includes('搜索') || value.includes('设置')) return false;
@@ -2519,7 +2511,7 @@ class ChromeDebugClient:
 })()
 """.strip()
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -2546,7 +2538,7 @@ class ChromeDebugClient:
         if not websocket_url:
             raise ValueError("Selected page does not have webSocketDebuggerUrl")
 
-        ws = create_connection(websocket_url, timeout=5)
+        ws = self._connect_cdp(websocket_url, timeout=5)
         try:
             self._send_cdp_command(ws, method="Page.bringToFront", params={})
             preview_response = self._send_cdp_command(
@@ -2646,7 +2638,7 @@ class ChromeDebugClient:
             return
         self.release_recommend_page()
         page = self._select_page(self.list_pages(), url_contains=url_contains)
-        ws = create_connection(page["webSocketDebuggerUrl"], timeout=10)
+        ws = self._connect_cdp(page["webSocketDebuggerUrl"], timeout=10)
         try:
             response = self._send_cdp_command(ws, "Page.bringToFront", {})
             if response.get("error"):
@@ -3028,32 +3020,25 @@ class ChromeDebugClient:
 
     @staticmethod
     def _normalize_recommend_filter_key(key: str) -> str:
+        # 统一规范英文与中文筛选别名，避免键名分叉
         raw = str(key or "").strip().lower()
         aliases = {
-            "salary": "钖祫寰呴亣",
-            "钖祫": "钖祫寰呴亣",
-            "钖祫寰呴亣[鍗曢€塢": "钖祫寰呴亣",
-            "experience": "缁忛獙瑕佹眰",
-            "缁忛獙": "缁忛獙瑕佹眰",
-            "宸ヤ綔缁忛獙": "缁忛獙瑕佹眰",
-            "education": "瀛﹀巻瑕佹眰",
-            "degree": "瀛﹀巻瑕佹眰",
-            "瀛﹀巻": "瀛﹀巻瑕佹眰",
-            "active": "\u6d3b\u8dc3\u5ea6",
-            "\u6d3b\u8dc3": "\u6d3b\u8dc3\u5ea6",
-        }
-        aliases.update({
+            "salary": "薪资待遇",
             "薪资": "薪资待遇",
             "薪资待遇": "薪资待遇",
             "薪资待遇[单选]": "薪资待遇",
+            "experience": "经验要求",
             "经验": "经验要求",
             "工作经验": "经验要求",
             "经验要求": "经验要求",
+            "education": "学历要求",
+            "degree": "学历要求",
             "学历": "学历要求",
             "学历要求": "学历要求",
+            "active": "活跃度",
             "活跃": "活跃度",
             "活跃度": "活跃度",
-        })
+        }
         return aliases.get(raw, str(key or "").strip())
 
     def _verify_recommend_result_filters(
@@ -3288,7 +3273,7 @@ class ChromeDebugClient:
     @staticmethod
     def _is_age_filter_key(key: str) -> bool:
         normalized = str(key or "").strip().lower()
-        age_labels = ("\u5e74\u9f84", "\u5e74\u7eaa", "age", "骞撮緞", "骞寸邯")
+        age_labels = ("年龄", "年纪", "age")
         return any(label.lower() in normalized for label in age_labels)
 
     @staticmethod
@@ -3887,7 +3872,7 @@ class ChromeDebugClient:
       const x = frameRect.left + rect.left + rect.width / 2;
       const railRight = railRect ? frameRect.left + railRect.right : 0;
       const nearRightEdge = railRight ? Math.abs(x - railRight) <= Math.max(6, rect.width + 2) : false;
-      const isUnlimited = combined.includes('不限') || combined.includes('涓嶉檺') || (!match && nearRightEdge);
+      const isUnlimited = combined.includes('不限') || (!match && nearRightEdge);
       return {
         x,
         y: frameRect.top + rect.top + rect.height / 2,
@@ -4121,9 +4106,9 @@ class ChromeDebugClient:
   const lines = (el) => text(el).split('\\n').map((line) => line.trim()).filter(Boolean);
   const hasTargetName = (el) => lines(el).includes(targetName);
   const statusFrom = (raw) => {{
-    if (raw.includes('缁х画娌熼€?)) return '缁х画娌熼€?;
-    if (raw.includes('宸叉墦鎷涘懠')) return '宸叉墦鎷涘懠';
-    if (raw.includes('鎵撴嫑鍛?)) return '鎵撴嫑鍛?;
+    if (raw.includes('继续沟通')) return '继续沟通';
+    if (raw.includes('已打招呼')) return '已打招呼';
+    if (raw.includes('打招呼')) return '打招呼';
     return '';
   }};
   const candidateSelectors = [
@@ -4145,7 +4130,7 @@ class ChromeDebugClient:
     return cards.sort((a, b) => text(a).length - text(b).length);
   }};
   const findButton = (card) => Array.from(card.querySelectorAll('button.btn-greet, button, a, span, div'))
-    .filter((el) => isVisible(el) && text(el) === '鎵撴嫑鍛?)
+    .filter((el) => isVisible(el) && text(el) === '打招呼')
     .sort((a, b) => {{
       const ar = a.getBoundingClientRect();
       const br = b.getBoundingClientRect();
@@ -4202,7 +4187,7 @@ class ChromeDebugClient:
         return self._evaluate_json(websocket_url, expression, timeout=30)
 
     def _dispatch_mouse_click(self, websocket_url: str, x: float, y: float) -> None:
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             def send_event(params: dict[str, Any]) -> None:
                 self._message_id += 1
@@ -4263,7 +4248,7 @@ class ChromeDebugClient:
         control_y = (start_y + target_y) / 2 + random.uniform(-35.0, 35.0)
 
         # 建立 CDP 连接并通过命令确认机制依次派发真实输入事件
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             # 按 ease-out 缓动节奏逐帧发送 mouseMoved 事件
             for step in range(1, steps + 1):
@@ -4336,7 +4321,7 @@ class ChromeDebugClient:
         return {"x": target_x, "y": target_y}
 
     def _dispatch_mouse_drag(self, websocket_url: str, start_x: float, start_y: float, end_x: float, end_y: float) -> None:
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             def send_event(params: dict[str, Any]) -> None:
                 self._message_id += 1
@@ -4354,7 +4339,7 @@ class ChromeDebugClient:
             ws.close()
 
     def _dispatch_mouse_drag_precise(self, websocket_url: str, start_x: float, start_y: float, end_x: float, end_y: float) -> None:
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             def send_event(params: dict[str, Any], delay_seconds: float = 0.035) -> None:
                 self._message_id += 1
@@ -4400,7 +4385,7 @@ class ChromeDebugClient:
         total_weight = sum(weights)
 
         # 建立 CDP 会话先移动光标进入滚动容器，再分段发送 mouseWheel
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             # 用 6 至 10 步将光标平滑移动到悬停点
             move_steps = random.randint(6, 10)
@@ -4450,7 +4435,7 @@ class ChromeDebugClient:
         self._cursor_position = (hover_x, hover_y)
 
     def _dispatch_escape_key(self, websocket_url: str) -> None:
-        ws = create_connection(websocket_url, timeout=10)
+        ws = self._connect_cdp(websocket_url, timeout=10)
         try:
             # 按下 Escape 键并等待 CDP 确认
             self._send_cdp_command(
@@ -4836,7 +4821,7 @@ class ChromeDebugClient:
         raw = str(preview or "").strip()
         if not raw:
             return False
-        loading_markers = ("\u6b63\u5728\u52a0\u8f7d", "姝ｅ湪鍔犺浇", "loading")
+        loading_markers = ("正在加载", "loading")
         action_lines = {
             "\u6536\u85cf",
             "\u8f6c\u53d1",
@@ -4902,7 +4887,7 @@ class ChromeDebugClient:
         if not text:
             return resume
         raw = str(resume.get("rawTextPreview") or "").strip()
-        merged = "\n\n".join(part for part in [raw, "OCR绠€鍘嗗叏鏂嘰n" + text] if part)
+        merged = "\n\n".join(part for part in [raw, "OCR简历全文\n" + text] if part)
         return {
             **resume,
             "ocrText": text,
@@ -4924,6 +4909,8 @@ class ChromeDebugClient:
         fallback_reason = ""
         max_segments = 24
         previous_scroll_top: float | None = None
+        reset_attempted = False
+        stalled_retries = 0
 
         for _ in range(max_segments):
             try:
@@ -4947,10 +4934,49 @@ class ChromeDebugClient:
             if float(clip.get("width", 0)) < 20 or float(clip.get("height", 0)) < 20:
                 fallback_reason = "canvas_clip_invalid"
                 break
-            # 按 Canvas 在视口内的可见区域直接截 PNG
-            data_url = self._capture_clip_screenshot(websocket_url, clip, scale=2.0)
             scroll_info = view.get("scrollContainer") or {}
             scroll_top = scroll_info.get("scrollTop")
+            client_height = float(scroll_info.get("clientHeight", 0) or 0)
+            scroll_height = float(scroll_info.get("scrollHeight", 0) or 0)
+            current_top = float(scroll_top or 0)
+            wheel_target = scroll_info.get("wheelTarget") or {
+                "x": float(clip["x"]) + float(clip["width"]) / 2,
+                "y": float(clip["y"]) + float(clip["height"]) / 2,
+                "width": float(clip["width"]),
+                "height": float(clip["height"]),
+            }
+            # 若首次进入时弹窗未在顶部，先用真实向上滚轮复位到开头避免漏抓上半部分
+            if not segments and not reset_attempted and scroll_info and current_top > 20:
+                reset_attempted = True
+                self._dispatch_human_mouse_wheel(
+                    websocket_url,
+                    float(wheel_target["x"]),
+                    float(wheel_target["y"]),
+                    -current_top,
+                    width=float(wheel_target.get("width", 0)),
+                    height=float(wheel_target.get("height", 0)),
+                )
+                time.sleep(random.uniform(0.5, 0.8))
+                continue
+            # 若上一轮向下滚轮后滚动位置未推进，改向画布中心重试一次再决定结束，防止提前截断漏掉底部学历
+            if previous_scroll_top is not None and current_top <= previous_scroll_top + 1:
+                if stalled_retries == 0 and scroll_info and current_top + client_height < scroll_height - 6:
+                    stalled_retries += 1
+                    retry_delta = max(160.0, client_height * random.uniform(0.68, 0.78))
+                    self._dispatch_human_mouse_wheel(
+                        websocket_url,
+                        float(clip["x"]) + float(clip["width"]) / 2,
+                        float(clip["y"]) + float(clip["height"]) / 2,
+                        retry_delta,
+                        width=float(clip["width"]),
+                        height=float(clip["height"]),
+                    )
+                    time.sleep(random.uniform(0.65, 1.1))
+                    continue
+                break
+            stalled_retries = 0
+            # 按 Canvas 在视口内的可见区域直接截 PNG
+            data_url = self._capture_clip_screenshot(websocket_url, clip, scale=2.0)
             if scroll_top is not None:
                 positions.append(scroll_top)
             segments.append({
@@ -4967,24 +4993,13 @@ class ChromeDebugClient:
             if scroll_info:
                 last_scroll_container = {**scroll_info, "positions": list(positions)}
             # 无可滚动容器或已滚动至底部时结束采集
-            client_height = float(scroll_info.get("clientHeight", 0) or 0)
-            scroll_height = float(scroll_info.get("scrollHeight", 0) or 0)
             if not scroll_info or scroll_height <= client_height + 6:
                 break
-            current_top = float(scroll_top or 0)
             if current_top + client_height >= scroll_height - 6:
-                break
-            if previous_scroll_top is not None and current_top <= previous_scroll_top + 1:
                 break
             previous_scroll_top = current_top
             # 计算本段自然滚轮步距并向简历滚动容器派发真实 mouseWheel 事件
             step_delta = max(160.0, client_height * random.uniform(0.68, 0.78))
-            wheel_target = scroll_info.get("wheelTarget") or {
-                "x": float(clip["x"]) + float(clip["width"]) / 2,
-                "y": float(clip["y"]) + float(clip["height"]) / 2,
-                "width": float(clip["width"]),
-                "height": float(clip["height"]),
-            }
             self._dispatch_human_mouse_wheel(
                 websocket_url,
                 float(wheel_target["x"]),
@@ -5009,6 +5024,30 @@ class ChromeDebugClient:
                 if segment_result.get("status") != "ok":
                     errors.append(segment_result)
             merged_text = self._merge_ocr_segment_texts(texts)
+            # 若仅采到单屏且 OCR 全空（常见于刚打开时画布仍在绘制），稍作等待后补截一次
+            if not merged_text and len(segments) == 1:
+                time.sleep(0.8)
+                try:
+                    retry_view = self._evaluate_json(
+                        websocket_url,
+                        build_inspect_recommend_canvas_viewport_expression(),
+                        timeout=10,
+                    )
+                except Exception:
+                    retry_view = {}
+                retry_clip = retry_view.get("clip") or {}
+                if retry_view.get("found") and float(retry_clip.get("width", 0)) >= 20 and float(retry_clip.get("height", 0)) >= 20:
+                    retry_url = self._capture_clip_screenshot(websocket_url, retry_clip, scale=2.0)
+                    if retry_url:
+                        retry_result = self._ocr_canvas_data_url_segment(
+                            {**segments[0], "dataUrl": retry_url},
+                            tesseract=tesseract,
+                        )
+                        retry_text = str(retry_result.get("text") or "").strip()
+                        if retry_text:
+                            ocr_segments = [retry_result]
+                            errors = [] if retry_result.get("status") == "ok" else [retry_result]
+                            merged_text = self._merge_ocr_segment_texts([retry_text])
             if merged_text:
                 status = "ok" if not errors else "partial"
                 return {
@@ -5102,7 +5141,7 @@ class ChromeDebugClient:
             },
         }
         # 通过 CDP 渲染管线直接截屏，不触碰页面内的 canvas API
-        ws = create_connection(websocket_url, timeout=60)
+        ws = self._connect_cdp(websocket_url, timeout=60)
         try:
             response = self._send_cdp_command(ws, method="Page.captureScreenshot", params=params)
         finally:
@@ -5111,7 +5150,7 @@ class ChromeDebugClient:
         return "data:image/png;base64," + data if data else ""
 
     def _capture_page_screenshot(self, websocket_url: str, scale: float = 2) -> str:
-        ws = create_connection(websocket_url, timeout=60)
+        ws = self._connect_cdp(websocket_url, timeout=60)
         try:
             response = self._send_cdp_command(ws, method="Page.captureScreenshot",
                                               params={"format": "png", "captureBeyondViewport": False,
@@ -5241,8 +5280,8 @@ class ChromeDebugClient:
         text = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
         for _ in range(4):
             text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
-        text = re.sub(r"(?<=[\u4e00-\u9fff])\s+([锛屻€傦紱锛氥€侊級])", r"\1", text)
-        text = re.sub(r"([锛圿)\s+(?=[\u4e00-\u9fff])", r"\1", text)
+        text = re.sub(r"(?<=[\u4e00-\u9fff])\s+([，。；：、）])", r"\1", text)
+        text = re.sub(r"([（])\s+(?=[\u4e00-\u9fff])", r"\1", text)
         text = re.sub(r"[ \t]+", " ", text)
         lines = [line.strip() for line in text.split("\n")]
         return "\n".join(line for line in lines if line).strip()
@@ -5552,7 +5591,7 @@ class ChromeDebugClient:
                 return message
 
     def _evaluate_json(self, websocket_url: str, expression: str, timeout: float = 5) -> dict[str, Any]:
-        ws = create_connection(websocket_url, timeout=timeout)
+        ws = self._connect_cdp(websocket_url, timeout=timeout)
         try:
             response = self._send_cdp_command(
                 ws,
@@ -6082,7 +6121,6 @@ def build_chrome_launch_command(
     command = [
         str(chrome_path),
         f"--remote-debugging-port={port}",
-        "--remote-allow-origins=*",
         f"--user-data-dir={user_data_dir}",
     ]
     command.extend(urls or [])
@@ -6161,7 +6199,7 @@ def build_attachment_preview_probe_expression() -> str:
   }
 
   const previewButton = Array.from(document.querySelectorAll('.card-btn')).find(
-    (node) => (node.innerText || '').trim() === '鐐瑰嚮棰勮闄勪欢绠€鍘?
+    (node) => (node.innerText || '').trim() === '点击预览附件简历'
   );
   if (!previewButton) {
     return JSON.stringify({ found: false });
@@ -6269,8 +6307,8 @@ def build_apply_recommend_filters_expression(
       .filter(Boolean);
   }};
   const normalizeComparable = (value) => String(value || '')
-    .replace(/\s+/g, '')
-    .replace(/[\\[\\]銆愩€戯紙锛?)]/g, '')
+    .replace(/\\s+/g, '')
+    .replace(/[\\[\\]【】（）()]/g, '')
     .toLowerCase();
   const canonicalFilterLabel = (key) => {{
     const aliasMap = {{
@@ -6294,21 +6332,21 @@ def build_apply_recommend_filters_expression(
     return aliasMap[raw] || aliasMap[raw.toLowerCase()] || raw;
   }};
   const normalizeFilterLabel = (value) => String(value || '')
-    .replace(/\s+/g, '')
-    .replace(/[\\[\\]銆愩€戯紙锛?)]/g, '');
+    .replace(/\\s+/g, '')
+    .replace(/[\\[\\]【】（）()]/g, '');
   const findFilterItem = (key) => {{
     const aliases = {{
-      education: '瀛﹀巻瑕佹眰',
-      degree: '瀛﹀巻瑕佹眰',
-      activity: '\u6d3b\u8dc3\u5ea6',
-      active: '\u6d3b\u8dc3\u5ea6',
-      gender: '鎬у埆',
-      status: '姹傝亴鎰忓悜',
-      salary: '钖祫寰呴亣',
-      experience: '缁忛獙瑕佹眰',
-      school: '闄㈡牎',
-      major: '涓撲笟',
-      keyword: '\u725b\u4eba\u5173\u952e\u8bcd'
+      education: '学历要求',
+      degree: '学历要求',
+      activity: '活跃度',
+      active: '活跃度',
+      gender: '性别',
+      status: '求职意向',
+      salary: '薪资待遇',
+      experience: '经验要求',
+      school: '院校',
+      major: '专业',
+      keyword: '牛人关键词'
     }};
     const normalizedKey = aliases[String(key || '').trim().toLowerCase()] || String(key || '').trim();
     const comparableKey = normalizeFilterLabel(normalizedKey);
@@ -6339,8 +6377,8 @@ def build_apply_recommend_filters_expression(
       '\u725b\u4eba\u5173\u952e\u8bcd': '\u725b\u4eba\u5173\u952e\u8bcd'
     }};
     const normalize = (value) => String(value || '')
-      .replace(/\s+/g, '')
-      .replace(/[\[\]銆愩€戯紙锛?)]/g, '')
+      .replace(/\\s+/g, '')
+      .replace(/[\\[\\]【】（）()]/g, '')
       .toLowerCase();
     const raw = String(key || '').trim();
     const wanted = normalize(aliasMap[raw] || aliasMap[raw.toLowerCase()] || raw);
@@ -6371,10 +6409,10 @@ def build_apply_recommend_filters_expression(
   }};
   const strictGroup = (key) => visibleNodes('.filter-panel .filter-item, .filter-panel .condition-item').find(el => {{
     const label = text(el.querySelector('.name, .filter-name, .label') || el.firstElementChild);
-    return label.replace(/[\s]/g,'').replace(/[\[【（(]单选[\]】）)]$/, '') === key;
+    return label.replace(/[\\s]/g,'').replace(/[\\[【（(]单选[\\]】）)]$/, '') === key;
   }}) || null;
   const filterGroup = key => strictKeys.has(key)?strictGroup(key):(findFilterItemV2(key) || findFilterItem(key));
-  const sameOption = (first, second) => first.replace(/\s+/g,'') === second.replace(/\s+/g,'');
+  const sameOption = (first, second) => first.replace(/\\s+/g,'') === second.replace(/\\s+/g,'');
   const findOption = (scope, value, exact = false) => {{
     const selectors = '.option, .default, .operate-btn, button, a, span, label, li';
     const normalizedValue = String(value || '').trim().toLowerCase();
@@ -6682,7 +6720,7 @@ def build_apply_recommend_filters_expression(
     if (!match) return null;
     return {{ min: Number(match[1]), max: Number(match[2]) }};
   }};
-  const isAgeFilterKey = (key) => ['\u5e74\u9f84', '\u5e74\u7eaa', 'age', '骞撮緞', '骞寸邯'].some((label) => String(key).toLowerCase().includes(label.toLowerCase()));
+  const isAgeFilterKey = (key) => ['年龄', '年纪', 'age'].some((label) => String(key).toLowerCase().includes(label.toLowerCase()));
   const nearestText = (el) => text(el.closest('.form-item, .filter-item, .condition-item, .dropdown, .select, li, div'));
   const dispatchMouse = (target, type, x, y, buttons = 1) => {{
     target.dispatchEvent(new rootWindow.MouseEvent(type, {{
@@ -6771,7 +6809,7 @@ def build_apply_recommend_filters_expression(
       const placeholder = el.getAttribute('placeholder') || '';
       const aria = el.getAttribute('aria-label') || '';
       const parentText = nearestText(el);
-      return /骞撮緞|宀亅鏈€灏弢鏈€澶min|max|寮€濮媩缁撴潫/.test(`${{placeholder}} ${{aria}} ${{parentText}}`);
+      return /年龄|岁|最小|最大|min|max|开始|结束/.test(`${{placeholder}} ${{aria}} ${{parentText}}`);
     }});
     const targets = ageInputs.length >= 2 ? ageInputs.slice(0, 2) : inputs.slice(-2);
     if (targets.length < 2) return {{ applied: false, reason: 'age_inputs_not_found' }};
@@ -6790,7 +6828,7 @@ def build_apply_recommend_filters_expression(
     }}
     await delay(actionDelayMs || 1000);
     const ageTrigger = visibleNodes('.filter-item.age, .filter-item, button, a, span, label, li, div')
-      .find((el) => text(el) === '骞撮緞' || text(el).startsWith('骞撮緞\\n') || text(el).includes('骞撮緞'));
+      .find((el) => text(el) === '年龄' || text(el).startsWith('年龄\\n') || text(el).includes('年龄'));
     if (!ageTrigger) return {{ applied: false, reason: 'age_trigger_not_found', filterOpened: Boolean(rootDocument.querySelector('.filter-panel')) }};
 
     const sliderResult = applyAgeSlider(range);
@@ -6922,8 +6960,8 @@ def build_apply_recommend_filters_expression(
     return false;
   }};
   const applied = {{
-    jobTitle: setInput(['鑱屼綅', '宀椾綅', '鎼滅储鐗涗汉'], jobTitle),
-    city: setInput(['鍩庡競', '鍦扮偣', '鏈熸湜鍩庡競'], city)
+    jobTitle: setInput(['职位', '岗位', '搜索牛人'], jobTitle),
+    city: setInput(['城市', '地点', '期望城市'], city)
   }};
   const appliedFilters = [];
   const missingFilters = [];
@@ -7224,12 +7262,12 @@ def build_capture_recommend_candidates_expression(max_count: int) -> str:
     const candidateName = text(el.querySelector('.name, .geek-name, [class*="name"]')) || lines[0] || '';
     return {{
       candidateName,
-      expectedTitle: firstLineMatching(lines, [/鏈熸湜/, /姹傝亴/, /宀椾綅/, /杩愯惀/, /缁忕悊/, /涓撳憳/]),
-      expectedCity: firstLineMatching(lines, [/娣卞湷|骞垮窞|涓婃捣|鍖椾含|鏉窞|鎴愰兘|涓滆帪|浣涘北/]),
-      experience: firstLineMatching(lines, [/缁忛獙|骞?]),
-      education: firstLineMatching(lines, [/鏈|澶т笓|纭曞＋|鐮旂┒鐢焲鍗氬＋|瀛﹀巻/]),
+      expectedTitle: firstLineMatching(lines, [/期望/, /求职/, /岗位/, /运营/, /经理/, /专员/]),
+      expectedCity: firstLineMatching(lines, [/深圳|广州|上海|北京|杭州|成都|东莞|佛山/]),
+      experience: firstLineMatching(lines, [/经验|年/]),
+      education: firstLineMatching(lines, [/本科|大专|硕士|研究生|博士|学历/]),
       tags,
-      activeStatus: firstLineMatching(lines, [/鍦ㄧ嚎|娲昏穬|鍒氬垰|浠婃棩|鏈懆|杩戞湡/]),
+      activeStatus: firstLineMatching(lines, [/在线|活跃|刚刚|今日|本周|近期/]),
       detailTextPreview: raw.slice(0, 500),
       cardIndex: index,
       candidateId: el.getAttribute('data-geekid') || el.getAttribute('data-geek-id') || el.getAttribute('data-id') || ''
@@ -7321,7 +7359,7 @@ def build_capture_recommend_candidates_expression_v2(max_count: int, *, minimize
       .map(text)
       .filter(Boolean)
       .slice(0, 12);
-    const salary = firstLineMatching(lines, [/\\d+\\s*-\\s*\\d+\\s*[kK]/, /闈㈣/]);
+    const salary = firstLineMatching(lines, [/\\d+\\s*-\\s*\\d+\\s*[kK]/, /面议/]);
     const candidateName = text(el.querySelector('.name, .geek-name, [class*="name"]'))
       || (salary && lines[1])
       || lines.find((line, idx) => idx > 0 && line.length <= 12 && !/\\d+\\s*-\\s*\\d+\\s*[kK]/.test(line))
@@ -7330,13 +7368,13 @@ def build_capture_recommend_candidates_expression_v2(max_count: int, *, minimize
     return {{
       candidateName,
       salary,
-      expectedTitle: firstLineMatching(lines, [/鏈熸湜/, /姹傝亴/, /宀椾綅/, /鑱屼綅/, /杩愯惀/, /缁忕悊/, /涓撳憳/]),
-      expectedCity: firstLineMatching(lines, [/娣卞湷|骞垮窞|涓婃捣|鍖椾含|鏉窞|鎴愰兘|涓滆帪|浣涘北/]),
-      experience: firstLineMatching(lines, [/\u7ecf\u9a8c|\\d+\u5e74/]),
-      education: firstLineMatching(lines, [/鏈|澶т笓|纭曞＋|鐮旂┒鐢焲鍗氬＋|楂樹腑|涓笓|瀛﹀巻/]),
-      age: firstLineMatching(lines, [/\\d+\\s*\u5c81/]),
+      expectedTitle: firstLineMatching(lines, [/期望/, /求职/, /岗位/, /职位/, /运营/, /经理/, /专员/]),
+      expectedCity: firstLineMatching(lines, [/深圳|广州|上海|北京|杭州|成都|东莞|佛山/]),
+      experience: firstLineMatching(lines, [/经验|\\d+年/]),
+      education: firstLineMatching(lines, [/本科|大专|硕士|研究生|博士|高中|中专|学历/]),
+      age: firstLineMatching(lines, [/\\d+\\s*岁/]),
       tags,
-      activeStatus: firstLineMatching(lines, [/鍦ㄧ嚎|娲昏穬|鍒氬垰|浠婃棩|鏈懆|杩戞湡/]),
+      activeStatus: firstLineMatching(lines, [/在线|活跃|刚刚|今日|本周|近期/]),
       detailTextPreview: raw.slice(0, 800),
       cardIndex: index,
       candidateId: cardIdentity(el) || el.getAttribute('data-id') || ''
@@ -7391,10 +7429,10 @@ def build_capture_recommend_resume_cards_expression(max_scrolls: int) -> str:
   const scroller = doc.scrollingElement || doc.body;
   const text = (el) => el ? String(el.innerText || el.textContent || '').trim() : '';
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const hasSalaryLine = (line) => /(?:\\d+-\\d+K|闈㈣)/.test(line || '');
-  const looksLikeSectionTitle = (line) => /涓轰綘鎺ㄨ崘|褰撳墠鑱屼綅|鐗涗汉/.test(line || '');
+  const hasSalaryLine = (line) => /(?:\\d+-\\d+K|面议)/.test(line || '');
+  const looksLikeSectionTitle = (line) => /为你推荐|当前职位|牛人/.test(line || '');
   const degreeLine = (lines) => lines.find((line) =>
-    line.includes('宀?) && ['鏈', '澶т笓', '纭曞＋', '鍗氬＋', '鐮旂┒鐢?].some((degree) => line.includes(degree))
+    line.includes('岁') && ['本科', '大专', '硕士', '博士', '研究生'].some((degree) => line.includes(degree))
   ) || '';
   const parseCard = (el, index) => {{
     const raw = text(el);
@@ -7413,7 +7451,7 @@ def build_capture_recommend_resume_cards_expression(max_scrolls: int) -> str:
     cards.forEach((card, index) => {{
       const item = parseCard(card, index);
       if (!item.rawText || item.rawText.length < 20) return;
-      if (item.name.includes('褰撳墠鑱屼綅')) return;
+      if (item.name.includes('当前职位')) return;
       const key = [item.name, item.summary, item.rawText.slice(0, 120)].join('::');
       if (!seen.has(key)) seen.set(key, item);
     }});
@@ -7462,13 +7500,13 @@ def build_capture_candidate_resume_expression() -> str:
   return JSON.stringify({
     name,
     candidateName: name,
-    expectedTitle: firstLineMatching([/鏈熸湜.*(鑱屼綅|宀椾綅|宸ヤ綔)/, /姹傝亴鎰忓悜/, /杩愯惀/, /缁忕悊/, /涓撳憳/]),
-    expectedCity: firstLineMatching([/鏈熸湜.*鍩庡競/, /娣卞湷|骞垮窞|涓婃捣|鍖椾含|鏉窞|鎴愰兘|涓滆帪|浣涘北/]),
-    yearsOfExperience: firstLineMatching([/缁忛獙/, /\\d+骞?]),
-    education: firstLineMatching([/鏈|澶т笓|纭曞＋|鐮旂┒鐢焲鍗氬＋|瀛﹀巻/]),
-    currentTitle: firstLineMatching([/褰撳墠鑱屼綅|鐜颁换|鐩墠|鍦ㄨ亴/]),
+    expectedTitle: firstLineMatching([/期望.*(职位|岗位|工作)/, /求职意向/, /运营/, /经理/, /专员/]),
+    expectedCity: firstLineMatching([/期望.*城市/, /深圳|广州|上海|北京|杭州|成都|东莞|佛山/]),
+    yearsOfExperience: firstLineMatching([/经验/, /\\d+年/]),
+    education: firstLineMatching([/本科|大专|硕士|研究生|博士|学历/]),
+    currentTitle: firstLineMatching([/当前职位|现任|目前|在职/]),
     skills: tags,
-    workHighlights: collect([/澶╃尗|娣樺疂|浜笢|鎶栭煶|灏忕孩涔缇庡|涓姢|鍒嗛攢|娓犻亾|GMV|gmv|閿€鍞|澧為暱|鍥㈤槦|绠＄悊|鎶曟斁|鎺ㄥ箍/]),
+    workHighlights: collect([/天猫|淘宝|京东|抖音|小红书|美妆|个护|分销|渠道|GMV|gmv|销售额|增长|团队|管理|投放|推广/]),
     rawTextPreview: allText.slice(0, 2000),
     sourceUrl: location.href
   });
@@ -7504,13 +7542,13 @@ def build_capture_recommend_detail_resume_expression() -> str:
   return JSON.stringify({
     name,
     candidateName: name,
-    expectedTitle: firstLineMatching([/鏈熸湜.*(鑱屼綅|宀椾綅|宸ヤ綔)/, /姹傝亴鎰忓悜/, /杩愯惀/, /缁忕悊/, /涓撳憳/]),
-    expectedCity: firstLineMatching([/鏈熸湜.*鍩庡競/, /娣卞湷|骞垮窞|涓婃捣|鍖椾含|鏉窞|鎴愰兘|涓滆帪|浣涘北/]),
-    yearsOfExperience: firstLineMatching([/缁忛獙/, /\d+骞?]),
-    education: firstLineMatching([/鏈|澶т笓|纭曞＋|鐮旂┒鐢焲鍗氬＋|瀛﹀巻/]),
-    currentTitle: firstLineMatching([/褰撳墠鑱屼綅|鐜颁换|鐩墠|鍦ㄨ亴/]),
+    expectedTitle: firstLineMatching([/期望.*(职位|岗位|工作)/, /求职意向/, /运营/, /经理/, /专员/]),
+    expectedCity: firstLineMatching([/期望.*城市/, /深圳|广州|上海|北京|杭州|成都|东莞|佛山/]),
+    yearsOfExperience: firstLineMatching([/经验/, /\d+年/]),
+    education: firstLineMatching([/本科|大专|硕士|研究生|博士|学历/]),
+    currentTitle: firstLineMatching([/当前职位|现任|目前|在职/]),
     skills: tags,
-    workHighlights: collect([/澶╃尗|娣樺疂|浜笢|鎶栭煶|灏忕孩涔缇庡|涓姢|鍒嗛攢|娓犻亾|GMV|gmv|閿€鍞|澧為暱|鍥㈤槦|绠＄悊|鎶曟斁|鎺ㄥ箍/]),
+    workHighlights: collect([/天猫|淘宝|京东|抖音|小红书|美妆|个护|分销|渠道|GMV|gmv|销售额|增长|团队|管理|投放|推广/]),
     rawTextPreview: allText.slice(0, 6000),
     sourceUrl: rootDocument.location?.href || location.href,
     detailOpen: Boolean(overlay)
@@ -7749,22 +7787,35 @@ def build_inspect_recommend_canvas_viewport_expression() -> str:
     });
   }
   const scrollableScore = (el) => el ? Math.max(0, (el.scrollHeight || 0) - (el.clientHeight || 0)) : -1;
-  const parentScrollCandidates = Array.from(doc.querySelectorAll(
-    '.iframe-resume-detail, .resume-detail-chat, .resume-detail, .resume-detail-wrap, .resume-layout-wrap, .dialog-wrap.active, .boss-dialog__body, .resume-center-side, .resume-item-detail, div'
-  ))
-    .filter(isVisible)
-    .filter((el) => !resumeFrame || el.contains(resumeFrame))
-    .filter((el) => scrollableScore(el) > 40)
-    .sort((a, b) => scrollableScore(b) - scrollableScore(a));
+  const isScrollable = (el) => {
+    if (!el || scrollableScore(el) <= 40) return false;
+    const ownerDoc = el.ownerDocument;
+    if (el === ownerDoc?.scrollingElement || el === ownerDoc?.documentElement || el === ownerDoc?.body) {
+      return true;
+    }
+    const overflowY = ownerDoc?.defaultView?.getComputedStyle(el)?.overflowY || '';
+    return overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay';
+  };
+  const collectScrollableAncestors = (startNode) => {
+    const found = [];
+    let cur = startNode?.parentElement || null;
+    while (cur) {
+      if (isVisible(cur) && isScrollable(cur)) {
+        found.push(cur);
+      }
+      cur = cur.parentElement;
+    }
+    return found;
+  };
+  const parentScrollCandidates = collectScrollableAncestors(resumeFrame || canvas);
   const parentScrollContainer = parentScrollCandidates[0] || null;
   const resumeScrollCandidates = resumeDoc
     ? [
-        ...Array.from(resumeDoc.querySelectorAll('.resume-detail-wrap, .resume-layout-wrap, .resume-center-side, .resume-item-detail, .lib-standard-resume, main, section, article, div'))
-          .filter(isVisible),
+        ...collectScrollableAncestors(canvas),
         resumeDoc.scrollingElement,
         resumeDoc.documentElement,
         resumeDoc.body
-      ].filter(Boolean).filter((el) => scrollableScore(el) > 40).sort((a, b) => scrollableScore(b) - scrollableScore(a))
+      ].filter((el, idx, arr) => Boolean(el) && arr.indexOf(el) === idx && isScrollable(el))
     : [];
   const resumeScrollContainer = resumeScrollCandidates[0] || null;
   const scrollContainer = scrollableScore(parentScrollContainer) >= scrollableScore(resumeScrollContainer)
@@ -7945,8 +7996,8 @@ def build_capture_recommend_detail_resume_expression_v3() -> str:
     });
   }
   const root = (rightSide && isVisible(rightSide) && text(rightSide).length > 40 ? rightSide : overlay);
-  const actionLine = /^(鏀惰棌|杞彂|涓炬姤|涓嶅悎閫倈鎵撴嫑鍛紎绔嬪嵆娌熼€殀鑱旂郴|璇㈤棶Ta)$/;
-  const sectionStop = /^(鍚堜綔涓撲韩|鍚屼簨娌熼€氳繘搴鎴戠殑娌熼€氳繘搴鍏朵粬鍚嶄紒澶у巶缁忓巻鐗涗汉|鎺ㄨ崘鐗涗汉)$/;
+  const actionLine = /^(收藏|转发|举报|不合适|打招呼|立即沟通|联系|询问Ta)$/;
+  const sectionStop = /^(合作专享|同事沟通进度|我的沟通进度|其他名企大厂经历牛人|推荐牛人)$/;
   const cleanLines = (value) => {
     const lines = String(value || '').split('\n').map((line) => line.trim()).filter(Boolean);
     const cleaned = [];
@@ -7959,15 +8010,15 @@ def build_capture_recommend_detail_resume_expression_v3() -> str:
   };
   const rootText = cleanLines(text(root));
   const centerText = centerSide && isVisible(centerSide) ? cleanLines(text(centerSide)) : '';
-  const centerLooksLikeOtherCandidates = /鍏朵粬鍚嶄紒澶у巶缁忓巻鐗涗汉|鎺ㄨ崘鐗涗汉/.test(centerText);
+  const centerLooksLikeOtherCandidates = /其他名企大厂经历牛人|推荐牛人/.test(centerText);
   const centerLooksLikeCurrentResume =
-    /鏈熸湜鑱屼綅|宸ヤ綔缁忓巻|鏁欒偛缁忓巻|椤圭洰缁忓巻|涓汉浼樺娍|姹傝亴鎰忓悜/.test(centerText)
+    /期望职位|工作经历|教育经历|项目经历|个人优势|求职意向/.test(centerText)
     && !centerLooksLikeOtherCandidates;
   const currentCardText = (() => {
     const rootLines = rootText.split('\n').map((line) => line.trim()).filter(Boolean);
     const signalLines = rootLines.filter((line) =>
       line.length >= 3
-      && !/^(缁忓巻姒傝|鏀惰棌|杞彂|涓炬姤|涓嶅悎閫倈鎵撴嫑鍛紎绔嬪嵆娌熼€殀鑱旂郴|璇㈤棶Ta)$/.test(line)
+      && !/^(经历概览|收藏|转发|举报|不合适|打招呼|立即沟通|联系|询问Ta)$/.test(line)
       && !/^\d{4}[.\-\/\u5e74]/.test(line)
       && !/^\d+\u5e74/.test(line)
     );
@@ -7992,9 +8043,9 @@ def build_capture_recommend_detail_resume_expression_v3() -> str:
   const lines = combinedText.split('\n').map((line) => line.trim()).filter(Boolean);
   const firstLineMatching = (patterns) => lines.find((line) => patterns.some((pattern) => pattern.test(line))) || '';
   const collect = (patterns) => lines.filter((line) => patterns.some((pattern) => pattern.test(line))).slice(0, 12);
-  const badName = /^(鏀惰棌|宸叉敹钘弢杞彂|涓炬姤|涓嶅悎閫倈鎵撴嫑鍛紎缁忓巻姒傝|鎺ㄨ崘|鏈€鏂皘娣卞湷)$/;
+  const badName = /^(收藏|已收藏|转发|举报|不合适|打招呼|经历概览|推荐|最新|深圳)$/;
   const name = text(root.querySelector?.('.name, .geek-name, .resume-name'))
-    || lines.find((line) => line && /[鍏堢敓濂冲＋]$/.test(line) && !badName.test(line) && !/鍏徃|澶у|瀛﹂櫌|瀛︽牎|\d|K|k|宀亅骞磡鏈熸湜|浼樺娍|娲昏穬/.test(line))
+    || lines.find((line) => line && /[先生女士]$/.test(line) && !badName.test(line) && !/公司|大学|学院|学校|\d|K|k|岁|年|期望|优势|活跃/.test(line))
     || '';
   const tags = Array.from(root.querySelectorAll?.('.tag, .label, .badge, [class*="tag"], [class*="label"]') || [])
     .map(text)
@@ -8004,7 +8055,7 @@ def build_capture_recommend_detail_resume_expression_v3() -> str:
     name,
     candidateName: name,
     expectedTitle: firstLineMatching([/\u671f\u671b.*(\u804c\u4f4d|\u5c97\u4f4d|\u5de5\u4f5c)/, /\u6c42\u804c\u610f\u5411/, /\u8fd0\u8425/, /\u7ecf\u7406/, /\u4e13\u5458/]),
-    expectedCity: firstLineMatching([/\u671f\u671b.*\u57ce\u5e02/, /^(娣卞湷|骞垮窞|涓婃捣|鍖椾含|鏉窞|鎴愰兘|涓滆帪|浣涘北)$/]),
+    expectedCity: firstLineMatching([/\u671f\u671b.*\u57ce\u5e02/, /^(深圳|广州|上海|北京|杭州|成都|东莞|佛山)$/]),
     yearsOfExperience: firstLineMatching([/\u7ecf\u9a8c/, /\d+\u5e74/]),
     education: firstLineMatching([/\u672c\u79d1|\u5927\u4e13|\u7855\u58eb|\u7814\u7a76\u751f|\u535a\u58eb|\u5b66\u5386/]),
     currentTitle: firstLineMatching([/\u5f53\u524d\u804c\u4f4d|\u73b0\u4efb|\u76ee\u524d|\u5728\u804c/]),
@@ -8087,22 +8138,35 @@ def build_capture_recommend_canvas_scrolled_data_urls_expression(max_segments: i
     await delay(350);
   }}
   const scrollableScore = (el) => el ? Math.max(0, (el.scrollHeight || 0) - (el.clientHeight || 0)) : -1;
-  const parentScrollCandidates = Array.from(doc.querySelectorAll(
-    '.iframe-resume-detail, .resume-detail-chat, .resume-detail, .resume-detail-wrap, .resume-layout-wrap, .dialog-wrap.active, .boss-dialog__body, .resume-center-side, .resume-item-detail, div'
-  ))
-    .filter(isVisible)
-    .filter((el) => !resumeFrame || el.contains(resumeFrame))
-    .filter((el) => scrollableScore(el) > 40)
-    .sort((a, b) => scrollableScore(b) - scrollableScore(a));
+  const isScrollable = (el) => {{
+    if (!el || scrollableScore(el) <= 40) return false;
+    const ownerDoc = el.ownerDocument;
+    if (el === ownerDoc?.scrollingElement || el === ownerDoc?.documentElement || el === ownerDoc?.body) {{
+      return true;
+    }}
+    const overflowY = ownerDoc?.defaultView?.getComputedStyle(el)?.overflowY || '';
+    return overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay';
+  }};
+  const collectScrollableAncestors = (startNode) => {{
+    const found = [];
+    let cur = startNode?.parentElement || null;
+    while (cur) {{
+      if (isVisible(cur) && isScrollable(cur)) {{
+        found.push(cur);
+      }}
+      cur = cur.parentElement;
+    }}
+    return found;
+  }};
+  const parentScrollCandidates = collectScrollableAncestors(resumeFrame || canvas);
   const parentScrollContainer = parentScrollCandidates[0] || null;
   const resumeScrollCandidates = resumeDoc
     ? [
-        ...Array.from(resumeDoc.querySelectorAll('.resume-detail-wrap, .resume-layout-wrap, .resume-center-side, .resume-item-detail, .lib-standard-resume, main, section, article, div'))
-          .filter(isVisible),
+        ...collectScrollableAncestors(canvas),
         resumeDoc.scrollingElement,
         resumeDoc.documentElement,
         resumeDoc.body
-      ].filter(Boolean).filter((el) => scrollableScore(el) > 40).sort((a, b) => scrollableScore(b) - scrollableScore(a))
+      ].filter((el, idx, arr) => Boolean(el) && arr.indexOf(el) === idx && isScrollable(el))
     : [];
   const resumeScrollContainer = resumeScrollCandidates[0] || null;
   const scrollContainer = scrollableScore(parentScrollContainer) >= scrollableScore(resumeScrollContainer)
@@ -8206,6 +8270,8 @@ def build_capture_recommend_canvas_scrolled_data_urls_expression(max_segments: i
 
 
 def build_recommend_resume_canvas_ready_expression() -> str:
+    """只读检测简历画布是否已可见且尺寸稳定，不调用 canvas.toDataURL。"""
+    # 返回无侵入的 Canvas 就绪探测脚本，兼容 iframe 简历与聊天页弹窗直出 Canvas
     return r"""
 (() => {
   const isVisible = (el) => {
@@ -8216,41 +8282,37 @@ def build_recommend_resume_canvas_ready_expression() -> str:
   };
   const frame = Array.from(document.querySelectorAll('iframe[src*="/web/frame/recommend"]')).find(isVisible);
   const doc = frame?.contentDocument || document;
-  const root = doc.querySelector('.resume-detail-wrap, .resume-layout-wrap, .dialog-wrap.active') || doc.body;
+  const root = doc.querySelector('.resume-detail-wrap, .resume-layout-wrap, .dialog-resume-full, .dialog-wrap.active, .boss-popup__wrapper, .boss-dialog__body') || doc.body;
   const rootText = String(root?.innerText || root?.textContent || '').trim();
   const resumeFrame = Array.from(doc.querySelectorAll('iframe[src*="/web/frame/c-resume"]')).find(isVisible);
   const resumeDoc = resumeFrame?.contentDocument;
-  const canvas = resumeDoc?.querySelector('canvas#resume') || resumeDoc?.querySelector('canvas');
-  const loading = rootText.includes('\u6b63\u5728\u52a0\u8f7d') || rootText.toLowerCase().includes('loading');
+  const canvas = resumeDoc?.querySelector('canvas#resume')
+    || resumeDoc?.querySelector('canvas')
+    || Array.from(doc.querySelectorAll('.dialog-resume-full canvas, .lib-standard-resume canvas, .resume-layout-wrap canvas, .resume-detail-wrap canvas, .boss-popup__wrapper canvas, .boss-dialog__body canvas')).find(isVisible)
+    || null;
+  const loadingNodes = root ? Array.from(root.querySelectorAll('[aria-busy="true"], .loading, .resume-loading')).some(isVisible) : false;
+  const loadingLines = rootText.split('\n').some((line) => /^(?:正在加载(?:中)?|加载中|loading)[.…]*$/i.test(line.trim()));
+  const loading = loadingNodes || loadingLines;
   const rect = canvas ? canvas.getBoundingClientRect() : null;
-  let dataUrlLength = 0;
-  let signature = '';
-  try {
-    if (canvas && canvas.width > 0 && canvas.height > 0) {
-      const dataUrl = canvas.toDataURL('image/png');
-      dataUrlLength = dataUrl.length;
-      signature = `${canvas.width}x${canvas.height}:${dataUrl.length}:${dataUrl.slice(-96)}`;
-    }
-  } catch (error) {
-    return JSON.stringify({
-      ready: false,
-      reason: 'canvas_unreadable',
-      error: String(error),
-      frameFound: Boolean(resumeFrame),
-      loading
-    });
-  }
+  const width = canvas?.width || 0;
+  const height = canvas?.height || 0;
+  const cssWidth = rect?.width || 0;
+  const cssHeight = rect?.height || 0;
+  const frameSrc = resumeFrame?.getAttribute('src') || '';
+  const signature = canvas && width > 0 && height > 0
+    ? `${frameSrc}:${width}x${height}:${Math.round(cssWidth)}x${Math.round(cssHeight)}`
+    : '';
+  const ready = Boolean(canvas && width > 100 && height > 100 && cssWidth > 100 && cssHeight > 100 && !loading);
   return JSON.stringify({
-    ready: Boolean(canvas && canvas.width > 100 && canvas.height > 100 && dataUrlLength > 10000 && !loading),
-    reason: !canvas ? 'canvas_not_found' : loading ? 'detail_loading' : dataUrlLength <= 10000 ? 'canvas_too_small' : '',
+    ready,
+    reason: !canvas ? 'canvas_not_found' : loading ? 'detail_loading' : (width <= 100 || height <= 100 || cssWidth <= 100 || cssHeight <= 100) ? 'canvas_too_small' : '',
     frameFound: Boolean(resumeFrame),
-    frameSrc: resumeFrame?.getAttribute('src') || '',
+    frameSrc,
     canvasFound: Boolean(canvas),
-    width: canvas?.width || 0,
-    height: canvas?.height || 0,
-    cssWidth: rect?.width || 0,
-    cssHeight: rect?.height || 0,
-    dataUrlLength,
+    width,
+    height,
+    cssWidth,
+    cssHeight,
     loading,
     textPreview: rootText.slice(0, 160),
     signature
@@ -8274,11 +8336,11 @@ def build_recommend_detail_greet_state_expression() -> str:
   )).filter(isVisible).sort((a, b) => text(b).length - text(a).length)[0] || document;
   const buttons = Array.from(overlay.querySelectorAll('button, a, .btn, span, div'))
     .filter((el) => isVisible(el) && text(el).length <= 20);
-  const statusNode = buttons.find((el) => /宸叉墦鎷涘懠|缁х画娌熼€殀宸叉矡閫?.test(text(el)));
-  const greetNode = buttons.find((el) => /鎵撴嫑鍛紎绔嬪嵆娌熼€殀娌熼€殀鑱旂郴/.test(text(el)));
+  const statusNode = buttons.find((el) => /已打招呼|继续沟通|已沟通/.test(text(el)));
+  const greetNode = buttons.find((el) => /打招呼|立即沟通|沟通|联系/.test(text(el)));
   const status = text(statusNode || greetNode);
   return JSON.stringify({
-    greeted: Boolean(statusNode) || (status && !/鎵撴嫑鍛紎绔嬪嵆娌熼€殀鑱旂郴/.test(status)),
+    greeted: Boolean(statusNode) || (status && !/打招呼|立即沟通|联系/.test(status)),
     status,
     detailOpen: overlay !== document
   });
@@ -8345,7 +8407,7 @@ def build_click_recommend_detail_greet_expression() -> str:
     '.resume-common-dialog, .dialog-resume-full, .search-resume, [class*="resume"][class*="dialog"], [class*="resume"][class*="detail"]'
   )).filter(isVisible).sort((a, b) => text(b).length - text(a).length)[0] || document;
   const candidates = Array.from(overlay.querySelectorAll('button, a, .btn, span, div'))
-    .filter((el) => isVisible(el) && /鎵撴嫑鍛紎绔嬪嵆娌熼€殀娌熼€殀鑱旂郴/.test(text(el)))
+    .filter((el) => isVisible(el) && /打招呼|立即沟通|沟通|联系/.test(text(el)))
     .sort((a, b) => {
       const ar = a.getBoundingClientRect();
       const br = b.getBoundingClientRect();
@@ -8700,7 +8762,7 @@ def build_close_recommend_detail_expression() -> str:
   const nodes = selectors.flatMap((selector) => Array.from(document.querySelectorAll(selector)));
   const button = nodes.find(isVisible)
     || Array.from(document.querySelectorAll('button, a, span, div'))
-      .find((el) => isVisible(el) && ['x', 'X', '鍏抽棴'].includes(text(el)));
+      .find((el) => isVisible(el) && ['x', 'X', '关闭'].includes(text(el)));
   if (!button) {
     return JSON.stringify({ closed: false, reason: 'close_button_not_found' });
   }
@@ -8844,7 +8906,7 @@ def build_capture_conversation_expression() -> str:
 
   const jobTitle = firstNonEmpty([
     text('.position-name'),
-    (sidebarText.match(/娌熼€氳亴浣嶏細\\s*(.+?)\\s*(?:\\n|$)/) || [])[1] || '',
+    (sidebarText.match(/沟通职位：\\s*(.+?)\\s*(?:\\n|$)/) || [])[1] || '',
   ]);
 
   const salary = isHrPage
@@ -8856,7 +8918,7 @@ def build_capture_conversation_expression() -> str:
 
   const city = isHrPage
     ? firstNonEmpty([
-        (sidebarText.match(/鏈熸湜锛歕\s*([^路\\n]+?)\\s*路/) || [])[1] || '',
+        (sidebarText.match(/期望：\\s*([^·\\n]+?)\\s*·/) || [])[1] || '',
         text('.city'),
       ])
     : text('.city');

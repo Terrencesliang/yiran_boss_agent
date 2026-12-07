@@ -138,7 +138,7 @@ function planResult() {
     "筛选完成后会自动向符合要求的人打招呼（最多 "+escape(t.target_success_count ?? 10)+" 人）":"";
   const actionBar=canRun?
     '<div class="plan-actions">'+
-      '<label class="plan-count">计划检查人数 <input id="preview-count-input" type="number" min="1" max="500" step="1" value="'+escape(count)+'"'+(output.changing||state.previewSubmitting?' disabled':'')+'></label>'+
+      '<label class="plan-count">计划检查人数 <input data-plan-count-input type="number" min="1" max="500" step="1" value="'+escape(count)+'"'+(output.changing||state.previewSubmitting?' disabled':'')+'></label>'+
       '<div class="plan-buttons">'+
         '<button type="button" class="button is-primary" data-run-plan="1"'+(output.changing||state.previewSubmitting?' disabled':'')+'>'+
           (state.previewSubmitting?"正在提交…":confirmed?"开始筛选":"确认并开始筛选")+'</button>'+
@@ -834,6 +834,9 @@ async function restoreSnapshot() {
 function updatePlanResult(preserveStale=false) {
   const container=$("#plan-result");
   if(container) {
+    // 常规双栏流程默认收起旧摘要面板，仅在条件编辑、解析报错或出现阻断项时显露
+    const shouldShow=Boolean(state.editPlan || state.plan?.error || state.plan?.plan?.blockers?.length);
+    container.hidden=!shouldShow;
     const existing=container.querySelector(".condition-summary");
     if((preserveStale || state.plan?.pending) && existing && state.job && combinedRequest().trim()) {
       existing.classList.add("is-stale");

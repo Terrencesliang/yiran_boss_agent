@@ -95,8 +95,23 @@ def test_build_chrome_launch_command_uses_remote_debugging_flags() -> None:
 
     assert command[0].endswith("chrome.exe")
     assert "--remote-debugging-port=9222" in command
-    assert "--remote-allow-origins=*" in command
+    assert "--remote-allow-origins=*" not in command
     assert "--user-data-dir=D:\\BOSS直聘\\boss-agent\\.chrome-profile" in command
+
+
+def test_connect_cdp_suppresses_origin_header(monkeypatch) -> None:
+    captured = {}
+
+    def fake_create_connection(url, **kwargs):
+        captured["url"] = url
+        captured["kwargs"] = kwargs
+        return object()
+
+    monkeypatch.setattr("boss_agent.chrome_debug.create_connection", fake_create_connection)
+    ChromeDebugClient._connect_cdp("ws://127.0.0.1:9445/devtools/page/1", timeout=7)
+
+    assert captured["url"] == "ws://127.0.0.1:9445/devtools/page/1"
+    assert captured["kwargs"] == {"timeout": 7, "suppress_origin": True}
 
 
 def test_classify_page_detects_boss_chat_page() -> None:
@@ -620,6 +635,74 @@ def test_detect_resume_consent_prompt_from_mock_returns_visible_prompt() -> None
     assert result["visible"] is True
     assert result["hasAgreeButton"] is True
     assert result["hasRejectButton"] is True
+
+
+def test_click_resume_consent_does_not_dispatch_escape_key(monkeypatch) -> None:
+    class DummySocket:
+        def close(self) -> None:
+            pass
+
+    client = ChromeDebugClient(endpoint="http://127.0.0.1:9222")
+    monkeypatch.setattr(
+        client,
+        "list_pages",
+        lambda: [{"type": "page", "url": "https://www.zhipin.com/web/chat/index", "webSocketDebuggerUrl": "ws://mock"}],
+    )
+    monkeypatch.setattr("boss_agent.chrome_debug.create_connection", lambda *args, **kwargs: DummySocket())
+    monkeypatch.setattr(
+        client,
+        "_send_cdp_command",
+        lambda ws, method, params: {
+            "result": {"result": {"value": json.dumps({"clicked": True, "selector": ".op a.btn", "text": "同意"})}}
+        },
+    )
+    # 同意简历按钮只执行点击，绝不能触发关闭弹窗的 Esc 兜底
+    monkeypatch.setattr(
+        client,
+        "_dispatch_escape_key",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("click_resume_consent must not press Escape")),
+    )
+
+    result = client.click_resume_consent(url_contains="/web/chat/index")
+
+    assert result == {"clicked": True, "selector": ".op a.btn", "text": "同意"}
+    assert "closed" not in result
+    assert "escapeFallback" not in result
+
+
+def test_chat_input_and_consent_methods_return_matching_schema_when_cdp_has_no_value(monkeypatch) -> None:
+    class DummySocket:
+        def close(self) -> None:
+            pass
+
+    client = ChromeDebugClient(endpoint="http://127.0.0.1:9222")
+    monkeypatch.setattr(
+        client,
+        "list_pages",
+        lambda: [{"type": "page", "url": "https://www.zhipin.com/web/chat/index", "webSocketDebuggerUrl": "ws://mock"}],
+    )
+    monkeypatch.setattr("boss_agent.chrome_debug.create_connection", lambda *args, **kwargs: DummySocket())
+    monkeypatch.setattr(client, "_send_cdp_command", lambda ws, method, params: {"result": {"result": {}}})
+
+    fill_res = client.fill_chat_input("你好", url_contains="/web/chat/index")
+    assert fill_res["filled"] is False
+    assert fill_res["selector"] == ".chat-input"
+    assert fill_res["body"] == "你好"
+    assert fill_res["reason"] == "runtime_evaluate_no_value"
+    assert "closed" not in fill_res
+
+    consent_res = client.click_resume_consent(url_contains="/web/chat/index")
+    assert consent_res["clicked"] is False
+    assert consent_res["selector"] == ".op a.btn"
+    assert consent_res["text"] == "同意"
+    assert consent_res["reason"] == "runtime_evaluate_no_value"
+
+    prompt_res = client.detect_resume_consent_prompt(url_contains="/web/chat/index")
+    assert prompt_res["visible"] is False
+    assert prompt_res["hasAgreeButton"] is False
+    assert prompt_res["hasRejectButton"] is False
+    assert prompt_res["reason"] == "runtime_evaluate_no_value"
+    assert "closed" not in prompt_res
 
 
 def test_capture_attachment_preview_link_from_mock_returns_preview_url() -> None:
@@ -1575,12 +1658,12 @@ def test_switch_recommend_job_filter_from_mock_returns_selected_job() -> None:
     )
 
     result = client.switch_recommend_job_filter(
-        job_text="鐢靛晢杩愯惀缁忕悊锛堢編濡嗭級",
+        job_text="电商运营经理（美妆）",
         url_contains="/web/chat/recommend",
     )
 
     assert result["switched"] is True
-    assert result["selected"] == "鐢靛晢杩愯惀缁忕悊锛堢編濡嗭級"
+    assert result["selected"] == "电商运营经理（美妆）"
 
 
 def test_apply_recommend_filters_supports_salary_alias_and_case_insensitive_value() -> None:
@@ -2063,9 +2146,9 @@ def test_screen_recommend_detail_mock_greets_matches_and_reports_all(tmp_path: P
     result = _screen_recommend_detail(
         client=client,
         url_contains="/web/chat/recommend",
-        job_title="鐢靛晢杩愯惀缁忕悊锛堢編濡嗭級",
+        job_title="电商运营经理（美妆）",
         city="",
-        filters={"瀛﹀巻": "鏈"},
+        filters={},
         criteria="本科",
         model=None,
         max_greetings=30,
@@ -2156,7 +2239,7 @@ def test_screen_recommend_detail_closes_previous_detail_before_each_open(tmp_pat
         job_title="",
         city="",
         filters={},
-        criteria="鏈",
+        criteria="本科",
         model=None,
         max_greetings=30,
         max_checks=2,
@@ -2186,7 +2269,7 @@ def test_screen_recommend_detail_applies_operation_delay_between_page_actions(tm
         job_title="",
         city="",
         filters={},
-        criteria="鏈",
+        criteria="本科",
         model=None,
         max_greetings=30,
         max_checks=1,
@@ -2228,7 +2311,7 @@ def test_screen_recommend_detail_does_not_analyze_stale_detail(tmp_path: Path) -
         job_title="",
         city="",
         filters={},
-        criteria="鏈",
+        criteria="本科",
         model=None,
         max_greetings=30,
         max_checks=1,
@@ -3027,6 +3110,187 @@ def test_dispatch_human_mouse_wheel_emits_moves_and_split_wheel_ticks(monkeypatc
     assert len(wheel_events) >= 3
     assert abs(sum(item["deltaY"] for item in wheel_events) - 360.0) < 0.05
     fake_ws.close.assert_called_once()
+
+
+def test_canvas_ready_and_detail_expressions_avoid_to_data_url_and_mojibake() -> None:
+    # 验证 Canvas 就绪脚本不调用 toDataURL 且支持弹窗直出 Canvas，同时 DOM 兜底正则无乱码
+    from boss_agent.chrome_debug import (
+        build_capture_recommend_detail_resume_expression_v3,
+        build_inspect_recommend_canvas_viewport_expression,
+        build_recommend_resume_canvas_ready_expression,
+    )
+
+    ready_js = build_recommend_resume_canvas_ready_expression()
+    assert "toDataURL" not in ready_js
+    assert ".boss-popup__wrapper canvas" in ready_js
+
+    inspect_js = build_inspect_recommend_canvas_viewport_expression()
+    assert "toDataURL" not in inspect_js
+    assert ".scrollTop =" not in inspect_js
+    assert "overflowY" in inspect_js
+    assert "collectScrollableAncestors" in inspect_js
+
+    detail_js = build_capture_recommend_detail_resume_expression_v3()
+    assert "期望职位|工作经历|教育经历" in detail_js
+    assert "其他名企大厂经历牛人|推荐牛人" in detail_js
+
+
+def test_capture_recommend_canvas_ocr_resets_top_and_retries_stalled_wheel(monkeypatch) -> None:
+    # 验证首屏未在顶部时先向上滚轮复位，且滚轮未推进时改向画布中心重试避免漏掉底部学历
+    client = ChromeDebugClient(endpoint="http://127.0.0.1:9222")
+    monkeypatch.setattr(client, "_find_tesseract", lambda: "tesseract")
+    monkeypatch.setattr("boss_agent.chrome_debug.time.sleep", lambda _: None)
+
+    def make_view(scroll_top: int) -> dict:
+        return {
+            "found": True,
+            "width": 800,
+            "height": 1400,
+            "clip": {"x": 300.0, "y": 100.0, "width": 700.0, "height": 500.0},
+            "scrollContainer": {
+                "scrollTop": scroll_top,
+                "scrollHeight": 1000,
+                "clientHeight": 500,
+                "wheelTarget": {"x": 980.0, "y": 120.0, "width": 40.0, "height": 40.0},
+            },
+        }
+
+    # 依次模拟：首次停在中部 200 -> 向上复位到 0 -> 首次向 wheelTarget 滚轮卡在 0 -> 向画布中心重试推进到 500 触底
+    views = iter([make_view(200), make_view(0), make_view(0), make_view(500)])
+    monkeypatch.setattr(client, "_evaluate_json", lambda ws, expr, timeout=10: next(views))
+    monkeypatch.setattr(
+        client,
+        "_capture_clip_screenshot",
+        lambda ws, clip, scale=2.0: "data:image/png;base64,seg",
+    )
+    wheels = []
+    monkeypatch.setattr(
+        client,
+        "_dispatch_human_mouse_wheel",
+        lambda ws, x, y, delta_y, width=0.0, height=0.0: wheels.append((x, y, delta_y)),
+    )
+    monkeypatch.setattr(
+        client,
+        "_ocr_canvas_data_url_segment",
+        lambda seg, tesseract: {
+            "status": "ok",
+            "scrollTop": seg["scrollTop"],
+            "text": "工作经历\n头部内容" if seg["scrollTop"] == 0 else "教育经历\n本科 计算机",
+        },
+    )
+
+    result = client._capture_recommend_canvas_ocr("ws://mock")
+
+    assert result["status"] == "ok"
+    assert result["segmentCount"] == 2
+    assert result["scrollContainer"]["positions"] == [0, 500]
+    assert "教育经历" in result["text"]
+    # 第 1 次向上复位 deltaY 为负，第 3 次重试落点改为画布中心 (650.0, 350.0)
+    assert wheels[0][2] == -200.0
+    assert wheels[2][0] == 650.0 and wheels[2][1] == 350.0 and wheels[2][2] >= 160.0
+
+
+def test_screenable_chat_resume_text_ignores_stray_loading_line() -> None:
+    # 验证外围 DOM 残留的独立“加载中”行不会误杀已抓取到的有效简历正文
+    from boss_agent.cli import _screenable_chat_resume_text
+
+    mixed = "收藏\n加载中...\n工作经历\n某电商公司 客服专员 2023.01 - 2025.06\n教育经历\n本科"
+    cleaned = _screenable_chat_resume_text(mixed)
+    assert "工作经历" in cleaned
+    assert "加载中" not in cleaned
+    assert _screenable_chat_resume_text("收藏\n正在加载...\n关闭") == ""
+
+
+def test_chrome_debug_source_has_no_bom_mojibake_or_syntax_warnings() -> None:
+    import ast
+    import re
+    import warnings
+
+    # 读取 chrome_debug.py 原始字节以校验无 UTF-8 BOM
+    source_path = Path(__file__).resolve().parents[1] / "src" / "boss_agent" / "chrome_debug.py"
+    raw_bytes = source_path.read_bytes()
+    assert not raw_bytes.startswith(b"\xef\xbb\xbf")
+
+    # 校验源码 AST 解析不触发任何无效转义 SyntaxWarning
+    source_text = raw_bytes.decode("utf-8")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ast.parse(source_text, filename=str(source_path))
+    syntax_warnings = [item for item in caught if issubclass(item.category, SyntaxWarning)]
+    assert syntax_warnings == []
+
+    # 校验源码不含典型 UTF-8/GBK 乱码与 Unicode 私有区异常字符
+    mojibake_pattern = re.compile(
+        r"[\ue000-\uf8ff]|鍚屾剰|鎷掔粷|鍏ㄩ儴|钖祫|缁忛獙|瀛﹀巻|鏈熸湜|娌熼€|鐐瑰嚮|绠€鍘|闄勪欢|涓嶉檺|鎵撴嫑|瀵规柟|鐮旂┒鐢|骞撮緞|鍏抽棴|澶т笓|缁惧じ|闈㈣|涓轰綘"
+    )
+    assert mojibake_pattern.search(source_text) is None
+
+
+def test_chrome_debug_repaired_filters_ocr_and_js_syntax() -> None:
+    import shutil
+    import subprocess
+    from boss_agent.chrome_debug import (
+        build_attachment_preview_probe_expression,
+        build_capture_candidate_resume_expression,
+        build_capture_conversation_expression,
+        build_capture_recommend_candidates_expression,
+        build_capture_recommend_candidates_expression_v2,
+        build_capture_recommend_detail_resume_expression,
+        build_capture_recommend_resume_cards_expression,
+        build_click_recommend_detail_greet_expression,
+        build_close_recommend_detail_expression,
+        build_recommend_detail_greet_state_expression,
+    )
+
+    # 验证筛选键英文别名能正确归一化为标准中文标签
+    assert ChromeDebugClient._normalize_recommend_filter_key("salary") == "薪资待遇"
+    assert ChromeDebugClient._normalize_recommend_filter_key("experience") == "经验要求"
+    assert ChromeDebugClient._normalize_recommend_filter_key("education") == "学历要求"
+    assert ChromeDebugClient._normalize_recommend_filter_key("degree") == "学历要求"
+
+    # 验证 OCR 文本标点清洗可去除中文与全角标点间的多余空格
+    assert ChromeDebugClient._clean_ocr_text("工作 经历 ，负责（ 电商 ）运营 。") == "工作经历，负责（电商）运营。"
+
+    # 汇总所有修复过的内联 JS 表达式，确认关键字已还原且无语法错误
+    expressions = [
+        build_attachment_preview_probe_expression(),
+        build_apply_recommend_filters_expression(json.dumps("运营"), json.dumps("深圳"), json.dumps({"学历": "本科"}, ensure_ascii=False)),
+        build_capture_recommend_candidates_expression(10),
+        build_capture_recommend_candidates_expression_v2(10),
+        build_capture_recommend_resume_cards_expression(3),
+        build_capture_candidate_resume_expression(),
+        build_capture_recommend_detail_resume_expression(),
+        build_recommend_detail_greet_state_expression(),
+        build_click_recommend_detail_greet_expression(),
+        build_close_recommend_detail_expression(),
+        build_capture_conversation_expression(),
+    ]
+    assert "点击预览附件简历" in expressions[0]
+    assert "沟通职位：" in expressions[-1]
+    assert "期望：" in expressions[-1]
+
+    # 若本地存在 node，则直接调用 node -e new Function 校验每段 JS 表达式语法
+    node_bin = shutil.which("node")
+    if node_bin:
+        for index, expr in enumerate(expressions):
+            proc = subprocess.run(
+                [node_bin, "-e", "new Function(process.argv[1]);", expr],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"JS syntax error in expression[{index}]: {proc.stderr}"
+
+
+def test_knowledge_base_tokenize_splits_whitespace_not_letter_s() -> None:
+    from boss_agent.knowledge_base import tokenize
+
+    tokens = tokenize("Boss直聘 sales skills 岗位")
+    assert "sales" in tokens
+    assert "skills" in tokens
+    assert "sale" not in tokens
+
+
 
 
 

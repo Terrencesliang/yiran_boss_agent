@@ -1,6 +1,6 @@
 """Demo isolation and authenticated snapshot restoration contracts."""
 
-from test_workbench_reviews import expect_http, http
+from test_workbench_reviews import expect_http, http, load_server
 
 
 def test_demo_blocks_platform_actions_and_forces_local_parser(http, monkeypatch):
@@ -39,3 +39,125 @@ def test_restore_snapshot_is_read_only_and_rejects_other_sessions(http):
     assert restored["job_id"] == job and restored["source_text"] == raw
     call("/api/plans/invalidate",{"tab":"d"*32,"generation":2})
     expect_http(409,lambda:call(url))
+
+
+def test_cancelled_queued_run_is_not_executed_by_worker(tmp_path, monkeypatch):
+    import threading
+
+    module = load_server(monkeypatch)
+    desk = module.Workbench(tmp_path / "data", tmp_path, "http://example.invalid", tmp_path)
+    first_started = threading.Event()
+    release_first = threading.Event()
+    executed_actions = []
+
+    def fake_operation(run_id, action, payload, progress=None):
+        executed_actions.append((run_id, action))
+        if action == "sync":
+            first_started.set()
+            assert release_first.wait(timeout=5)
+        return {"ok": True}
+
+    monkeypatch.setattr(desk, "operation", fake_operation)
+    try:
+        # 先提交一个阻塞任务占住唯一 Worker，再入队第二个写操作任务并在排队态取消
+        first = desk.enqueue("sync", {})
+        assert first_started.wait(timeout=5)
+        queued = desk.enqueue("send", {"text": "不应发送的回复", "confirmed": True})
+        assert queued["status"] == "queued"
+
+        cancelled = desk.cancel(queued["id"])
+        assert cancelled["status"] == "interrupted"
+
+        release_first.set()
+        drain = threading.Event()
+        desk.executor.submit(drain.set)
+        assert drain.wait(timeout=5)
+
+        assert executed_actions == [(first["id"], "sync")]
+        with desk.lock:
+            saved = next(item for item in desk.state["runs"] if item["id"] == queued["id"])
+        assert saved["status"] == "interrupted"
+        assert "started" not in saved
+    finally:
+        release_first.set()
+        desk.executor.shutdown(wait=True)
+
+
+def test_server_enforces_session_auth_on_reads_and_writes(tmp_path, monkeypatch):
+    import json
+    from threading import Thread
+    from urllib.request import ProxyHandler, Request, build_opener
+
+    module = load_server(monkeypatch)
+    desk = module.Workbench(tmp_path / "data", tmp_path, "http://example.invalid", tmp_path)
+    server = module.ThreadingHTTPServer(("127.0.0.1", 0), module.Handler)
+    server.workbench = desk
+    thread = Thread(target=server.serve_forever)
+    thread.start()
+    opener = build_opener(ProxyHandler({}))
+    base = f"http://127.0.0.1:{server.server_port}"
+
+    def request(path, body=None, cookie=None, header=True):
+        headers = {"Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        if header:
+            headers["X-Workbench"] = "local-ui"
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        with opener.open(Request(base + path, data, headers), timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        # 未建立会话时 /api/workspace 仅返回启动探活最小字段，不暴露业务数据
+        probe = request("/api/workspace")
+        assert probe["session_required"] is True
+        assert "configured_parser" in probe and "demo" in probe
+        assert "runs" not in probe and "job_requirements" not in probe
+
+        # 未建立会话时拒绝敏感读取与所有写/解析请求
+        expect_http(403, lambda: request("/api/reports"))
+        expect_http(403, lambda: request("/api/jobs", {"name": "测试岗", "request": "本科"}))
+        expect_http(403, lambda: request("/api/plan", {"job": "测试岗", "request": "本科"}))
+        expect_http(400, lambda: request("/api/plan", {"job": "测试岗", "request": "本科"}, header=False))
+
+        # 访问首页获取本地会话 Cookie 后可正常读取完整工作台与报告接口
+        with opener.open(base + "/", timeout=5) as home:
+            cookie = home.headers["Set-Cookie"].split(";", 1)[0]
+        full = request("/api/workspace", cookie=cookie)
+        assert "runs" in full and "job_requirements" in full
+        assert request("/api/reports", cookie=cookie) == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+        desk.executor.shutdown(wait=True)
+
+
+def test_absorb_unresolved_promotes_natural_language_core_and_bonus_with_anchors(monkeypatch):
+    from boss_agent.semantic_task_parser import parse_task_with_metadata
+    from boss_agent.task_snapshot import anchors_complete
+
+    module = load_server(monkeypatch)
+    core_lines = ["本科及以上", "熟悉千川投放与大促爆品复盘"]
+    bonus_lines = ["操盘过千万级单品增长"]
+    raw = "\n".join([*core_lines, *(f"优先考虑：{line}" for line in bonus_lines)])
+
+    parsed = parse_task_with_metadata(raw, enabled=False)
+    task = module.Workbench.absorb_unresolved(
+        parsed.task,
+        bonus_lines=bonus_lines,
+        core_lines=core_lines,
+        metadata=parsed.metadata,
+        raw_text=raw,
+    )
+
+    assert not task.reference_conditions
+    assert any(
+        cond.field == "job_related_requirement" and cond.operator == "verify" and "千川投放" in cond.value
+        for cond in task.hard_filters
+    )
+    assert any(
+        cond.field == "job_related_preference" and cond.operator == "verify" and "千万级单品" in cond.value
+        for cond in task.soft_preferences
+    )
+    assert anchors_complete(task, parsed.metadata)

@@ -305,3 +305,45 @@ def test_dispatch_human_mouse_click_sends_curved_moves_and_press_release(monkeyp
     assert dispatched[-3][1]["y"] == dispatched[-2][1]["y"] == dispatched[-1][1]["y"] == point["y"]
     assert client._cursor_position == (point["x"], point["y"])
     fake_ws.close.assert_called_once()
+
+
+def test_weighted_mode_qualified_candidate_passes_contact_gate(tmp_path):
+    report = {
+        "job": "后端工程师",
+        "task": {
+            "job": "后端工程师",
+            "hard_filters": [
+                {"field": "education_level", "operator": "gte", "value": "bachelor", "source": "本科"},
+                {"field": "major", "operator": "equals", "value": "计算机科学与技术", "source": "计算机"},
+            ],
+            "soft_preferences": [
+                {"field": "resume_keywords", "operator": "has_any", "value": ["Python"], "source": "Python"},
+            ],
+            "max_checks": 10,
+            "target_success_count": 2,
+            "action": "greet",
+            "decision_mode": "weighted",
+            "min_core_percent": 50,
+            "min_bonus_count": 1,
+        },
+        "ranked_candidates": [
+            {
+                "candidate_id": "w1",
+                "capture_status": "complete",
+                "decision_mode": "weighted",
+                "hard_filter_status": "UNKNOWN",
+                "eligibility_status": "PASS",
+            }
+        ],
+        "contact_preview": ["w1"],
+    }
+    client = ChromeDebugClient("http://127.0.0.1:9222", mock_dir=tmp_path)
+    result = run_recruitment_contacts(
+        client,
+        report,
+        ["w1"],
+        send=False,
+        state_path=tmp_path / "contacts.json",
+    )
+    assert result["dry_run"] is True
+    assert result["candidate_ids"] == ["w1"]

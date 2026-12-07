@@ -339,8 +339,17 @@ def human_condition(condition, depth=0):
     if set(condition) == {"operator", "conditions"} and isinstance(condition["conditions"], list):
         return {"operator": condition["operator"],
                 "conditions": [human_condition(child, depth + 1) for child in condition["conditions"]]}
-    if set(condition) not in ({"field", "operator", "value"}, {"field", "operator", "value", "source"}):
+    keys = set(condition)
+    allowed_keys = {"field", "operator", "value", "source", "weight", "must_pass"}
+    if not {"field", "operator", "value"} <= keys or not keys <= allowed_keys:
         raise ValueError("人工条件结构无效")
+    # 矩阵模式下允许人工修订单条条件的权重分与一票否决标记，需校验类型与边界
+    if "weight" in condition:
+        weight = condition["weight"]
+        if type(weight) is not int or not 1 <= weight <= 10:
+            raise ValueError("人工条件权重必须为 1 至 10 的整数")
+    if "must_pass" in condition and type(condition["must_pass"]) is not bool:
+        raise ValueError("人工条件必须满足标记无效")
     return {**condition, "source": "人工修订"}
 
 

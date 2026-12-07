@@ -64,7 +64,7 @@ def test_debug_launch_command_reports_launch_configuration() -> None:
     assert payload["action"] == "launch"
     assert payload["port"] == 9333
     assert "--remote-debugging-port=9333" in payload["command"]
-    assert "--remote-allow-origins=*" in payload["command"]
+    assert "--remote-allow-origins=*" not in payload["command"]
     assert "--user-data-dir=D:\\BOSS直聘\\boss-agent\\.chrome-profile" in payload["command"]
 
 
@@ -87,7 +87,7 @@ def test_debug_open_boss_uses_debug_chrome_and_default_chat_url() -> None:
     assert payload["page"] == "chat"
     assert payload["url"] == "https://www.zhipin.com/web/chat/index"
     assert "--remote-debugging-port=9333" in payload["command"]
-    assert "--remote-allow-origins=*" in payload["command"]
+    assert "--remote-allow-origins=*" not in payload["command"]
     assert "https://www.zhipin.com/web/chat/index" in payload["command"]
 
 

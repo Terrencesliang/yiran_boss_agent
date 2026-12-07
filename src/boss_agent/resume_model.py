@@ -13,6 +13,14 @@ def requirement_key(rule):
     return json.dumps(asdict(rule), sort_keys=True, ensure_ascii=False)
 
 
+def _strip_json_fence(raw: str) -> str:
+    cleaned = str(raw or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
 def recognize_resume(sources, request_model, requirements=(), *, allow_partial: bool = False):
     prompt_sources = {key: re.sub(r"(?<!\d)\d{1,3}\s*岁", lambda match: "█"*len(match[0]), value[:16000])
                       for key, value in sources.items()}
@@ -22,12 +30,14 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
         # 仅在智能矩阵权重模式下允许大模型返回 PARTIAL 部分满足状态
         if allow_partial:
             payload["allow_partial"] = True
-        result = json.loads(request_model(payload))
+        result = json.loads(_strip_json_fence(request_model(payload)))
         education, work = result["education"], result["work"]
         if not isinstance(education, list) or not isinstance(work, list) or len(education) + len(work) > 100:
             raise ValueError("invalid resume recognition")
     except (OSError, ValueError, TypeError, RuntimeError, KeyError):
         return [], [], {}, "failed"
+
+    from boss_agent.rule_engine import Finding, _read_model_finding, locate_quote_in_text
 
     def quote_anchor(item):
         if not isinstance(item, dict):
@@ -36,10 +46,14 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
         if not isinstance(source, str) or not isinstance(quote, str) or not quote.strip():
             return None
         text = prompt_sources.get(source, "")
-        start = text.find(quote)
-        if start < 0 or text.find(quote, start+1) != -1 or len(quote) > 900 or sources[source][start:start+len(quote)] != quote:
+        located = locate_quote_in_text(text, quote)
+        if located is None:
             return None
-        return source, quote, start
+        start, end = located
+        matched_quote = text[start:end]
+        if len(matched_quote) > 900 or sources[source][start:end] != matched_quote:
+            return None
+        return source, matched_quote, start
 
     observations, records = [], []
     for item in education:
@@ -69,7 +83,6 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
         # Missing/ambiguous dates remain visible and make the duration unbounded.
         records.append(WorkRecord(ResumeObservation("work_period", quote, source, quote, start, start+len(quote),
                                                     "ai_verified_text"), begin, end, (), "work_unspecified", related))
-    from boss_agent.rule_engine import Finding, _read_model_finding
 
     decisions = {}
     provided = {key: (key, 0, text) for key, text in prompt_sources.items()}

@@ -535,7 +535,7 @@ def normalize_text(text: str) -> str:
 
 
 def tokenize(text: str) -> set[str]:
-    raw = re.split(r"[，。？！、；：,.!?/\\s]+", text)
+    raw = re.split(r"[，。？！、；：,.!?/\s]+", text)
     tokens = {token for token in raw if token}
     for token in list(tokens):
         if re.fullmatch(r"[\u4e00-\u9fff]+", token):

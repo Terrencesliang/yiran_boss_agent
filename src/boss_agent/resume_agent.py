@@ -563,9 +563,6 @@ def _extract_education_level(text: str) -> str:
     for level in ("博士", "硕士", "研究生", "本科", "大专", "专科", "中专"):
         if level in text:
             return "硕士" if level == "研究生" else "大专" if level == "专科" else level
-    for level in ("博士", "硕士", "研究生", "本科", "大专"):
-        if level in text:
-            return level
     return ""
 
 
@@ -578,21 +575,12 @@ def _education_rank(level: str) -> int:
         "研究生": 4,
         "硕士": 4,
         "博士": 5,
-        "中专": 1,
-        "大专": 2,
-        "本科": 3,
-        "研究生": 4,
-        "硕士": 4,
-        "博士": 5,
     }
     return ranks.get(level, 0)
 
 
 def _extract_age(summary: str, text: str) -> int | None:
     source = summary or text
-    real_match = re.search(r"(\d{1,2})\s*岁", source)
-    if real_match:
-        return int(real_match.group(1))
     match = re.search(r"(\d{1,2})\s*岁", source)
     if match:
         return int(match.group(1))
@@ -601,9 +589,6 @@ def _extract_age(summary: str, text: str) -> int | None:
 
 def _extract_work_years(summary: str, text: str) -> int | None:
     source = summary or text
-    real_match = re.search(r"(?:^|[^\d])(\d{1,2})\s*年", source)
-    if real_match:
-        return int(real_match.group(1))
     match = re.search(r"(?:^|[^\d])(\d{1,2})\s*年", source)
     if match:
         return int(match.group(1))
@@ -1143,7 +1128,7 @@ def _extract_segment_years(segment: str) -> int | None:
     )
     years = []
     for start, end in date_ranges:
-        end_year = 2026 if end == "至今" else int(end)
+        end_year = date.today().year if end == "至今" else int(end)
         if end_year >= int(start):
             years.append(end_year - int(start))
     return max(years) if years else None
@@ -1297,49 +1282,13 @@ def _match_composite_experience(criteria: str, resume_text: str) -> dict[str, An
 
 def _parse_criteria(criteria: str) -> dict[str, Any]:
     parsed: dict[str, Any] = {}
-    real_age_match = re.search(r"(\d{1,2})\s*[-到至~～]\s*(\d{1,2})\s*岁?", criteria)
-    if real_age_match:
-        parsed["ageRange"] = (int(real_age_match.group(1)), int(real_age_match.group(2)))
-
-    for level in ("博士", "硕士", "研究生", "本科", "大专", "专科", "中专"):
-        if level in criteria:
-            parsed["minEducation"] = "硕士" if level == "研究生" else "大专" if level == "专科" else level
-            break
-
-    real_years_range_match = re.search(
-        r"(\d{1,2}|[一二两三四五六七八九十])\s*[-到至~～]\s*(\d{1,2}|[一二两三四五六七八九十])\s*年",
-        criteria,
-    )
-    if real_years_range_match:
-        parsed["workYearsRange"] = (
-            _parse_chinese_or_digit_number(real_years_range_match.group(1)),
-            _parse_chinese_or_digit_number(real_years_range_match.group(2)),
-        )
-
-    real_year_match = re.search(r"(\d{1,2}|[一二两三四五六七八九十])\s*年\s*(?:以上|工作|经验)?", criteria)
-    if real_year_match and "workYearsRange" not in parsed:
-        parsed["minWorkYears"] = _parse_chinese_or_digit_number(real_year_match.group(1))
-
-    real_keywords = [
-        "前台", "行政", "人事", "文员", "招聘", "客服", "会务",
-        "天猫", "淘宝", "京东", "抖音", "小红书", "美妆", "个护",
-        "投放", "推广", "活动", "增长", "分销", "渠道", "主播",
-    ]
-    matched_real_keywords = [keyword for keyword in real_keywords if keyword in criteria]
-    if matched_real_keywords:
-        parsed["experienceKeywords"] = matched_real_keywords
     age_match = re.search(r"(\d{1,2})\s*[-到至~～]\s*(\d{1,2})\s*岁?", criteria)
     if age_match:
         parsed["ageRange"] = (int(age_match.group(1)), int(age_match.group(2)))
 
-    for level in ("博士", "硕士", "研究生", "本科", "大专", "专科"):
+    for level in ("博士", "硕士", "研究生", "本科", "大专", "专科", "中专"):
         if level in criteria:
-            if level == "研究生":
-                parsed["minEducation"] = "硕士"
-            elif level == "专科":
-                parsed["minEducation"] = "大专"
-            else:
-                parsed["minEducation"] = level
+            parsed["minEducation"] = "硕士" if level == "研究生" else "大专" if level == "专科" else level
             break
 
     years_range_match = re.search(
@@ -1352,16 +1301,18 @@ def _parse_criteria(criteria: str) -> dict[str, Any]:
             _parse_chinese_or_digit_number(years_range_match.group(2)),
         )
 
-    year_match = re.search(r"(\d{1,2}|[一二两三四五六七八九十])\s*年(?:以上|前台|行政|工作|经验)?", criteria)
-    if year_match:
+    year_match = re.search(r"(\d{1,2}|[一二两三四五六七八九十])\s*年\s*(?:以上|前台|行政|工作|经验)?", criteria)
+    if year_match and "workYearsRange" not in parsed:
         parsed["minWorkYears"] = _parse_chinese_or_digit_number(year_match.group(1))
 
-    keywords: list[str] = []
-    for keyword in ("前台", "行政", "人事", "文员", "招聘", "客服", "会务"):
-        if keyword in criteria:
-            keywords.append(keyword)
-    if keywords:
-        parsed["experienceKeywords"] = keywords
+    candidate_keywords = (
+        "前台", "行政", "人事", "文员", "招聘", "客服", "会务",
+        "天猫", "淘宝", "京东", "抖音", "小红书", "美妆", "个护",
+        "投放", "推广", "活动", "增长", "分销", "渠道", "主播",
+    )
+    matched_keywords = [keyword for keyword in candidate_keywords if keyword in criteria]
+    if matched_keywords:
+        parsed["experienceKeywords"] = matched_keywords
     return parsed
 
 
@@ -1369,17 +1320,6 @@ def _parse_chinese_or_digit_number(value: str) -> int:
     if value.isdigit():
         return int(value)
     mapping = {
-        "一": 1,
-        "二": 2,
-        "两": 2,
-        "三": 3,
-        "四": 4,
-        "五": 5,
-        "六": 6,
-        "七": 7,
-        "八": 8,
-        "九": 9,
-        "十": 10,
         "一": 1,
         "二": 2,
         "两": 2,

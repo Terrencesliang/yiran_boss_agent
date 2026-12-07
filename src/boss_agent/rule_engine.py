@@ -6,8 +6,10 @@ import json
 import re
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date
+from difflib import SequenceMatcher
 from hashlib import sha256
 from typing import Callable, Literal
+import unicodedata
 
 from boss_agent.resume_structure import (
     EDUCATION_FIELDS, ResumeObservation,
@@ -288,13 +290,34 @@ def _hr_duration(rule: Criterion, resume: ResumeEvidence) -> Finding | None:
 
 def _deterministic(rule: Criterion, resume: ResumeEvidence) -> Finding:
     if rule.field == "resume_keywords":
-        # 关键词匹配：用于「做过 RAG 项目」这类没有结构化字段的要求
-        corpus = "\n".join(str(text or "") for text in (resume.sources or {}).values()).lower()
-        keywords = [str(item) for item in (rule.value if isinstance(rule.value, list) else [rule.value]) if str(item).strip()]
-        hits = [item for item in keywords if item.lower() in corpus]
+        # 关键词匹配需返回真实原文切片作为证据，并对 ASCII 词加词边界避免子串误中
+        keywords = [str(item).strip() for item in (rule.value if isinstance(rule.value, list) else [rule.value]) if str(item).strip()]
+        hits: list[str] = []
+        evidence: list[Evidence] = []
+        for keyword in keywords:
+            escaped = re.escape(keyword)
+            if keyword[0].isascii() and keyword[0].isalnum():
+                escaped = r"(?<![A-Za-z0-9])" + escaped
+            if keyword[-1].isascii() and keyword[-1].isalnum():
+                escaped = escaped + r"(?![A-Za-z0-9])"
+            pattern = re.compile(escaped, re.IGNORECASE)
+            for source_name, raw_text in (resume.sources or {}).items():
+                text = str(raw_text or "")
+                match = pattern.search(text)
+                if match:
+                    hits.append(keyword)
+                    evidence.append(Evidence(
+                        source=source_name,
+                        quote=text[match.start():match.end()],
+                        start=match.start(),
+                        end=match.end(),
+                        field=rule.field,
+                        value=keyword,
+                    ))
+                    break
         reason = (f"简历出现关键词：{'、'.join(hits)}" if hits
                   else f"简历未出现关键词：{'、'.join(keywords)}")
-        return Finding(rule.field, rule.value, "PASS" if hits else "FAIL", reason, [])
+        return Finding(rule.field, rule.value, "PASS" if hits else "FAIL", reason, evidence)
     duration = _work_duration(rule, resume)
     if duration is not None:
         return duration
@@ -358,6 +381,107 @@ def scope_education_evidence(resume: ResumeEvidence, conditions: list[Condition]
     return max(projections, key=priority)
 
 
+_FACT_DEGREE_TOKENS = ("博士", "硕士", "研究生", "本科", "大专", "专科", "中专", "高中", "初中")
+_QUOTE_STRIP_CHARS = set(" \t\r\n,.;:!?\"'()[]{}<>-_/\\|，。；：！？“”‘’（）【】《》·•—…、")
+
+
+def _normalize_with_map(text: str) -> tuple[str, list[int]]:
+    chars: list[str] = []
+    positions: list[int] = []
+    for index, ch in enumerate(text):
+        normalized = unicodedata.normalize("NFKC", ch).lower()
+        for sub in normalized:
+            if sub in _QUOTE_STRIP_CHARS or sub.isspace():
+                continue
+            chars.append(sub)
+            positions.append(index)
+    return "".join(chars), positions
+
+
+def _bigrams(text: str) -> set[str]:
+    if len(text) < 2:
+        return {text} if text else set()
+    return {text[i:i + 2] for i in range(len(text) - 1)}
+
+
+def _fact_tokens_compatible(quote_norm: str, candidate_norm: str) -> bool:
+    # 防止相似度匹配把模型幻觉改写的学历或数字锚定到冲突事实（如“硕士”锚定到“本科”）
+    for token in _FACT_DEGREE_TOKENS:
+        if token in quote_norm and token not in candidate_norm:
+            return False
+    for number in set(re.findall(r"\d+", quote_norm)):
+        if number not in candidate_norm:
+            return False
+    return True
+
+
+def locate_quote_in_text(text: str, quote: str) -> tuple[int, int] | None:
+    """三级容错引文定位：精确子串 -> 忽略空白/标点/大小写映射回溯 -> 长句分段相似度回溯。"""
+    if not text or not quote or not quote.strip():
+        return None
+    exact = text.find(quote)
+    if exact >= 0:
+        return exact, exact + len(quote)
+
+    norm_quote, _ = _normalize_with_map(quote)
+    if not norm_quote:
+        return None
+    norm_text, orig_positions = _normalize_with_map(text)
+    norm_pos = norm_text.find(norm_quote)
+    if norm_pos >= 0:
+        start = orig_positions[norm_pos]
+        end = orig_positions[norm_pos + len(norm_quote) - 1] + 1
+        return start, end
+
+    # 仅对较长句段启用相似度回溯，短引文必须满足严格文字一致以防事实篡改
+    if len(norm_quote) < 10:
+        return None
+
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    raw_lines = text.splitlines(keepends=True)
+    line_spans: list[tuple[int, int]] = []
+    for line in raw_lines:
+        stripped = line.strip()
+        if stripped:
+            lead = len(line) - len(line.lstrip())
+            start = cursor + lead
+            end = start + len(stripped)
+            line_spans.append((start, end))
+            spans.append((start, end))
+            # 长行再按句末标点细分，便于精准定位到对应句段
+            if len(stripped) > 45:
+                for seg_match in re.finditer(r"[^。；;！？!\n]{8,}", stripped):
+                    spans.append((start + seg_match.start(), start + seg_match.end()))
+        cursor += len(line)
+    # 合并相邻两行作为跨行候选窗口，兼容 OCR/DOM 断行
+    for i in range(len(line_spans) - 1):
+        merged_start, merged_end = line_spans[i][0], line_spans[i + 1][1]
+        if merged_end - merged_start <= max(len(quote) * 3, 240):
+            spans.append((merged_start, merged_end))
+
+    quote_grams = _bigrams(norm_quote)
+    best_score = 0.0
+    best_span: tuple[int, int] | None = None
+    for start, end in spans:
+        segment = text[start:end]
+        seg_norm, _ = _normalize_with_map(segment)
+        if not seg_norm or not _fact_tokens_compatible(norm_quote, seg_norm):
+            continue
+        seg_grams = _bigrams(seg_norm)
+        overlap = len(quote_grams & seg_grams) / len(quote_grams) if quote_grams else 0.0
+        jaccard = len(quote_grams & seg_grams) / len(quote_grams | seg_grams) if (quote_grams | seg_grams) else 0.0
+        seq_ratio = SequenceMatcher(None, norm_quote, seg_norm).ratio()
+        # 若模型引用是某长句的局部改写，使用 overlap 与局部序列比综合评分
+        score = max(0.55 * jaccard + 0.45 * seq_ratio, 0.7 * overlap + 0.3 * seq_ratio)
+        if score > best_score:
+            best_score = score
+            best_span = (start, end)
+    if best_span is not None and best_score >= 0.55:
+        return best_span
+    return None
+
+
 def _read_model_finding(raw: str, provided: dict[str, tuple[str, int, str]]) -> tuple[Status, list[Evidence]]:
     data = json.loads(raw)
     # 允许大模型输出 PASS / PARTIAL / FAIL / UNKNOWN 四态结果
@@ -375,10 +499,12 @@ def _read_model_finding(raw: str, provided: dict[str, tuple[str, int, str]]) -> 
         if key not in provided:
             raise ValueError("unknown_model_evidence_source")
         source, offset, text = provided[key]
-        position = text.find(quote)
-        if position < 0:
+        located = locate_quote_in_text(text, quote)
+        if located is None:
             raise ValueError("unverifiable_model_evidence")
-        evidence.append(Evidence(source, quote, offset + position, offset + position + len(quote)))
+        start, end = located
+        # 始终回写简历原文真实切片，确保下游字节级引文复核通过
+        evidence.append(Evidence(source, text[start:end], offset + start, offset + end))
     if data["status"] != "UNKNOWN" and not evidence:
         raise ValueError("missing_model_evidence")
     return data["status"], evidence

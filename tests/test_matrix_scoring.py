@@ -379,6 +379,156 @@ class TestMatrixScoring(unittest.TestCase):
         self.assertEqual(calls, [["edu", "langgraph", "python"]])
         self.assertNotIn(requirement_key(bonus_rag), findings)
 
+    def test_resume_keywords_returns_citation_and_enforces_ascii_word_boundary(self) -> None:
+        task = RecruitmentTask(
+            job="AI工程师",
+            hard_filters=[Criterion("resume_keywords", "has_any", ["AI", "RAG"], "有 AI 或 RAG 经验")],
+            soft_preferences=[],
+            max_checks=5,
+            target_success_count=2,
+            action="screen",
+            decision_mode="strict_core",
+        )
+        # 仅含 email/detail 时不应被短英文关键词 "AI" 误命中
+        false_candidate = {
+            "candidate_id": "c_false",
+            "sources": {"ocr_text": "联系 email 查看 detail 页面，有前端开发经验"},
+        }
+        true_candidate = {
+            "candidate_id": "c_true",
+            "sources": {"ocr_text": "主导过企业级 RAG 知识库与 AI Agent 落地"},
+        }
+        preview = rank_recruitment_preview(task, [false_candidate, true_candidate])
+        self.assertEqual([row["candidate_id"] for row in preview["rejected_candidates"]], ["c_false"])
+        self.assertEqual([row["candidate_id"] for row in preview["ranked_candidates"]], ["c_true"])
+        finding = preview["ranked_candidates"][0]["hard_filters"][0]
+        self.assertEqual(finding["status"], "PASS")
+        self.assertTrue(finding["evidence"])
+
+    def test_weighted_mode_does_not_downgrade_partial_core_pass_with_unknown_item(self) -> None:
+        task = RecruitmentTask(
+            job="后端工程师",
+            hard_filters=[
+                Criterion("education_level", "gte", "bachelor", "本科及以上"),
+                Criterion("resume_keywords", "has_any", ["Python"], "会 Python"),
+                Criterion("major", "equals", "计算机科学与技术", "计算机专业"),
+            ],
+            soft_preferences=[
+                Criterion("resume_keywords", "has_any", ["LangGraph"], "有 LangGraph 经验"),
+            ],
+            max_checks=5,
+            target_success_count=2,
+            action="greet",
+            decision_mode="weighted",
+            min_core_percent=60,
+            min_bonus_count=1,
+        )
+        # 满足 2/3 核心（67% >= 60%）且满足 1 条加分，专业字段缺失（UNKNOWN）时仍应通过预览
+        candidate = {
+            "candidate_id": "c_weighted",
+            "sources": {"ocr_text": "教育经历：本科 某大学\n工作经历：熟悉 Python 与 LangGraph 开发"},
+        }
+        preview = rank_recruitment_preview(task, [candidate])
+        self.assertEqual([row["candidate_id"] for row in preview["ranked_candidates"]], ["c_weighted"])
+        self.assertEqual(preview["ranked_candidates"][0]["eligibility_status"], "PASS")
+        self.assertEqual(preview["contact_preview"], ["c_weighted"])
+
+    def test_fuzzy_quote_location_recovers_ocr_wrapping_and_paraphrase_while_blocking_forged_facts(self) -> None:
+        rule_op = Criterion("job_related_requirement", "verify", "有电商大促和投放经验", "有电商大促和投放经验")
+        rule_edu = Criterion("education_level", "gte", "master", "硕士及以上")
+        sources = {
+            "ocr_text": (
+                "教育经历\n"
+                "学历：本科\n"
+                "工作经历\n"
+                "2022.03 - 2025.04 某美妆品牌 天猫店铺运营\n"
+                "主导双11大促活动策划\n及千川付费推广投放，年GMV突破3000万。"
+            )
+        }
+        task = RecruitmentTask(
+            job="电商运营",
+            hard_filters=[rule_op],
+            soft_preferences=[rule_edu],
+            max_checks=5,
+            target_success_count=2,
+            action="screen",
+            decision_mode="strict_core",
+        )
+
+        # 1) 模型引用去掉了 OCR 换行并轻微改写连接词（“及”->“与”），应通过相似度回溯定位并判 PASS
+        # 2) 模型伪造“学历：硕士”与原文“学历：本科”冲突，必须被拦截降级为 UNKNOWN
+        def fake_model(payload):
+            return "```json\n" + json.dumps({
+                "education": [],
+                "work": [],
+                "decisions": [
+                    {
+                        "id": 0,
+                        "status": "PASS",
+                        "reason": "负责天猫店铺双11大促与千川投放，符合要求",
+                        "evidence": [{"source": "ocr_text", "quote": "主导双11大促活动策划与千川付费推广投放，年GMV突破3000万"}],
+                    },
+                    {
+                        "id": 1,
+                        "status": "PASS",
+                        "reason": "硕士学历",
+                        "evidence": [{"source": "ocr_text", "quote": "学历：硕士"}],
+                    },
+                ],
+            }, ensure_ascii=False) + "\n```"
+
+        resume = extract_resume_evidence(sources, candidate_id="c_fuzzy")
+        updated, findings, status = with_recognized_resume_for_task(resume, "c_fuzzy", fake_model, task)
+        self.assertEqual(status, "completed")
+        preview = rank_recruitment_preview(
+            task,
+            [{"candidate_id": "c_fuzzy", "sources": sources, "structured_evidence": updated, "model_findings": findings}],
+        )
+        self.assertEqual([row["candidate_id"] for row in preview["ranked_candidates"]], ["c_fuzzy"])
+        hard_finding = preview["ranked_candidates"][0]["hard_filters"][0]
+        self.assertEqual(hard_finding["status"], "PASS")
+        # 回写的引文必须是简历原文中的精确连续切片
+        quote = hard_finding["evidence"][0]["quote"]
+        self.assertIn(quote, sources["ocr_text"])
+        soft_finding = preview["ranked_candidates"][0]["soft_preferences"][0]
+        self.assertEqual(soft_finding["status"], "UNKNOWN")
+
+    def test_matrix_weights_bidirectional_matching_avoids_index_shift(self) -> None:
+        import importlib.util
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parents[1] / "recruitment-workbench" / "matrix_weights.py"
+        spec = importlib.util.spec_from_file_location("matrix_weights_test_mod", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 第一行拆出两个子条件时，第二行的权重与红线不应发生错位偏移
+        task = RecruitmentTask(
+            job="电商运营",
+            hard_filters=[
+                Criterion("education_level", "gte", "bachelor", "本科及以上"),
+                Criterion("experience_months", "gte", 36, "3年电商经验"),
+                Criterion("job_related_requirement", "verify", "熟悉千川投放", "熟悉千川投放"),
+            ],
+            soft_preferences=[],
+            max_checks=5,
+            target_success_count=2,
+            action="screen",
+            decision_mode="matrix",
+        )
+        weighted = mod.apply_matrix_weights(
+            task,
+            [
+                {"text": "本科及以上，3年电商经验", "weight": 8, "must_pass": True},
+                {"text": "熟悉千川投放", "weight": 4, "must_pass": False},
+            ],
+            [],
+        )
+        self.assertTrue(weighted.hard_filters[0].must_pass)
+        self.assertTrue(weighted.hard_filters[1].must_pass)
+        self.assertFalse(weighted.hard_filters[2].must_pass)
+        self.assertEqual(weighted.hard_filters[2].weight, 4)
+
 
 if __name__ == "__main__":
     unittest.main()
