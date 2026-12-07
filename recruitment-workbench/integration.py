@@ -560,6 +560,9 @@ class Workbench:
 
     def perform(self, run, payload):
         with self.lock:
+            # 排队期间已被取消或放弃的任务直接跳过，避免覆写状态并触发写操作
+            if run.get("_cancelled") or run.get("_abandoned"):
+                return
             run.update(status="running", started=stamp(), heartbeat=time.time(),
                        progress={"phase": "starting", "checked": 0})
             self.persist()

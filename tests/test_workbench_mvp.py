@@ -1,6 +1,6 @@
 """Demo isolation and authenticated snapshot restoration contracts."""
 
-from test_workbench_reviews import expect_http, http
+from test_workbench_reviews import expect_http, http, load_server
 
 
 def test_demo_blocks_platform_actions_and_forces_local_parser(http, monkeypatch):
@@ -39,3 +39,45 @@ def test_restore_snapshot_is_read_only_and_rejects_other_sessions(http):
     assert restored["job_id"] == job and restored["source_text"] == raw
     call("/api/plans/invalidate",{"tab":"d"*32,"generation":2})
     expect_http(409,lambda:call(url))
+
+
+def test_cancelled_queued_run_is_not_executed_by_worker(tmp_path, monkeypatch):
+    import threading
+
+    module = load_server(monkeypatch)
+    desk = module.Workbench(tmp_path / "data", tmp_path, "http://example.invalid", tmp_path)
+    first_started = threading.Event()
+    release_first = threading.Event()
+    executed_actions = []
+
+    def fake_operation(run_id, action, payload, progress=None):
+        executed_actions.append((run_id, action))
+        if action == "sync":
+            first_started.set()
+            assert release_first.wait(timeout=5)
+        return {"ok": True}
+
+    monkeypatch.setattr(desk, "operation", fake_operation)
+    try:
+        # 先提交一个阻塞任务占住唯一 Worker，再入队第二个写操作任务并在排队态取消
+        first = desk.enqueue("sync", {})
+        assert first_started.wait(timeout=5)
+        queued = desk.enqueue("send", {"text": "不应发送的回复", "confirmed": True})
+        assert queued["status"] == "queued"
+
+        cancelled = desk.cancel(queued["id"])
+        assert cancelled["status"] == "interrupted"
+
+        release_first.set()
+        drain = threading.Event()
+        desk.executor.submit(drain.set)
+        assert drain.wait(timeout=5)
+
+        assert executed_actions == [(first["id"], "sync")]
+        with desk.lock:
+            saved = next(item for item in desk.state["runs"] if item["id"] == queued["id"])
+        assert saved["status"] == "interrupted"
+        assert "started" not in saved
+    finally:
+        release_first.set()
+        desk.executor.shutdown(wait=True)
