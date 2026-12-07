@@ -379,6 +379,60 @@ class TestMatrixScoring(unittest.TestCase):
         self.assertEqual(calls, [["edu", "langgraph", "python"]])
         self.assertNotIn(requirement_key(bonus_rag), findings)
 
+    def test_resume_keywords_returns_citation_and_enforces_ascii_word_boundary(self) -> None:
+        task = RecruitmentTask(
+            job="AI工程师",
+            hard_filters=[Criterion("resume_keywords", "has_any", ["AI", "RAG"], "有 AI 或 RAG 经验")],
+            soft_preferences=[],
+            max_checks=5,
+            target_success_count=2,
+            action="screen",
+            decision_mode="strict_core",
+        )
+        # 仅含 email/detail 时不应被短英文关键词 "AI" 误命中
+        false_candidate = {
+            "candidate_id": "c_false",
+            "sources": {"ocr_text": "联系 email 查看 detail 页面，有前端开发经验"},
+        }
+        true_candidate = {
+            "candidate_id": "c_true",
+            "sources": {"ocr_text": "主导过企业级 RAG 知识库与 AI Agent 落地"},
+        }
+        preview = rank_recruitment_preview(task, [false_candidate, true_candidate])
+        self.assertEqual([row["candidate_id"] for row in preview["rejected_candidates"]], ["c_false"])
+        self.assertEqual([row["candidate_id"] for row in preview["ranked_candidates"]], ["c_true"])
+        finding = preview["ranked_candidates"][0]["hard_filters"][0]
+        self.assertEqual(finding["status"], "PASS")
+        self.assertTrue(finding["evidence"])
+
+    def test_weighted_mode_does_not_downgrade_partial_core_pass_with_unknown_item(self) -> None:
+        task = RecruitmentTask(
+            job="后端工程师",
+            hard_filters=[
+                Criterion("education_level", "gte", "bachelor", "本科及以上"),
+                Criterion("resume_keywords", "has_any", ["Python"], "会 Python"),
+                Criterion("major", "equals", "计算机科学与技术", "计算机专业"),
+            ],
+            soft_preferences=[
+                Criterion("resume_keywords", "has_any", ["LangGraph"], "有 LangGraph 经验"),
+            ],
+            max_checks=5,
+            target_success_count=2,
+            action="greet",
+            decision_mode="weighted",
+            min_core_percent=60,
+            min_bonus_count=1,
+        )
+        # 满足 2/3 核心（67% >= 60%）且满足 1 条加分，专业字段缺失（UNKNOWN）时仍应通过预览
+        candidate = {
+            "candidate_id": "c_weighted",
+            "sources": {"ocr_text": "教育经历：本科 某大学\n工作经历：熟悉 Python 与 LangGraph 开发"},
+        }
+        preview = rank_recruitment_preview(task, [candidate])
+        self.assertEqual([row["candidate_id"] for row in preview["ranked_candidates"]], ["c_weighted"])
+        self.assertEqual(preview["ranked_candidates"][0]["eligibility_status"], "PASS")
+        self.assertEqual(preview["contact_preview"], ["c_weighted"])
+
 
 if __name__ == "__main__":
     unittest.main()

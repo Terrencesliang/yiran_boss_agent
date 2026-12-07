@@ -3267,6 +3267,15 @@ def test_chrome_debug_repaired_filters_ocr_and_js_syntax() -> None:
             assert proc.returncode == 0, f"JS syntax error in expression[{index}]: {proc.stderr}"
 
 
+def test_knowledge_base_tokenize_splits_whitespace_not_letter_s() -> None:
+    from boss_agent.knowledge_base import tokenize
+
+    tokens = tokenize("Boss直聘 sales skills 岗位")
+    assert "sales" in tokens
+    assert "skills" in tokens
+    assert "sale" not in tokens
+
+
 
 
 

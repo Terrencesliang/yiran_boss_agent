@@ -288,13 +288,34 @@ def _hr_duration(rule: Criterion, resume: ResumeEvidence) -> Finding | None:
 
 def _deterministic(rule: Criterion, resume: ResumeEvidence) -> Finding:
     if rule.field == "resume_keywords":
-        # 关键词匹配：用于「做过 RAG 项目」这类没有结构化字段的要求
-        corpus = "\n".join(str(text or "") for text in (resume.sources or {}).values()).lower()
-        keywords = [str(item) for item in (rule.value if isinstance(rule.value, list) else [rule.value]) if str(item).strip()]
-        hits = [item for item in keywords if item.lower() in corpus]
+        # 关键词匹配需返回真实原文切片作为证据，并对 ASCII 词加词边界避免子串误中
+        keywords = [str(item).strip() for item in (rule.value if isinstance(rule.value, list) else [rule.value]) if str(item).strip()]
+        hits: list[str] = []
+        evidence: list[Evidence] = []
+        for keyword in keywords:
+            escaped = re.escape(keyword)
+            if keyword[0].isascii() and keyword[0].isalnum():
+                escaped = r"(?<![A-Za-z0-9])" + escaped
+            if keyword[-1].isascii() and keyword[-1].isalnum():
+                escaped = escaped + r"(?![A-Za-z0-9])"
+            pattern = re.compile(escaped, re.IGNORECASE)
+            for source_name, raw_text in (resume.sources or {}).items():
+                text = str(raw_text or "")
+                match = pattern.search(text)
+                if match:
+                    hits.append(keyword)
+                    evidence.append(Evidence(
+                        source=source_name,
+                        quote=text[match.start():match.end()],
+                        start=match.start(),
+                        end=match.end(),
+                        field=rule.field,
+                        value=keyword,
+                    ))
+                    break
         reason = (f"简历出现关键词：{'、'.join(hits)}" if hits
                   else f"简历未出现关键词：{'、'.join(keywords)}")
-        return Finding(rule.field, rule.value, "PASS" if hits else "FAIL", reason, [])
+        return Finding(rule.field, rule.value, "PASS" if hits else "FAIL", reason, evidence)
     duration = _work_duration(rule, resume)
     if duration is not None:
         return duration

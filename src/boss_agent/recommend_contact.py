@@ -175,12 +175,12 @@ def run_recruitment_contacts(
             or len(set(candidate_ids)) != len(candidate_ids)
             or len(candidate_ids) > (task.target_success_count or 0)):
         raise ValueError("invalid_contact_shortlist")
-    # matrix 模式下允许补偿通过（eligibility_status == PASS），其余模式保持原硬过滤通过要求
+    # matrix 与 weighted 模式下允许按综合判定通过（eligibility_status == PASS），严格模式保持全部硬过滤通过
     qualified = {
         row["candidate_id"] for row in report.get("ranked_candidates", [])
         if row.get("capture_status", "complete") == "complete" and (
             row.get("hard_filter_status") == "PASS"
-            or (row.get("decision_mode") == "matrix" and row.get("eligibility_status") == "PASS")
+            or (row.get("decision_mode") in {"matrix", "weighted"} and row.get("eligibility_status") == "PASS")
         )
     }
     allowed = set(report.get("contact_preview", [])) & qualified

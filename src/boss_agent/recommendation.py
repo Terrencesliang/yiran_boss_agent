@@ -622,8 +622,8 @@ def rank_recruitment_preview(
         match_percent = matrix_result["match_percent"] if matrix_result is not None else (
             round(100 * matched / total) if total else 100
         )
-        # 矩阵补偿通过允许部分核心未满，仅校验已判定满足/部分满足的核心项具备原文证据
-        if mode == "matrix":
+        # matrix 与 weighted 模式允许部分核心未满，仅校验已判定满足/部分满足的核心项具备原文证据
+        if mode in ("matrix", "weighted"):
             positive_core = [item for item in findings if item.status in ("PASS", "PARTIAL")]
             supported = bool(positive_core) and all(_finding_has_source_support(item, sources) for item in positive_core)
         else:
