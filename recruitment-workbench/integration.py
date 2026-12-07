@@ -1223,11 +1223,28 @@ class Workbench:
                     "unread_filter_not_switched": "未能切换到未读",
                 }.get(result["reason"], "新招呼工作流未能完成")
                 raise ValueError(reason)
+            # 提取精简简历抓取诊断字段，便于在高级运行详情与 state.json 中回溯未读到简历原因
+            def _capture_diagnostics(row):
+                resume = row.get("resume") or {}
+                ocr = resume.get("ocr") or {}
+                canvas_ready = resume.get("canvasReady") or {}
+                scroll_box = ocr.get("scrollContainer") or {}
+                return {
+                    "detailOpen": resume.get("detailOpen"),
+                    "captureStatus": resume.get("captureStatus") or "",
+                    "canvasReadyReason": canvas_ready.get("reason") or "",
+                    "ocrStatus": resume.get("ocrStatus") or ocr.get("status") or "",
+                    "segmentCount": ocr.get("segmentCount") or 0,
+                    "scrolledFallbackReason": ocr.get("scrolledFallbackReason") or "",
+                    "scrollPositions": scroll_box.get("positions") or [],
+                    "textLength": len(str(resume.get("rawTextPreview") or "").strip()),
+                }
             return {
                 **{key: result[key] for key in ("dryRun", "snapshotCount", "successCount")},
                 "results": [{"candidate": row["target"].get("candidateName"), "reason": row["reason"],
                              "sent": row["success"], "reply_kind": row.get("replyKind"),
-                             "decision": (row.get("analysis") or {}).get("decision")}
+                             "decision": (row.get("analysis") or {}).get("decision"),
+                             "capture": _capture_diagnostics(row)}
                             for row in result["results"]],
                 "decision_mode": task.decision_mode if task else None,
             }

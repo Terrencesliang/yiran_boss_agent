@@ -4924,6 +4924,8 @@ class ChromeDebugClient:
         fallback_reason = ""
         max_segments = 24
         previous_scroll_top: float | None = None
+        reset_attempted = False
+        stalled_retries = 0
 
         for _ in range(max_segments):
             try:
@@ -4947,10 +4949,49 @@ class ChromeDebugClient:
             if float(clip.get("width", 0)) < 20 or float(clip.get("height", 0)) < 20:
                 fallback_reason = "canvas_clip_invalid"
                 break
-            # 按 Canvas 在视口内的可见区域直接截 PNG
-            data_url = self._capture_clip_screenshot(websocket_url, clip, scale=2.0)
             scroll_info = view.get("scrollContainer") or {}
             scroll_top = scroll_info.get("scrollTop")
+            client_height = float(scroll_info.get("clientHeight", 0) or 0)
+            scroll_height = float(scroll_info.get("scrollHeight", 0) or 0)
+            current_top = float(scroll_top or 0)
+            wheel_target = scroll_info.get("wheelTarget") or {
+                "x": float(clip["x"]) + float(clip["width"]) / 2,
+                "y": float(clip["y"]) + float(clip["height"]) / 2,
+                "width": float(clip["width"]),
+                "height": float(clip["height"]),
+            }
+            # 若首次进入时弹窗未在顶部，先用真实向上滚轮复位到开头避免漏抓上半部分
+            if not segments and not reset_attempted and scroll_info and current_top > 20:
+                reset_attempted = True
+                self._dispatch_human_mouse_wheel(
+                    websocket_url,
+                    float(wheel_target["x"]),
+                    float(wheel_target["y"]),
+                    -current_top,
+                    width=float(wheel_target.get("width", 0)),
+                    height=float(wheel_target.get("height", 0)),
+                )
+                time.sleep(random.uniform(0.5, 0.8))
+                continue
+            # 若上一轮向下滚轮后滚动位置未推进，改向画布中心重试一次再决定结束，防止提前截断漏掉底部学历
+            if previous_scroll_top is not None and current_top <= previous_scroll_top + 1:
+                if stalled_retries == 0 and scroll_info and current_top + client_height < scroll_height - 6:
+                    stalled_retries += 1
+                    retry_delta = max(160.0, client_height * random.uniform(0.68, 0.78))
+                    self._dispatch_human_mouse_wheel(
+                        websocket_url,
+                        float(clip["x"]) + float(clip["width"]) / 2,
+                        float(clip["y"]) + float(clip["height"]) / 2,
+                        retry_delta,
+                        width=float(clip["width"]),
+                        height=float(clip["height"]),
+                    )
+                    time.sleep(random.uniform(0.65, 1.1))
+                    continue
+                break
+            stalled_retries = 0
+            # 按 Canvas 在视口内的可见区域直接截 PNG
+            data_url = self._capture_clip_screenshot(websocket_url, clip, scale=2.0)
             if scroll_top is not None:
                 positions.append(scroll_top)
             segments.append({
@@ -4967,24 +5008,13 @@ class ChromeDebugClient:
             if scroll_info:
                 last_scroll_container = {**scroll_info, "positions": list(positions)}
             # 无可滚动容器或已滚动至底部时结束采集
-            client_height = float(scroll_info.get("clientHeight", 0) or 0)
-            scroll_height = float(scroll_info.get("scrollHeight", 0) or 0)
             if not scroll_info or scroll_height <= client_height + 6:
                 break
-            current_top = float(scroll_top or 0)
             if current_top + client_height >= scroll_height - 6:
-                break
-            if previous_scroll_top is not None and current_top <= previous_scroll_top + 1:
                 break
             previous_scroll_top = current_top
             # 计算本段自然滚轮步距并向简历滚动容器派发真实 mouseWheel 事件
             step_delta = max(160.0, client_height * random.uniform(0.68, 0.78))
-            wheel_target = scroll_info.get("wheelTarget") or {
-                "x": float(clip["x"]) + float(clip["width"]) / 2,
-                "y": float(clip["y"]) + float(clip["height"]) / 2,
-                "width": float(clip["width"]),
-                "height": float(clip["height"]),
-            }
             self._dispatch_human_mouse_wheel(
                 websocket_url,
                 float(wheel_target["x"]),
@@ -5009,6 +5039,30 @@ class ChromeDebugClient:
                 if segment_result.get("status") != "ok":
                     errors.append(segment_result)
             merged_text = self._merge_ocr_segment_texts(texts)
+            # 若仅采到单屏且 OCR 全空（常见于刚打开时画布仍在绘制），稍作等待后补截一次
+            if not merged_text and len(segments) == 1:
+                time.sleep(0.8)
+                try:
+                    retry_view = self._evaluate_json(
+                        websocket_url,
+                        build_inspect_recommend_canvas_viewport_expression(),
+                        timeout=10,
+                    )
+                except Exception:
+                    retry_view = {}
+                retry_clip = retry_view.get("clip") or {}
+                if retry_view.get("found") and float(retry_clip.get("width", 0)) >= 20 and float(retry_clip.get("height", 0)) >= 20:
+                    retry_url = self._capture_clip_screenshot(websocket_url, retry_clip, scale=2.0)
+                    if retry_url:
+                        retry_result = self._ocr_canvas_data_url_segment(
+                            {**segments[0], "dataUrl": retry_url},
+                            tesseract=tesseract,
+                        )
+                        retry_text = str(retry_result.get("text") or "").strip()
+                        if retry_text:
+                            ocr_segments = [retry_result]
+                            errors = [] if retry_result.get("status") == "ok" else [retry_result]
+                            merged_text = self._merge_ocr_segment_texts([retry_text])
             if merged_text:
                 status = "ok" if not errors else "partial"
                 return {
@@ -7749,22 +7803,35 @@ def build_inspect_recommend_canvas_viewport_expression() -> str:
     });
   }
   const scrollableScore = (el) => el ? Math.max(0, (el.scrollHeight || 0) - (el.clientHeight || 0)) : -1;
-  const parentScrollCandidates = Array.from(doc.querySelectorAll(
-    '.iframe-resume-detail, .resume-detail-chat, .resume-detail, .resume-detail-wrap, .resume-layout-wrap, .dialog-wrap.active, .boss-dialog__body, .resume-center-side, .resume-item-detail, div'
-  ))
-    .filter(isVisible)
-    .filter((el) => !resumeFrame || el.contains(resumeFrame))
-    .filter((el) => scrollableScore(el) > 40)
-    .sort((a, b) => scrollableScore(b) - scrollableScore(a));
+  const isScrollable = (el) => {
+    if (!el || scrollableScore(el) <= 40) return false;
+    const ownerDoc = el.ownerDocument;
+    if (el === ownerDoc?.scrollingElement || el === ownerDoc?.documentElement || el === ownerDoc?.body) {
+      return true;
+    }
+    const overflowY = ownerDoc?.defaultView?.getComputedStyle(el)?.overflowY || '';
+    return overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay';
+  };
+  const collectScrollableAncestors = (startNode) => {
+    const found = [];
+    let cur = startNode?.parentElement || null;
+    while (cur) {
+      if (isVisible(cur) && isScrollable(cur)) {
+        found.push(cur);
+      }
+      cur = cur.parentElement;
+    }
+    return found;
+  };
+  const parentScrollCandidates = collectScrollableAncestors(resumeFrame || canvas);
   const parentScrollContainer = parentScrollCandidates[0] || null;
   const resumeScrollCandidates = resumeDoc
     ? [
-        ...Array.from(resumeDoc.querySelectorAll('.resume-detail-wrap, .resume-layout-wrap, .resume-center-side, .resume-item-detail, .lib-standard-resume, main, section, article, div'))
-          .filter(isVisible),
+        ...collectScrollableAncestors(canvas),
         resumeDoc.scrollingElement,
         resumeDoc.documentElement,
         resumeDoc.body
-      ].filter(Boolean).filter((el) => scrollableScore(el) > 40).sort((a, b) => scrollableScore(b) - scrollableScore(a))
+      ].filter((el, idx, arr) => Boolean(el) && arr.indexOf(el) === idx && isScrollable(el))
     : [];
   const resumeScrollContainer = resumeScrollCandidates[0] || null;
   const scrollContainer = scrollableScore(parentScrollContainer) >= scrollableScore(resumeScrollContainer)
@@ -7945,8 +8012,8 @@ def build_capture_recommend_detail_resume_expression_v3() -> str:
     });
   }
   const root = (rightSide && isVisible(rightSide) && text(rightSide).length > 40 ? rightSide : overlay);
-  const actionLine = /^(鏀惰棌|杞彂|涓炬姤|涓嶅悎閫倈鎵撴嫑鍛紎绔嬪嵆娌熼€殀鑱旂郴|璇㈤棶Ta)$/;
-  const sectionStop = /^(鍚堜綔涓撲韩|鍚屼簨娌熼€氳繘搴鎴戠殑娌熼€氳繘搴鍏朵粬鍚嶄紒澶у巶缁忓巻鐗涗汉|鎺ㄨ崘鐗涗汉)$/;
+  const actionLine = /^(收藏|转发|举报|不合适|打招呼|立即沟通|联系|询问Ta)$/;
+  const sectionStop = /^(合作专享|同事沟通进度|我的沟通进度|其他名企大厂经历牛人|推荐牛人)$/;
   const cleanLines = (value) => {
     const lines = String(value || '').split('\n').map((line) => line.trim()).filter(Boolean);
     const cleaned = [];
@@ -7959,15 +8026,15 @@ def build_capture_recommend_detail_resume_expression_v3() -> str:
   };
   const rootText = cleanLines(text(root));
   const centerText = centerSide && isVisible(centerSide) ? cleanLines(text(centerSide)) : '';
-  const centerLooksLikeOtherCandidates = /鍏朵粬鍚嶄紒澶у巶缁忓巻鐗涗汉|鎺ㄨ崘鐗涗汉/.test(centerText);
+  const centerLooksLikeOtherCandidates = /其他名企大厂经历牛人|推荐牛人/.test(centerText);
   const centerLooksLikeCurrentResume =
-    /鏈熸湜鑱屼綅|宸ヤ綔缁忓巻|鏁欒偛缁忓巻|椤圭洰缁忓巻|涓汉浼樺娍|姹傝亴鎰忓悜/.test(centerText)
+    /期望职位|工作经历|教育经历|项目经历|个人优势|求职意向/.test(centerText)
     && !centerLooksLikeOtherCandidates;
   const currentCardText = (() => {
     const rootLines = rootText.split('\n').map((line) => line.trim()).filter(Boolean);
     const signalLines = rootLines.filter((line) =>
       line.length >= 3
-      && !/^(缁忓巻姒傝|鏀惰棌|杞彂|涓炬姤|涓嶅悎閫倈鎵撴嫑鍛紎绔嬪嵆娌熼€殀鑱旂郴|璇㈤棶Ta)$/.test(line)
+      && !/^(经历概览|收藏|转发|举报|不合适|打招呼|立即沟通|联系|询问Ta)$/.test(line)
       && !/^\d{4}[.\-\/\u5e74]/.test(line)
       && !/^\d+\u5e74/.test(line)
     );
@@ -7992,9 +8059,9 @@ def build_capture_recommend_detail_resume_expression_v3() -> str:
   const lines = combinedText.split('\n').map((line) => line.trim()).filter(Boolean);
   const firstLineMatching = (patterns) => lines.find((line) => patterns.some((pattern) => pattern.test(line))) || '';
   const collect = (patterns) => lines.filter((line) => patterns.some((pattern) => pattern.test(line))).slice(0, 12);
-  const badName = /^(鏀惰棌|宸叉敹钘弢杞彂|涓炬姤|涓嶅悎閫倈鎵撴嫑鍛紎缁忓巻姒傝|鎺ㄨ崘|鏈€鏂皘娣卞湷)$/;
+  const badName = /^(收藏|已收藏|转发|举报|不合适|打招呼|经历概览|推荐|最新|深圳)$/;
   const name = text(root.querySelector?.('.name, .geek-name, .resume-name'))
-    || lines.find((line) => line && /[鍏堢敓濂冲＋]$/.test(line) && !badName.test(line) && !/鍏徃|澶у|瀛﹂櫌|瀛︽牎|\d|K|k|宀亅骞磡鏈熸湜|浼樺娍|娲昏穬/.test(line))
+    || lines.find((line) => line && /[先生女士]$/.test(line) && !badName.test(line) && !/公司|大学|学院|学校|\d|K|k|岁|年|期望|优势|活跃/.test(line))
     || '';
   const tags = Array.from(root.querySelectorAll?.('.tag, .label, .badge, [class*="tag"], [class*="label"]') || [])
     .map(text)
@@ -8004,7 +8071,7 @@ def build_capture_recommend_detail_resume_expression_v3() -> str:
     name,
     candidateName: name,
     expectedTitle: firstLineMatching([/\u671f\u671b.*(\u804c\u4f4d|\u5c97\u4f4d|\u5de5\u4f5c)/, /\u6c42\u804c\u610f\u5411/, /\u8fd0\u8425/, /\u7ecf\u7406/, /\u4e13\u5458/]),
-    expectedCity: firstLineMatching([/\u671f\u671b.*\u57ce\u5e02/, /^(娣卞湷|骞垮窞|涓婃捣|鍖椾含|鏉窞|鎴愰兘|涓滆帪|浣涘北)$/]),
+    expectedCity: firstLineMatching([/\u671f\u671b.*\u57ce\u5e02/, /^(深圳|广州|上海|北京|杭州|成都|东莞|佛山)$/]),
     yearsOfExperience: firstLineMatching([/\u7ecf\u9a8c/, /\d+\u5e74/]),
     education: firstLineMatching([/\u672c\u79d1|\u5927\u4e13|\u7855\u58eb|\u7814\u7a76\u751f|\u535a\u58eb|\u5b66\u5386/]),
     currentTitle: firstLineMatching([/\u5f53\u524d\u804c\u4f4d|\u73b0\u4efb|\u76ee\u524d|\u5728\u804c/]),
@@ -8087,22 +8154,35 @@ def build_capture_recommend_canvas_scrolled_data_urls_expression(max_segments: i
     await delay(350);
   }}
   const scrollableScore = (el) => el ? Math.max(0, (el.scrollHeight || 0) - (el.clientHeight || 0)) : -1;
-  const parentScrollCandidates = Array.from(doc.querySelectorAll(
-    '.iframe-resume-detail, .resume-detail-chat, .resume-detail, .resume-detail-wrap, .resume-layout-wrap, .dialog-wrap.active, .boss-dialog__body, .resume-center-side, .resume-item-detail, div'
-  ))
-    .filter(isVisible)
-    .filter((el) => !resumeFrame || el.contains(resumeFrame))
-    .filter((el) => scrollableScore(el) > 40)
-    .sort((a, b) => scrollableScore(b) - scrollableScore(a));
+  const isScrollable = (el) => {{
+    if (!el || scrollableScore(el) <= 40) return false;
+    const ownerDoc = el.ownerDocument;
+    if (el === ownerDoc?.scrollingElement || el === ownerDoc?.documentElement || el === ownerDoc?.body) {{
+      return true;
+    }}
+    const overflowY = ownerDoc?.defaultView?.getComputedStyle(el)?.overflowY || '';
+    return overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay';
+  }};
+  const collectScrollableAncestors = (startNode) => {{
+    const found = [];
+    let cur = startNode?.parentElement || null;
+    while (cur) {{
+      if (isVisible(cur) && isScrollable(cur)) {{
+        found.push(cur);
+      }}
+      cur = cur.parentElement;
+    }}
+    return found;
+  }};
+  const parentScrollCandidates = collectScrollableAncestors(resumeFrame || canvas);
   const parentScrollContainer = parentScrollCandidates[0] || null;
   const resumeScrollCandidates = resumeDoc
     ? [
-        ...Array.from(resumeDoc.querySelectorAll('.resume-detail-wrap, .resume-layout-wrap, .resume-center-side, .resume-item-detail, .lib-standard-resume, main, section, article, div'))
-          .filter(isVisible),
+        ...collectScrollableAncestors(canvas),
         resumeDoc.scrollingElement,
         resumeDoc.documentElement,
         resumeDoc.body
-      ].filter(Boolean).filter((el) => scrollableScore(el) > 40).sort((a, b) => scrollableScore(b) - scrollableScore(a))
+      ].filter((el, idx, arr) => Boolean(el) && arr.indexOf(el) === idx && isScrollable(el))
     : [];
   const resumeScrollContainer = resumeScrollCandidates[0] || null;
   const scrollContainer = scrollableScore(parentScrollContainer) >= scrollableScore(resumeScrollContainer)
@@ -8206,6 +8286,8 @@ def build_capture_recommend_canvas_scrolled_data_urls_expression(max_segments: i
 
 
 def build_recommend_resume_canvas_ready_expression() -> str:
+    """只读检测简历画布是否已可见且尺寸稳定，不调用 canvas.toDataURL。"""
+    # 返回无侵入的 Canvas 就绪探测脚本，兼容 iframe 简历与聊天页弹窗直出 Canvas
     return r"""
 (() => {
   const isVisible = (el) => {
@@ -8216,41 +8298,37 @@ def build_recommend_resume_canvas_ready_expression() -> str:
   };
   const frame = Array.from(document.querySelectorAll('iframe[src*="/web/frame/recommend"]')).find(isVisible);
   const doc = frame?.contentDocument || document;
-  const root = doc.querySelector('.resume-detail-wrap, .resume-layout-wrap, .dialog-wrap.active') || doc.body;
+  const root = doc.querySelector('.resume-detail-wrap, .resume-layout-wrap, .dialog-resume-full, .dialog-wrap.active, .boss-popup__wrapper, .boss-dialog__body') || doc.body;
   const rootText = String(root?.innerText || root?.textContent || '').trim();
   const resumeFrame = Array.from(doc.querySelectorAll('iframe[src*="/web/frame/c-resume"]')).find(isVisible);
   const resumeDoc = resumeFrame?.contentDocument;
-  const canvas = resumeDoc?.querySelector('canvas#resume') || resumeDoc?.querySelector('canvas');
-  const loading = rootText.includes('\u6b63\u5728\u52a0\u8f7d') || rootText.toLowerCase().includes('loading');
+  const canvas = resumeDoc?.querySelector('canvas#resume')
+    || resumeDoc?.querySelector('canvas')
+    || Array.from(doc.querySelectorAll('.dialog-resume-full canvas, .lib-standard-resume canvas, .resume-layout-wrap canvas, .resume-detail-wrap canvas, .boss-popup__wrapper canvas, .boss-dialog__body canvas')).find(isVisible)
+    || null;
+  const loadingNodes = root ? Array.from(root.querySelectorAll('[aria-busy="true"], .loading, .resume-loading')).some(isVisible) : false;
+  const loadingLines = rootText.split('\n').some((line) => /^(?:正在加载(?:中)?|加载中|loading)[.…]*$/i.test(line.trim()));
+  const loading = loadingNodes || loadingLines;
   const rect = canvas ? canvas.getBoundingClientRect() : null;
-  let dataUrlLength = 0;
-  let signature = '';
-  try {
-    if (canvas && canvas.width > 0 && canvas.height > 0) {
-      const dataUrl = canvas.toDataURL('image/png');
-      dataUrlLength = dataUrl.length;
-      signature = `${canvas.width}x${canvas.height}:${dataUrl.length}:${dataUrl.slice(-96)}`;
-    }
-  } catch (error) {
-    return JSON.stringify({
-      ready: false,
-      reason: 'canvas_unreadable',
-      error: String(error),
-      frameFound: Boolean(resumeFrame),
-      loading
-    });
-  }
+  const width = canvas?.width || 0;
+  const height = canvas?.height || 0;
+  const cssWidth = rect?.width || 0;
+  const cssHeight = rect?.height || 0;
+  const frameSrc = resumeFrame?.getAttribute('src') || '';
+  const signature = canvas && width > 0 && height > 0
+    ? `${frameSrc}:${width}x${height}:${Math.round(cssWidth)}x${Math.round(cssHeight)}`
+    : '';
+  const ready = Boolean(canvas && width > 100 && height > 100 && cssWidth > 100 && cssHeight > 100 && !loading);
   return JSON.stringify({
-    ready: Boolean(canvas && canvas.width > 100 && canvas.height > 100 && dataUrlLength > 10000 && !loading),
-    reason: !canvas ? 'canvas_not_found' : loading ? 'detail_loading' : dataUrlLength <= 10000 ? 'canvas_too_small' : '',
+    ready,
+    reason: !canvas ? 'canvas_not_found' : loading ? 'detail_loading' : (width <= 100 || height <= 100 || cssWidth <= 100 || cssHeight <= 100) ? 'canvas_too_small' : '',
     frameFound: Boolean(resumeFrame),
-    frameSrc: resumeFrame?.getAttribute('src') || '',
+    frameSrc,
     canvasFound: Boolean(canvas),
-    width: canvas?.width || 0,
-    height: canvas?.height || 0,
-    cssWidth: rect?.width || 0,
-    cssHeight: rect?.height || 0,
-    dataUrlLength,
+    width,
+    height,
+    cssWidth,
+    cssHeight,
     loading,
     textPreview: rootText.slice(0, 160),
     signature

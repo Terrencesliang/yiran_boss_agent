@@ -3029,5 +3029,95 @@ def test_dispatch_human_mouse_wheel_emits_moves_and_split_wheel_ticks(monkeypatc
     fake_ws.close.assert_called_once()
 
 
+def test_canvas_ready_and_detail_expressions_avoid_to_data_url_and_mojibake() -> None:
+    # 验证 Canvas 就绪脚本不调用 toDataURL 且支持弹窗直出 Canvas，同时 DOM 兜底正则无乱码
+    from boss_agent.chrome_debug import (
+        build_capture_recommend_detail_resume_expression_v3,
+        build_inspect_recommend_canvas_viewport_expression,
+        build_recommend_resume_canvas_ready_expression,
+    )
+
+    ready_js = build_recommend_resume_canvas_ready_expression()
+    assert "toDataURL" not in ready_js
+    assert ".boss-popup__wrapper canvas" in ready_js
+
+    inspect_js = build_inspect_recommend_canvas_viewport_expression()
+    assert "toDataURL" not in inspect_js
+    assert ".scrollTop =" not in inspect_js
+    assert "overflowY" in inspect_js
+    assert "collectScrollableAncestors" in inspect_js
+
+    detail_js = build_capture_recommend_detail_resume_expression_v3()
+    assert "期望职位|工作经历|教育经历" in detail_js
+    assert "其他名企大厂经历牛人|推荐牛人" in detail_js
+
+
+def test_capture_recommend_canvas_ocr_resets_top_and_retries_stalled_wheel(monkeypatch) -> None:
+    # 验证首屏未在顶部时先向上滚轮复位，且滚轮未推进时改向画布中心重试避免漏掉底部学历
+    client = ChromeDebugClient(endpoint="http://127.0.0.1:9222")
+    monkeypatch.setattr(client, "_find_tesseract", lambda: "tesseract")
+    monkeypatch.setattr("boss_agent.chrome_debug.time.sleep", lambda _: None)
+
+    def make_view(scroll_top: int) -> dict:
+        return {
+            "found": True,
+            "width": 800,
+            "height": 1400,
+            "clip": {"x": 300.0, "y": 100.0, "width": 700.0, "height": 500.0},
+            "scrollContainer": {
+                "scrollTop": scroll_top,
+                "scrollHeight": 1000,
+                "clientHeight": 500,
+                "wheelTarget": {"x": 980.0, "y": 120.0, "width": 40.0, "height": 40.0},
+            },
+        }
+
+    # 依次模拟：首次停在中部 200 -> 向上复位到 0 -> 首次向 wheelTarget 滚轮卡在 0 -> 向画布中心重试推进到 500 触底
+    views = iter([make_view(200), make_view(0), make_view(0), make_view(500)])
+    monkeypatch.setattr(client, "_evaluate_json", lambda ws, expr, timeout=10: next(views))
+    monkeypatch.setattr(
+        client,
+        "_capture_clip_screenshot",
+        lambda ws, clip, scale=2.0: "data:image/png;base64,seg",
+    )
+    wheels = []
+    monkeypatch.setattr(
+        client,
+        "_dispatch_human_mouse_wheel",
+        lambda ws, x, y, delta_y, width=0.0, height=0.0: wheels.append((x, y, delta_y)),
+    )
+    monkeypatch.setattr(
+        client,
+        "_ocr_canvas_data_url_segment",
+        lambda seg, tesseract: {
+            "status": "ok",
+            "scrollTop": seg["scrollTop"],
+            "text": "工作经历\n头部内容" if seg["scrollTop"] == 0 else "教育经历\n本科 计算机",
+        },
+    )
+
+    result = client._capture_recommend_canvas_ocr("ws://mock")
+
+    assert result["status"] == "ok"
+    assert result["segmentCount"] == 2
+    assert result["scrollContainer"]["positions"] == [0, 500]
+    assert "教育经历" in result["text"]
+    # 第 1 次向上复位 deltaY 为负，第 3 次重试落点改为画布中心 (650.0, 350.0)
+    assert wheels[0][2] == -200.0
+    assert wheels[2][0] == 650.0 and wheels[2][1] == 350.0 and wheels[2][2] >= 160.0
+
+
+def test_screenable_chat_resume_text_ignores_stray_loading_line() -> None:
+    # 验证外围 DOM 残留的独立“加载中”行不会误杀已抓取到的有效简历正文
+    from boss_agent.cli import _screenable_chat_resume_text
+
+    mixed = "收藏\n加载中...\n工作经历\n某电商公司 客服专员 2023.01 - 2025.06\n教育经历\n本科"
+    cleaned = _screenable_chat_resume_text(mixed)
+    assert "工作经历" in cleaned
+    assert "加载中" not in cleaned
+    assert _screenable_chat_resume_text("收藏\n正在加载...\n关闭") == ""
+
+
+
 
 
