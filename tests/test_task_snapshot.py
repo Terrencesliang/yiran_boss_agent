@@ -280,3 +280,37 @@ def _exercise_http_snapshot_preview(tmp_path, monkeypatch, checks, *, shadow):
             server.shutdown()
             thread.join()
             desk.executor.shutdown(wait=True)
+
+
+def test_revise_accepts_matrix_weight_and_must_pass_and_rejects_invalid_values(tmp_path):
+    from boss_agent.task_snapshot import human_condition
+
+    store = TaskSnapshots(tmp_path / "snapshots.sqlite3")
+    job = records(store)[0]
+    parsed = parse_task_with_metadata("本科及以上", enabled=False)
+    matrix_task = replace(parsed.task, job=job["job_name"], decision_mode="matrix")
+    draft = store.draft("owner", "1" * 32, 1, job, "本科及以上", matrix_task, parsed.metadata)
+
+    revised = store.revise(
+        "owner",
+        draft["plan_id"],
+        draft["task_hash"],
+        [{"field": "education_level", "operator": "gte", "value": "bachelor", "weight": 8, "must_pass": True}],
+        [{"field": "job_related_preference", "operator": "verify", "value": "有大促经验", "weight": 5, "must_pass": False}],
+        "调整矩阵权重与红线",
+    )
+
+    assert revised["snapshot_revision"] == 2
+    assert revised["task"]["hard_filters"][0]["weight"] == 8
+    assert revised["task"]["hard_filters"][0]["must_pass"] is True
+    assert revised["task"]["soft_preferences"][0]["weight"] == 5
+
+    # 非法权重或非布尔 must_pass 必须被拒绝
+    for bad in (
+        {"field": "education_level", "operator": "gte", "value": "bachelor", "weight": 0},
+        {"field": "education_level", "operator": "gte", "value": "bachelor", "weight": 11},
+        {"field": "education_level", "operator": "gte", "value": "bachelor", "weight": True},
+        {"field": "education_level", "operator": "gte", "value": "bachelor", "must_pass": "yes"},
+    ):
+        with pytest.raises(ValueError):
+            human_condition(bad)
