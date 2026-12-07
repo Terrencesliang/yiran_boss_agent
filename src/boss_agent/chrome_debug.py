@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import base64
 import json
@@ -310,7 +310,7 @@ class ChromeDebugClient:
             return {
                 "clicked": True,
                 "selector": ".op a.btn",
-                "text": "鍚屾剰",
+                "text": "同意",
             }
 
         pages = self.list_pages()
@@ -322,13 +322,13 @@ class ChromeDebugClient:
         expression = """
 (() => {
   const candidates = Array.from(document.querySelectorAll('.op a.btn, a.btn, button'))
-    .filter((el) => (el.innerText || '').trim() === '鍚屾剰');
+    .filter((el) => (el.innerText || '').trim() === '同意');
   const target = candidates[0];
   if (!target) {
-    return JSON.stringify({clicked: false, selector: '.op a.btn', text: '鍚屾剰', reason: 'not_found'});
+    return JSON.stringify({clicked: false, selector: '.op a.btn', text: '同意', reason: 'not_found'});
   }
   target.click();
-  return JSON.stringify({clicked: true, selector: '.op a.btn', text: '鍚屾剰'});
+  return JSON.stringify({clicked: true, selector: '.op a.btn', text: '同意'});
 })()
 """.strip()
 
@@ -403,14 +403,14 @@ class ChromeDebugClient:
       && style.display !== 'none';
   };
   const agreeButton = Array.from(document.querySelectorAll('.op a.btn, a.btn, button'))
-    .find((el) => text(el) === '鍚屾剰' && isVisible(el));
+    .find((el) => text(el) === '同意' && isVisible(el));
   const rejectButton = Array.from(document.querySelectorAll('.op a.btn, a.btn, button'))
-    .find((el) => text(el) === '鎷掔粷' && isVisible(el));
+    .find((el) => text(el) === '拒绝' && isVisible(el));
   const container = agreeButton?.closest('.item-resume, .message-item, .op') || rejectButton?.closest('.item-resume, .message-item, .op');
   const containerText = text(container);
   const promptVisible = Boolean(
     (agreeButton && rejectButton)
-    || containerText.includes('瀵规柟鎯冲彂閫侀檮浠剁畝鍘嗙粰鎮紝鎮ㄦ槸鍚﹀悓鎰?)
+    || containerText.includes('对方想发送附件简历给您，您是否同意')
   );
   return JSON.stringify({
     visible: promptVisible,
@@ -504,7 +504,7 @@ class ChromeDebugClient:
 
     def capture_inbox(self, url_contains: str | None = None, filter_label: str | None = None) -> dict[str, Any]:
         if self.mock_dir is not None:
-            fixture_name = "inbox_all_today.json" if filter_label == "鍏ㄩ儴" else "inbox_unread.json"
+            fixture_name = "inbox_all_today.json" if filter_label == "全部" else "inbox_unread.json"
             return json.loads((self.mock_dir / fixture_name).read_text(encoding="utf-8"))
 
         pages = self.list_pages()
@@ -559,7 +559,7 @@ class ChromeDebugClient:
         return payload
 
     def capture_unread_inbox(self, url_contains: str | None = None) -> dict[str, Any]:
-        return self.capture_inbox(url_contains=url_contains, filter_label="鏈")
+        return self.capture_inbox(url_contains=url_contains, filter_label="未读")
 
     def capture_inbox_scrolled(
         self,
@@ -1080,9 +1080,9 @@ class ChromeDebugClient:
     def capture_job_filter_options(self, url_contains: str | None = None) -> dict[str, Any]:
         if self.mock_dir is not None:
             return {
-                "selected": "鍏ㄩ儴鑱屼綅",
+                "selected": "全部职位",
                 "opened": False,
-                "options": ["鍏ㄩ儴鑱屼綅", "鏂囧憳 _ 鐝犳捣 5-6K"],
+                "options": ["全部职位", "文员 _ 珠海 5-6K"],
             }
 
         pages = self.list_pages()
@@ -1110,7 +1110,7 @@ class ChromeDebugClient:
                 "switched": True,
                 "jobText": job_text,
                 "selected": job_text,
-                "options": ["鍏ㄩ儴鑱屼綅", "鏂囧憳 _ 鐝犳捣 5-6K"],
+                "options": ["全部职位", "文员 _ 珠海 5-6K"],
             }
 
         pages = self.list_pages()
@@ -2133,7 +2133,7 @@ class ChromeDebugClient:
                 "jobText": job_text,
                 "selected": job_text,
                 "jobId": expected_job_id,
-                "options": [job_text, "缁惧じ绗傞崚鍡涙敘閿涘牏绶ㄦ俊鍡礆"],
+                "options": [job_text, "线上分销（美妆）"],
                 "mock": True,
             }
 
@@ -2369,7 +2369,7 @@ class ChromeDebugClient:
   const candidates = [];
   for (const root of roots) {
     for (const el of Array.from(root.querySelectorAll('button, a, span, div, [role="button"]'))) {
-      const label = text(el).replace(/\s+/g, '');
+      const label = text(el).replace(/\\s+/g, '');
       if (label === '在线简历') {
         const rect = el.getBoundingClientRect();
         candidates.push({ el, area: rect.width * rect.height });
@@ -2432,7 +2432,7 @@ class ChromeDebugClient:
     || document;
   const commonButton = document.querySelector('.conversation-operate .toolbar-icon.changyongyu')
     || Array.from(root.querySelectorAll('.operate-icon-item, button, a, span, div, [role="button"]'))
-      .find((el) => isVisible(el) && text(el).replace(/\s+/g, '') === '常用语');
+      .find((el) => isVisible(el) && text(el).replace(/\\s+/g, '') === '常用语');
   if (!commonButton) {
     return JSON.stringify({
       clicked: false,
@@ -2466,7 +2466,7 @@ class ChromeDebugClient:
     .filter(isVisible)
     .map((el) => ({ el, value: text(el), className: String(el.className || '') }))
     .filter((item) => {
-      const value = item.value.replace(/\s+/g, ' ').trim();
+      const value = item.value.replace(/\\s+/g, ' ').trim();
       if (!value) return false;
       if (value.includes('常用语') || value.includes('快捷回复') || value.includes('话术')) return false;
       if (value.includes('添加') || value.includes('管理') || value.includes('搜索') || value.includes('设置')) return false;
@@ -3028,32 +3028,25 @@ class ChromeDebugClient:
 
     @staticmethod
     def _normalize_recommend_filter_key(key: str) -> str:
+        # 统一规范英文与中文筛选别名，避免键名分叉
         raw = str(key or "").strip().lower()
         aliases = {
-            "salary": "钖祫寰呴亣",
-            "钖祫": "钖祫寰呴亣",
-            "钖祫寰呴亣[鍗曢€塢": "钖祫寰呴亣",
-            "experience": "缁忛獙瑕佹眰",
-            "缁忛獙": "缁忛獙瑕佹眰",
-            "宸ヤ綔缁忛獙": "缁忛獙瑕佹眰",
-            "education": "瀛﹀巻瑕佹眰",
-            "degree": "瀛﹀巻瑕佹眰",
-            "瀛﹀巻": "瀛﹀巻瑕佹眰",
-            "active": "\u6d3b\u8dc3\u5ea6",
-            "\u6d3b\u8dc3": "\u6d3b\u8dc3\u5ea6",
-        }
-        aliases.update({
+            "salary": "薪资待遇",
             "薪资": "薪资待遇",
             "薪资待遇": "薪资待遇",
             "薪资待遇[单选]": "薪资待遇",
+            "experience": "经验要求",
             "经验": "经验要求",
             "工作经验": "经验要求",
             "经验要求": "经验要求",
+            "education": "学历要求",
+            "degree": "学历要求",
             "学历": "学历要求",
             "学历要求": "学历要求",
+            "active": "活跃度",
             "活跃": "活跃度",
             "活跃度": "活跃度",
-        })
+        }
         return aliases.get(raw, str(key or "").strip())
 
     def _verify_recommend_result_filters(
@@ -3288,7 +3281,7 @@ class ChromeDebugClient:
     @staticmethod
     def _is_age_filter_key(key: str) -> bool:
         normalized = str(key or "").strip().lower()
-        age_labels = ("\u5e74\u9f84", "\u5e74\u7eaa", "age", "骞撮緞", "骞寸邯")
+        age_labels = ("年龄", "年纪", "age")
         return any(label.lower() in normalized for label in age_labels)
 
     @staticmethod
@@ -3887,7 +3880,7 @@ class ChromeDebugClient:
       const x = frameRect.left + rect.left + rect.width / 2;
       const railRight = railRect ? frameRect.left + railRect.right : 0;
       const nearRightEdge = railRight ? Math.abs(x - railRight) <= Math.max(6, rect.width + 2) : false;
-      const isUnlimited = combined.includes('不限') || combined.includes('涓嶉檺') || (!match && nearRightEdge);
+      const isUnlimited = combined.includes('不限') || (!match && nearRightEdge);
       return {
         x,
         y: frameRect.top + rect.top + rect.height / 2,
@@ -4121,9 +4114,9 @@ class ChromeDebugClient:
   const lines = (el) => text(el).split('\\n').map((line) => line.trim()).filter(Boolean);
   const hasTargetName = (el) => lines(el).includes(targetName);
   const statusFrom = (raw) => {{
-    if (raw.includes('缁х画娌熼€?)) return '缁х画娌熼€?;
-    if (raw.includes('宸叉墦鎷涘懠')) return '宸叉墦鎷涘懠';
-    if (raw.includes('鎵撴嫑鍛?)) return '鎵撴嫑鍛?;
+    if (raw.includes('继续沟通')) return '继续沟通';
+    if (raw.includes('已打招呼')) return '已打招呼';
+    if (raw.includes('打招呼')) return '打招呼';
     return '';
   }};
   const candidateSelectors = [
@@ -4145,7 +4138,7 @@ class ChromeDebugClient:
     return cards.sort((a, b) => text(a).length - text(b).length);
   }};
   const findButton = (card) => Array.from(card.querySelectorAll('button.btn-greet, button, a, span, div'))
-    .filter((el) => isVisible(el) && text(el) === '鎵撴嫑鍛?)
+    .filter((el) => isVisible(el) && text(el) === '打招呼')
     .sort((a, b) => {{
       const ar = a.getBoundingClientRect();
       const br = b.getBoundingClientRect();
@@ -4836,7 +4829,7 @@ class ChromeDebugClient:
         raw = str(preview or "").strip()
         if not raw:
             return False
-        loading_markers = ("\u6b63\u5728\u52a0\u8f7d", "姝ｅ湪鍔犺浇", "loading")
+        loading_markers = ("正在加载", "loading")
         action_lines = {
             "\u6536\u85cf",
             "\u8f6c\u53d1",
@@ -4902,7 +4895,7 @@ class ChromeDebugClient:
         if not text:
             return resume
         raw = str(resume.get("rawTextPreview") or "").strip()
-        merged = "\n\n".join(part for part in [raw, "OCR绠€鍘嗗叏鏂嘰n" + text] if part)
+        merged = "\n\n".join(part for part in [raw, "OCR简历全文\n" + text] if part)
         return {
             **resume,
             "ocrText": text,
@@ -5295,8 +5288,8 @@ class ChromeDebugClient:
         text = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
         for _ in range(4):
             text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
-        text = re.sub(r"(?<=[\u4e00-\u9fff])\s+([锛屻€傦紱锛氥€侊級])", r"\1", text)
-        text = re.sub(r"([锛圿)\s+(?=[\u4e00-\u9fff])", r"\1", text)
+        text = re.sub(r"(?<=[\u4e00-\u9fff])\s+([，。；：、）])", r"\1", text)
+        text = re.sub(r"([（])\s+(?=[\u4e00-\u9fff])", r"\1", text)
         text = re.sub(r"[ \t]+", " ", text)
         lines = [line.strip() for line in text.split("\n")]
         return "\n".join(line for line in lines if line).strip()
@@ -6215,7 +6208,7 @@ def build_attachment_preview_probe_expression() -> str:
   }
 
   const previewButton = Array.from(document.querySelectorAll('.card-btn')).find(
-    (node) => (node.innerText || '').trim() === '鐐瑰嚮棰勮闄勪欢绠€鍘?
+    (node) => (node.innerText || '').trim() === '点击预览附件简历'
   );
   if (!previewButton) {
     return JSON.stringify({ found: false });
@@ -6323,8 +6316,8 @@ def build_apply_recommend_filters_expression(
       .filter(Boolean);
   }};
   const normalizeComparable = (value) => String(value || '')
-    .replace(/\s+/g, '')
-    .replace(/[\\[\\]銆愩€戯紙锛?)]/g, '')
+    .replace(/\\s+/g, '')
+    .replace(/[\\[\\]【】（）()]/g, '')
     .toLowerCase();
   const canonicalFilterLabel = (key) => {{
     const aliasMap = {{
@@ -6348,21 +6341,21 @@ def build_apply_recommend_filters_expression(
     return aliasMap[raw] || aliasMap[raw.toLowerCase()] || raw;
   }};
   const normalizeFilterLabel = (value) => String(value || '')
-    .replace(/\s+/g, '')
-    .replace(/[\\[\\]銆愩€戯紙锛?)]/g, '');
+    .replace(/\\s+/g, '')
+    .replace(/[\\[\\]【】（）()]/g, '');
   const findFilterItem = (key) => {{
     const aliases = {{
-      education: '瀛﹀巻瑕佹眰',
-      degree: '瀛﹀巻瑕佹眰',
-      activity: '\u6d3b\u8dc3\u5ea6',
-      active: '\u6d3b\u8dc3\u5ea6',
-      gender: '鎬у埆',
-      status: '姹傝亴鎰忓悜',
-      salary: '钖祫寰呴亣',
-      experience: '缁忛獙瑕佹眰',
-      school: '闄㈡牎',
-      major: '涓撲笟',
-      keyword: '\u725b\u4eba\u5173\u952e\u8bcd'
+      education: '学历要求',
+      degree: '学历要求',
+      activity: '活跃度',
+      active: '活跃度',
+      gender: '性别',
+      status: '求职意向',
+      salary: '薪资待遇',
+      experience: '经验要求',
+      school: '院校',
+      major: '专业',
+      keyword: '牛人关键词'
     }};
     const normalizedKey = aliases[String(key || '').trim().toLowerCase()] || String(key || '').trim();
     const comparableKey = normalizeFilterLabel(normalizedKey);
@@ -6393,8 +6386,8 @@ def build_apply_recommend_filters_expression(
       '\u725b\u4eba\u5173\u952e\u8bcd': '\u725b\u4eba\u5173\u952e\u8bcd'
     }};
     const normalize = (value) => String(value || '')
-      .replace(/\s+/g, '')
-      .replace(/[\[\]銆愩€戯紙锛?)]/g, '')
+      .replace(/\\s+/g, '')
+      .replace(/[\\[\\]【】（）()]/g, '')
       .toLowerCase();
     const raw = String(key || '').trim();
     const wanted = normalize(aliasMap[raw] || aliasMap[raw.toLowerCase()] || raw);
@@ -6425,10 +6418,10 @@ def build_apply_recommend_filters_expression(
   }};
   const strictGroup = (key) => visibleNodes('.filter-panel .filter-item, .filter-panel .condition-item').find(el => {{
     const label = text(el.querySelector('.name, .filter-name, .label') || el.firstElementChild);
-    return label.replace(/[\s]/g,'').replace(/[\[【（(]单选[\]】）)]$/, '') === key;
+    return label.replace(/[\\s]/g,'').replace(/[\\[【（(]单选[\\]】）)]$/, '') === key;
   }}) || null;
   const filterGroup = key => strictKeys.has(key)?strictGroup(key):(findFilterItemV2(key) || findFilterItem(key));
-  const sameOption = (first, second) => first.replace(/\s+/g,'') === second.replace(/\s+/g,'');
+  const sameOption = (first, second) => first.replace(/\\s+/g,'') === second.replace(/\\s+/g,'');
   const findOption = (scope, value, exact = false) => {{
     const selectors = '.option, .default, .operate-btn, button, a, span, label, li';
     const normalizedValue = String(value || '').trim().toLowerCase();
@@ -6736,7 +6729,7 @@ def build_apply_recommend_filters_expression(
     if (!match) return null;
     return {{ min: Number(match[1]), max: Number(match[2]) }};
   }};
-  const isAgeFilterKey = (key) => ['\u5e74\u9f84', '\u5e74\u7eaa', 'age', '骞撮緞', '骞寸邯'].some((label) => String(key).toLowerCase().includes(label.toLowerCase()));
+  const isAgeFilterKey = (key) => ['年龄', '年纪', 'age'].some((label) => String(key).toLowerCase().includes(label.toLowerCase()));
   const nearestText = (el) => text(el.closest('.form-item, .filter-item, .condition-item, .dropdown, .select, li, div'));
   const dispatchMouse = (target, type, x, y, buttons = 1) => {{
     target.dispatchEvent(new rootWindow.MouseEvent(type, {{
@@ -6825,7 +6818,7 @@ def build_apply_recommend_filters_expression(
       const placeholder = el.getAttribute('placeholder') || '';
       const aria = el.getAttribute('aria-label') || '';
       const parentText = nearestText(el);
-      return /骞撮緞|宀亅鏈€灏弢鏈€澶min|max|寮€濮媩缁撴潫/.test(`${{placeholder}} ${{aria}} ${{parentText}}`);
+      return /年龄|岁|最小|最大|min|max|开始|结束/.test(`${{placeholder}} ${{aria}} ${{parentText}}`);
     }});
     const targets = ageInputs.length >= 2 ? ageInputs.slice(0, 2) : inputs.slice(-2);
     if (targets.length < 2) return {{ applied: false, reason: 'age_inputs_not_found' }};
@@ -6844,7 +6837,7 @@ def build_apply_recommend_filters_expression(
     }}
     await delay(actionDelayMs || 1000);
     const ageTrigger = visibleNodes('.filter-item.age, .filter-item, button, a, span, label, li, div')
-      .find((el) => text(el) === '骞撮緞' || text(el).startsWith('骞撮緞\\n') || text(el).includes('骞撮緞'));
+      .find((el) => text(el) === '年龄' || text(el).startsWith('年龄\\n') || text(el).includes('年龄'));
     if (!ageTrigger) return {{ applied: false, reason: 'age_trigger_not_found', filterOpened: Boolean(rootDocument.querySelector('.filter-panel')) }};
 
     const sliderResult = applyAgeSlider(range);
@@ -6976,8 +6969,8 @@ def build_apply_recommend_filters_expression(
     return false;
   }};
   const applied = {{
-    jobTitle: setInput(['鑱屼綅', '宀椾綅', '鎼滅储鐗涗汉'], jobTitle),
-    city: setInput(['鍩庡競', '鍦扮偣', '鏈熸湜鍩庡競'], city)
+    jobTitle: setInput(['职位', '岗位', '搜索牛人'], jobTitle),
+    city: setInput(['城市', '地点', '期望城市'], city)
   }};
   const appliedFilters = [];
   const missingFilters = [];
@@ -7278,12 +7271,12 @@ def build_capture_recommend_candidates_expression(max_count: int) -> str:
     const candidateName = text(el.querySelector('.name, .geek-name, [class*="name"]')) || lines[0] || '';
     return {{
       candidateName,
-      expectedTitle: firstLineMatching(lines, [/鏈熸湜/, /姹傝亴/, /宀椾綅/, /杩愯惀/, /缁忕悊/, /涓撳憳/]),
-      expectedCity: firstLineMatching(lines, [/娣卞湷|骞垮窞|涓婃捣|鍖椾含|鏉窞|鎴愰兘|涓滆帪|浣涘北/]),
-      experience: firstLineMatching(lines, [/缁忛獙|骞?]),
-      education: firstLineMatching(lines, [/鏈|澶т笓|纭曞＋|鐮旂┒鐢焲鍗氬＋|瀛﹀巻/]),
+      expectedTitle: firstLineMatching(lines, [/期望/, /求职/, /岗位/, /运营/, /经理/, /专员/]),
+      expectedCity: firstLineMatching(lines, [/深圳|广州|上海|北京|杭州|成都|东莞|佛山/]),
+      experience: firstLineMatching(lines, [/经验|年/]),
+      education: firstLineMatching(lines, [/本科|大专|硕士|研究生|博士|学历/]),
       tags,
-      activeStatus: firstLineMatching(lines, [/鍦ㄧ嚎|娲昏穬|鍒氬垰|浠婃棩|鏈懆|杩戞湡/]),
+      activeStatus: firstLineMatching(lines, [/在线|活跃|刚刚|今日|本周|近期/]),
       detailTextPreview: raw.slice(0, 500),
       cardIndex: index,
       candidateId: el.getAttribute('data-geekid') || el.getAttribute('data-geek-id') || el.getAttribute('data-id') || ''
@@ -7375,7 +7368,7 @@ def build_capture_recommend_candidates_expression_v2(max_count: int, *, minimize
       .map(text)
       .filter(Boolean)
       .slice(0, 12);
-    const salary = firstLineMatching(lines, [/\\d+\\s*-\\s*\\d+\\s*[kK]/, /闈㈣/]);
+    const salary = firstLineMatching(lines, [/\\d+\\s*-\\s*\\d+\\s*[kK]/, /面议/]);
     const candidateName = text(el.querySelector('.name, .geek-name, [class*="name"]'))
       || (salary && lines[1])
       || lines.find((line, idx) => idx > 0 && line.length <= 12 && !/\\d+\\s*-\\s*\\d+\\s*[kK]/.test(line))
@@ -7384,13 +7377,13 @@ def build_capture_recommend_candidates_expression_v2(max_count: int, *, minimize
     return {{
       candidateName,
       salary,
-      expectedTitle: firstLineMatching(lines, [/鏈熸湜/, /姹傝亴/, /宀椾綅/, /鑱屼綅/, /杩愯惀/, /缁忕悊/, /涓撳憳/]),
-      expectedCity: firstLineMatching(lines, [/娣卞湷|骞垮窞|涓婃捣|鍖椾含|鏉窞|鎴愰兘|涓滆帪|浣涘北/]),
-      experience: firstLineMatching(lines, [/\u7ecf\u9a8c|\\d+\u5e74/]),
-      education: firstLineMatching(lines, [/鏈|澶т笓|纭曞＋|鐮旂┒鐢焲鍗氬＋|楂樹腑|涓笓|瀛﹀巻/]),
-      age: firstLineMatching(lines, [/\\d+\\s*\u5c81/]),
+      expectedTitle: firstLineMatching(lines, [/期望/, /求职/, /岗位/, /职位/, /运营/, /经理/, /专员/]),
+      expectedCity: firstLineMatching(lines, [/深圳|广州|上海|北京|杭州|成都|东莞|佛山/]),
+      experience: firstLineMatching(lines, [/经验|\\d+年/]),
+      education: firstLineMatching(lines, [/本科|大专|硕士|研究生|博士|高中|中专|学历/]),
+      age: firstLineMatching(lines, [/\\d+\\s*岁/]),
       tags,
-      activeStatus: firstLineMatching(lines, [/鍦ㄧ嚎|娲昏穬|鍒氬垰|浠婃棩|鏈懆|杩戞湡/]),
+      activeStatus: firstLineMatching(lines, [/在线|活跃|刚刚|今日|本周|近期/]),
       detailTextPreview: raw.slice(0, 800),
       cardIndex: index,
       candidateId: cardIdentity(el) || el.getAttribute('data-id') || ''
@@ -7445,10 +7438,10 @@ def build_capture_recommend_resume_cards_expression(max_scrolls: int) -> str:
   const scroller = doc.scrollingElement || doc.body;
   const text = (el) => el ? String(el.innerText || el.textContent || '').trim() : '';
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const hasSalaryLine = (line) => /(?:\\d+-\\d+K|闈㈣)/.test(line || '');
-  const looksLikeSectionTitle = (line) => /涓轰綘鎺ㄨ崘|褰撳墠鑱屼綅|鐗涗汉/.test(line || '');
+  const hasSalaryLine = (line) => /(?:\\d+-\\d+K|面议)/.test(line || '');
+  const looksLikeSectionTitle = (line) => /为你推荐|当前职位|牛人/.test(line || '');
   const degreeLine = (lines) => lines.find((line) =>
-    line.includes('宀?) && ['鏈', '澶т笓', '纭曞＋', '鍗氬＋', '鐮旂┒鐢?].some((degree) => line.includes(degree))
+    line.includes('岁') && ['本科', '大专', '硕士', '博士', '研究生'].some((degree) => line.includes(degree))
   ) || '';
   const parseCard = (el, index) => {{
     const raw = text(el);
@@ -7467,7 +7460,7 @@ def build_capture_recommend_resume_cards_expression(max_scrolls: int) -> str:
     cards.forEach((card, index) => {{
       const item = parseCard(card, index);
       if (!item.rawText || item.rawText.length < 20) return;
-      if (item.name.includes('褰撳墠鑱屼綅')) return;
+      if (item.name.includes('当前职位')) return;
       const key = [item.name, item.summary, item.rawText.slice(0, 120)].join('::');
       if (!seen.has(key)) seen.set(key, item);
     }});
@@ -7516,13 +7509,13 @@ def build_capture_candidate_resume_expression() -> str:
   return JSON.stringify({
     name,
     candidateName: name,
-    expectedTitle: firstLineMatching([/鏈熸湜.*(鑱屼綅|宀椾綅|宸ヤ綔)/, /姹傝亴鎰忓悜/, /杩愯惀/, /缁忕悊/, /涓撳憳/]),
-    expectedCity: firstLineMatching([/鏈熸湜.*鍩庡競/, /娣卞湷|骞垮窞|涓婃捣|鍖椾含|鏉窞|鎴愰兘|涓滆帪|浣涘北/]),
-    yearsOfExperience: firstLineMatching([/缁忛獙/, /\\d+骞?]),
-    education: firstLineMatching([/鏈|澶т笓|纭曞＋|鐮旂┒鐢焲鍗氬＋|瀛﹀巻/]),
-    currentTitle: firstLineMatching([/褰撳墠鑱屼綅|鐜颁换|鐩墠|鍦ㄨ亴/]),
+    expectedTitle: firstLineMatching([/期望.*(职位|岗位|工作)/, /求职意向/, /运营/, /经理/, /专员/]),
+    expectedCity: firstLineMatching([/期望.*城市/, /深圳|广州|上海|北京|杭州|成都|东莞|佛山/]),
+    yearsOfExperience: firstLineMatching([/经验/, /\\d+年/]),
+    education: firstLineMatching([/本科|大专|硕士|研究生|博士|学历/]),
+    currentTitle: firstLineMatching([/当前职位|现任|目前|在职/]),
     skills: tags,
-    workHighlights: collect([/澶╃尗|娣樺疂|浜笢|鎶栭煶|灏忕孩涔缇庡|涓姢|鍒嗛攢|娓犻亾|GMV|gmv|閿€鍞|澧為暱|鍥㈤槦|绠＄悊|鎶曟斁|鎺ㄥ箍/]),
+    workHighlights: collect([/天猫|淘宝|京东|抖音|小红书|美妆|个护|分销|渠道|GMV|gmv|销售额|增长|团队|管理|投放|推广/]),
     rawTextPreview: allText.slice(0, 2000),
     sourceUrl: location.href
   });
@@ -7558,13 +7551,13 @@ def build_capture_recommend_detail_resume_expression() -> str:
   return JSON.stringify({
     name,
     candidateName: name,
-    expectedTitle: firstLineMatching([/鏈熸湜.*(鑱屼綅|宀椾綅|宸ヤ綔)/, /姹傝亴鎰忓悜/, /杩愯惀/, /缁忕悊/, /涓撳憳/]),
-    expectedCity: firstLineMatching([/鏈熸湜.*鍩庡競/, /娣卞湷|骞垮窞|涓婃捣|鍖椾含|鏉窞|鎴愰兘|涓滆帪|浣涘北/]),
-    yearsOfExperience: firstLineMatching([/缁忛獙/, /\d+骞?]),
-    education: firstLineMatching([/鏈|澶т笓|纭曞＋|鐮旂┒鐢焲鍗氬＋|瀛﹀巻/]),
-    currentTitle: firstLineMatching([/褰撳墠鑱屼綅|鐜颁换|鐩墠|鍦ㄨ亴/]),
+    expectedTitle: firstLineMatching([/期望.*(职位|岗位|工作)/, /求职意向/, /运营/, /经理/, /专员/]),
+    expectedCity: firstLineMatching([/期望.*城市/, /深圳|广州|上海|北京|杭州|成都|东莞|佛山/]),
+    yearsOfExperience: firstLineMatching([/经验/, /\d+年/]),
+    education: firstLineMatching([/本科|大专|硕士|研究生|博士|学历/]),
+    currentTitle: firstLineMatching([/当前职位|现任|目前|在职/]),
     skills: tags,
-    workHighlights: collect([/澶╃尗|娣樺疂|浜笢|鎶栭煶|灏忕孩涔缇庡|涓姢|鍒嗛攢|娓犻亾|GMV|gmv|閿€鍞|澧為暱|鍥㈤槦|绠＄悊|鎶曟斁|鎺ㄥ箍/]),
+    workHighlights: collect([/天猫|淘宝|京东|抖音|小红书|美妆|个护|分销|渠道|GMV|gmv|销售额|增长|团队|管理|投放|推广/]),
     rawTextPreview: allText.slice(0, 6000),
     sourceUrl: rootDocument.location?.href || location.href,
     detailOpen: Boolean(overlay)
@@ -8352,11 +8345,11 @@ def build_recommend_detail_greet_state_expression() -> str:
   )).filter(isVisible).sort((a, b) => text(b).length - text(a).length)[0] || document;
   const buttons = Array.from(overlay.querySelectorAll('button, a, .btn, span, div'))
     .filter((el) => isVisible(el) && text(el).length <= 20);
-  const statusNode = buttons.find((el) => /宸叉墦鎷涘懠|缁х画娌熼€殀宸叉矡閫?.test(text(el)));
-  const greetNode = buttons.find((el) => /鎵撴嫑鍛紎绔嬪嵆娌熼€殀娌熼€殀鑱旂郴/.test(text(el)));
+  const statusNode = buttons.find((el) => /已打招呼|继续沟通|已沟通/.test(text(el)));
+  const greetNode = buttons.find((el) => /打招呼|立即沟通|沟通|联系/.test(text(el)));
   const status = text(statusNode || greetNode);
   return JSON.stringify({
-    greeted: Boolean(statusNode) || (status && !/鎵撴嫑鍛紎绔嬪嵆娌熼€殀鑱旂郴/.test(status)),
+    greeted: Boolean(statusNode) || (status && !/打招呼|立即沟通|联系/.test(status)),
     status,
     detailOpen: overlay !== document
   });
@@ -8423,7 +8416,7 @@ def build_click_recommend_detail_greet_expression() -> str:
     '.resume-common-dialog, .dialog-resume-full, .search-resume, [class*="resume"][class*="dialog"], [class*="resume"][class*="detail"]'
   )).filter(isVisible).sort((a, b) => text(b).length - text(a).length)[0] || document;
   const candidates = Array.from(overlay.querySelectorAll('button, a, .btn, span, div'))
-    .filter((el) => isVisible(el) && /鎵撴嫑鍛紎绔嬪嵆娌熼€殀娌熼€殀鑱旂郴/.test(text(el)))
+    .filter((el) => isVisible(el) && /打招呼|立即沟通|沟通|联系/.test(text(el)))
     .sort((a, b) => {
       const ar = a.getBoundingClientRect();
       const br = b.getBoundingClientRect();
@@ -8778,7 +8771,7 @@ def build_close_recommend_detail_expression() -> str:
   const nodes = selectors.flatMap((selector) => Array.from(document.querySelectorAll(selector)));
   const button = nodes.find(isVisible)
     || Array.from(document.querySelectorAll('button, a, span, div'))
-      .find((el) => isVisible(el) && ['x', 'X', '鍏抽棴'].includes(text(el)));
+      .find((el) => isVisible(el) && ['x', 'X', '关闭'].includes(text(el)));
   if (!button) {
     return JSON.stringify({ closed: false, reason: 'close_button_not_found' });
   }
@@ -8922,7 +8915,7 @@ def build_capture_conversation_expression() -> str:
 
   const jobTitle = firstNonEmpty([
     text('.position-name'),
-    (sidebarText.match(/娌熼€氳亴浣嶏細\\s*(.+?)\\s*(?:\\n|$)/) || [])[1] || '',
+    (sidebarText.match(/沟通职位：\\s*(.+?)\\s*(?:\\n|$)/) || [])[1] || '',
   ]);
 
   const salary = isHrPage
@@ -8934,7 +8927,7 @@ def build_capture_conversation_expression() -> str:
 
   const city = isHrPage
     ? firstNonEmpty([
-        (sidebarText.match(/鏈熸湜锛歕\s*([^路\\n]+?)\\s*路/) || [])[1] || '',
+        (sidebarText.match(/期望：\\s*([^·\\n]+?)\\s*·/) || [])[1] || '',
         text('.city'),
       ])
     : text('.city');

@@ -1575,12 +1575,12 @@ def test_switch_recommend_job_filter_from_mock_returns_selected_job() -> None:
     )
 
     result = client.switch_recommend_job_filter(
-        job_text="鐢靛晢杩愯惀缁忕悊锛堢編濡嗭級",
+        job_text="电商运营经理（美妆）",
         url_contains="/web/chat/recommend",
     )
 
     assert result["switched"] is True
-    assert result["selected"] == "鐢靛晢杩愯惀缁忕悊锛堢編濡嗭級"
+    assert result["selected"] == "电商运营经理（美妆）"
 
 
 def test_apply_recommend_filters_supports_salary_alias_and_case_insensitive_value() -> None:
@@ -2063,9 +2063,9 @@ def test_screen_recommend_detail_mock_greets_matches_and_reports_all(tmp_path: P
     result = _screen_recommend_detail(
         client=client,
         url_contains="/web/chat/recommend",
-        job_title="鐢靛晢杩愯惀缁忕悊锛堢編濡嗭級",
+        job_title="电商运营经理（美妆）",
         city="",
-        filters={"瀛﹀巻": "鏈"},
+        filters={},
         criteria="本科",
         model=None,
         max_greetings=30,
@@ -2156,7 +2156,7 @@ def test_screen_recommend_detail_closes_previous_detail_before_each_open(tmp_pat
         job_title="",
         city="",
         filters={},
-        criteria="鏈",
+        criteria="本科",
         model=None,
         max_greetings=30,
         max_checks=2,
@@ -2186,7 +2186,7 @@ def test_screen_recommend_detail_applies_operation_delay_between_page_actions(tm
         job_title="",
         city="",
         filters={},
-        criteria="鏈",
+        criteria="本科",
         model=None,
         max_greetings=30,
         max_checks=1,
@@ -2228,7 +2228,7 @@ def test_screen_recommend_detail_does_not_analyze_stale_detail(tmp_path: Path) -
         job_title="",
         city="",
         filters={},
-        criteria="鏈",
+        criteria="本科",
         model=None,
         max_greetings=30,
         max_checks=1,
@@ -3116,6 +3116,88 @@ def test_screenable_chat_resume_text_ignores_stray_loading_line() -> None:
     assert "工作经历" in cleaned
     assert "加载中" not in cleaned
     assert _screenable_chat_resume_text("收藏\n正在加载...\n关闭") == ""
+
+
+def test_chrome_debug_source_has_no_bom_mojibake_or_syntax_warnings() -> None:
+    import ast
+    import re
+    import warnings
+
+    # 读取 chrome_debug.py 原始字节以校验无 UTF-8 BOM
+    source_path = Path(__file__).resolve().parents[1] / "src" / "boss_agent" / "chrome_debug.py"
+    raw_bytes = source_path.read_bytes()
+    assert not raw_bytes.startswith(b"\xef\xbb\xbf")
+
+    # 校验源码 AST 解析不触发任何无效转义 SyntaxWarning
+    source_text = raw_bytes.decode("utf-8")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ast.parse(source_text, filename=str(source_path))
+    syntax_warnings = [item for item in caught if issubclass(item.category, SyntaxWarning)]
+    assert syntax_warnings == []
+
+    # 校验源码不含典型 UTF-8/GBK 乱码与 Unicode 私有区异常字符
+    mojibake_pattern = re.compile(
+        r"[\ue000-\uf8ff]|鍚屾剰|鎷掔粷|鍏ㄩ儴|钖祫|缁忛獙|瀛﹀巻|鏈熸湜|娌熼€|鐐瑰嚮|绠€鍘|闄勪欢|涓嶉檺|鎵撴嫑|瀵规柟|鐮旂┒鐢|骞撮緞|鍏抽棴|澶т笓|缁惧じ|闈㈣|涓轰綘"
+    )
+    assert mojibake_pattern.search(source_text) is None
+
+
+def test_chrome_debug_repaired_filters_ocr_and_js_syntax() -> None:
+    import shutil
+    import subprocess
+    from boss_agent.chrome_debug import (
+        build_attachment_preview_probe_expression,
+        build_capture_candidate_resume_expression,
+        build_capture_conversation_expression,
+        build_capture_recommend_candidates_expression,
+        build_capture_recommend_candidates_expression_v2,
+        build_capture_recommend_detail_resume_expression,
+        build_capture_recommend_resume_cards_expression,
+        build_click_recommend_detail_greet_expression,
+        build_close_recommend_detail_expression,
+        build_recommend_detail_greet_state_expression,
+    )
+
+    # 验证筛选键英文别名能正确归一化为标准中文标签
+    assert ChromeDebugClient._normalize_recommend_filter_key("salary") == "薪资待遇"
+    assert ChromeDebugClient._normalize_recommend_filter_key("experience") == "经验要求"
+    assert ChromeDebugClient._normalize_recommend_filter_key("education") == "学历要求"
+    assert ChromeDebugClient._normalize_recommend_filter_key("degree") == "学历要求"
+
+    # 验证 OCR 文本标点清洗可去除中文与全角标点间的多余空格
+    assert ChromeDebugClient._clean_ocr_text("工作 经历 ，负责（ 电商 ）运营 。") == "工作经历，负责（电商）运营。"
+
+    # 汇总所有修复过的内联 JS 表达式，确认关键字已还原且无语法错误
+    expressions = [
+        build_attachment_preview_probe_expression(),
+        build_apply_recommend_filters_expression(json.dumps("运营"), json.dumps("深圳"), json.dumps({"学历": "本科"}, ensure_ascii=False)),
+        build_capture_recommend_candidates_expression(10),
+        build_capture_recommend_candidates_expression_v2(10),
+        build_capture_recommend_resume_cards_expression(3),
+        build_capture_candidate_resume_expression(),
+        build_capture_recommend_detail_resume_expression(),
+        build_recommend_detail_greet_state_expression(),
+        build_click_recommend_detail_greet_expression(),
+        build_close_recommend_detail_expression(),
+        build_capture_conversation_expression(),
+    ]
+    assert "点击预览附件简历" in expressions[0]
+    assert "沟通职位：" in expressions[-1]
+    assert "期望：" in expressions[-1]
+
+    # 若本地存在 node，则直接调用 node -e new Function 校验每段 JS 表达式语法
+    node_bin = shutil.which("node")
+    if node_bin:
+        for index, expr in enumerate(expressions):
+            proc = subprocess.run(
+                [node_bin, "-e", "new Function(process.argv[1]);", expr],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"JS syntax error in expression[{index}]: {proc.stderr}"
+
 
 
 
