@@ -622,6 +622,74 @@ def test_detect_resume_consent_prompt_from_mock_returns_visible_prompt() -> None
     assert result["hasRejectButton"] is True
 
 
+def test_click_resume_consent_does_not_dispatch_escape_key(monkeypatch) -> None:
+    class DummySocket:
+        def close(self) -> None:
+            pass
+
+    client = ChromeDebugClient(endpoint="http://127.0.0.1:9222")
+    monkeypatch.setattr(
+        client,
+        "list_pages",
+        lambda: [{"type": "page", "url": "https://www.zhipin.com/web/chat/index", "webSocketDebuggerUrl": "ws://mock"}],
+    )
+    monkeypatch.setattr("boss_agent.chrome_debug.create_connection", lambda *args, **kwargs: DummySocket())
+    monkeypatch.setattr(
+        client,
+        "_send_cdp_command",
+        lambda ws, method, params: {
+            "result": {"result": {"value": json.dumps({"clicked": True, "selector": ".op a.btn", "text": "同意"})}}
+        },
+    )
+    # 同意简历按钮只执行点击，绝不能触发关闭弹窗的 Esc 兜底
+    monkeypatch.setattr(
+        client,
+        "_dispatch_escape_key",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("click_resume_consent must not press Escape")),
+    )
+
+    result = client.click_resume_consent(url_contains="/web/chat/index")
+
+    assert result == {"clicked": True, "selector": ".op a.btn", "text": "同意"}
+    assert "closed" not in result
+    assert "escapeFallback" not in result
+
+
+def test_chat_input_and_consent_methods_return_matching_schema_when_cdp_has_no_value(monkeypatch) -> None:
+    class DummySocket:
+        def close(self) -> None:
+            pass
+
+    client = ChromeDebugClient(endpoint="http://127.0.0.1:9222")
+    monkeypatch.setattr(
+        client,
+        "list_pages",
+        lambda: [{"type": "page", "url": "https://www.zhipin.com/web/chat/index", "webSocketDebuggerUrl": "ws://mock"}],
+    )
+    monkeypatch.setattr("boss_agent.chrome_debug.create_connection", lambda *args, **kwargs: DummySocket())
+    monkeypatch.setattr(client, "_send_cdp_command", lambda ws, method, params: {"result": {"result": {}}})
+
+    fill_res = client.fill_chat_input("你好", url_contains="/web/chat/index")
+    assert fill_res["filled"] is False
+    assert fill_res["selector"] == ".chat-input"
+    assert fill_res["body"] == "你好"
+    assert fill_res["reason"] == "runtime_evaluate_no_value"
+    assert "closed" not in fill_res
+
+    consent_res = client.click_resume_consent(url_contains="/web/chat/index")
+    assert consent_res["clicked"] is False
+    assert consent_res["selector"] == ".op a.btn"
+    assert consent_res["text"] == "同意"
+    assert consent_res["reason"] == "runtime_evaluate_no_value"
+
+    prompt_res = client.detect_resume_consent_prompt(url_contains="/web/chat/index")
+    assert prompt_res["visible"] is False
+    assert prompt_res["hasAgreeButton"] is False
+    assert prompt_res["hasRejectButton"] is False
+    assert prompt_res["reason"] == "runtime_evaluate_no_value"
+    assert "closed" not in prompt_res
+
+
 def test_capture_attachment_preview_link_from_mock_returns_preview_url() -> None:
     client = ChromeDebugClient(
         endpoint="http://127.0.0.1:9222",

@@ -295,8 +295,9 @@ class ChromeDebugClient:
         runtime_result = response.get("result", {}).get("result", {})
         if "value" not in runtime_result:
             return {
-                "closed": False,
-                "selector": "resume_panel",
+                "filled": False,
+                "selector": ".chat-input",
+                "body": body,
                 "reason": "runtime_evaluate_no_value",
                 "response": response,
             }
@@ -342,35 +343,19 @@ class ChromeDebugClient:
         finally:
             ws.close()
 
-        result = response["result"]["result"]["value"]
-        payload = json.loads(result)
-        if not payload.get("closed"):
-            try:
-                self._dispatch_escape_key(websocket_url)
-                time.sleep(0.4)
-                verify = self._evaluate_json(
-                    websocket_url,
-                    """
-(() => {
-  const isVisible = (el) => {
-    if (!el) return false;
-    const rect = el.getBoundingClientRect();
-    const style = window.getComputedStyle(el);
-    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-  };
-  const stillOpen = Array.from(document.querySelectorAll('.resume-common-dialog, .search-resume, .boss-popup__wrapper, .dialog-wrap.active'))
-    .some(isVisible);
-  return JSON.stringify({ stillOpen });
-})()
-""".strip(),
-                    timeout=5,
-                )
-                if not verify.get("stillOpen"):
-                    return {**payload, "closed": True, "escapeFallback": True}
-                return {**payload, "escapeFallback": True, "verify": verify}
-            except Exception as exc:
-                return {**payload, "escapeFallback": False, "escapeError": str(exc)}
-        return payload
+        runtime_result = response.get("result", {}).get("result", {})
+        if "value" not in runtime_result:
+            return {
+                "clicked": False,
+                "selector": ".op a.btn",
+                "text": "同意",
+                "reason": "runtime_evaluate_no_value",
+                "response": response,
+            }
+        result = runtime_result["value"]
+        if isinstance(result, dict):
+            return result
+        return json.loads(result)
 
     def detect_resume_consent_prompt(self, url_contains: str | None = None) -> dict[str, Any]:
         if self.mock_dir is not None:
@@ -434,8 +419,10 @@ class ChromeDebugClient:
         runtime_result = response.get("result", {}).get("result", {})
         if "value" not in runtime_result:
             return {
-                "closed": False,
-                "selector": "resume_panel",
+                "visible": False,
+                "text": "",
+                "hasAgreeButton": False,
+                "hasRejectButton": False,
                 "reason": "runtime_evaluate_no_value",
                 "response": response,
             }
