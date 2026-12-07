@@ -131,3 +131,33 @@ def test_server_enforces_session_auth_on_reads_and_writes(tmp_path, monkeypatch)
         server.server_close()
         thread.join()
         desk.executor.shutdown(wait=True)
+
+
+def test_absorb_unresolved_promotes_natural_language_core_and_bonus_with_anchors(monkeypatch):
+    from boss_agent.semantic_task_parser import parse_task_with_metadata
+    from boss_agent.task_snapshot import anchors_complete
+
+    module = load_server(monkeypatch)
+    core_lines = ["本科及以上", "熟悉千川投放与大促爆品复盘"]
+    bonus_lines = ["操盘过千万级单品增长"]
+    raw = "\n".join([*core_lines, *(f"优先考虑：{line}" for line in bonus_lines)])
+
+    parsed = parse_task_with_metadata(raw, enabled=False)
+    task = module.Workbench.absorb_unresolved(
+        parsed.task,
+        bonus_lines=bonus_lines,
+        core_lines=core_lines,
+        metadata=parsed.metadata,
+        raw_text=raw,
+    )
+
+    assert not task.reference_conditions
+    assert any(
+        cond.field == "job_related_requirement" and cond.operator == "verify" and "千川投放" in cond.value
+        for cond in task.hard_filters
+    )
+    assert any(
+        cond.field == "job_related_preference" and cond.operator == "verify" and "千万级单品" in cond.value
+        for cond in task.soft_preferences
+    )
+    assert anchors_complete(task, parsed.metadata)

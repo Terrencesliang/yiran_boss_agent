@@ -3,6 +3,33 @@
 招聘任务（/api/plan）与新招呼回复（new-greeting-*）共用这份逻辑。
 """
 from dataclasses import replace
+from difflib import SequenceMatcher
+import math
+import re
+
+
+def _norm_text(value: str) -> str:
+    return re.sub(r"[\s，。；;、,：:（）()]+", "", str(value or "")).lower()
+
+
+def _text_similarity(a: str, b: str) -> float:
+    na, nb = _norm_text(a), _norm_text(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    if na in nb or nb in na:
+        return 0.85 + 0.14 * (min(len(na), len(nb)) / max(len(na), len(nb)))
+    grams_a = {na[i:i + 2] for i in range(len(na) - 1)} if len(na) >= 2 else {na}
+    grams_b = {nb[i:i + 2] for i in range(len(nb) - 1)} if len(nb) >= 2 else {nb}
+    jaccard = len(grams_a & grams_b) / len(grams_a | grams_b) if (grams_a | grams_b) else 0.0
+    return 0.5 * jaccard + 0.5 * SequenceMatcher(None, na, nb).ratio()
+
+
+def _valid_weight(raw) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        return 1
+    return max(1, min(10, round(raw)))
 
 
 def apply_condition_meta(condition, weight: int, must_pass: bool):
@@ -17,7 +44,7 @@ def apply_matrix_weights(task, core_weights, bonus_weights):
     """将矩阵表单中的逐行权重与必选标记绑定到任务条件上。
 
     core_weights / bonus_weights 形如 [{"text": "本科及以上", "weight": 5, "must_pass": true}]，
-    优先按 text 与条件原文匹配，匹配不到时按行号对齐。
+    优先按归一化文本与双向包含/相似度匹配，避免一行拆多条件后错位，匹配不到时再按行号兜底。
     """
     def bind(conditions, items, *, allow_must: bool):
         if not isinstance(items, list) or not items:
@@ -28,15 +55,19 @@ def apply_matrix_weights(task, core_weights, bonus_weights):
         updated = []
         for index, cond in enumerate(conditions):
             source = getattr(cond, "source", "") or ""
-            matched = next((item for item in valid_items if source and str(item["text"]).strip() in source), None)
+            matched = None
+            if source:
+                scored = [(_text_similarity(str(item["text"]), source), item) for item in valid_items]
+                best_score, best_item = max(scored, key=lambda pair: pair[0])
+                if best_score >= 0.45:
+                    matched = best_item
             if matched is None and index < len(valid_items):
                 matched = valid_items[index]
             if matched is None:
                 updated.append(cond)
                 continue
             must_pass = bool(matched.get("must_pass")) if allow_must else False
-            raw_weight = matched.get("weight", 1)
-            weight = int(raw_weight) if isinstance(raw_weight, (int, float)) and int(raw_weight) >= 1 else 1
+            weight = _valid_weight(matched.get("weight", 1))
             updated.append(apply_condition_meta(cond, 1 if must_pass else weight, must_pass))
         return updated
 

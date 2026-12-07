@@ -315,7 +315,13 @@ class Handler(BaseHTTPRequestHandler):
             if task.job and task.job != job:
                 raise ValueError("所选岗位与招聘指令中的岗位不一致。")
             task = replace(task, job=job, boss_page_filters=validate_boss_page_filters(payload.get("boss_page_filters", {})))
-            task = workspace.absorb_unresolved(task, payload.get("bonus_lines") or (), payload.get("core_lines") or ())
+            task = workspace.absorb_unresolved(
+                task,
+                payload.get("bonus_lines") or (),
+                payload.get("core_lines") or (),
+                metadata=parsed.metadata,
+                raw_text=text,
+            )
             # 勾选“筛选后自动打招呼”时，按工作台开关补足联系意图与人数上限
             task = workspace.auto_greet_task(task, payload.get("auto_greet") is True)
             # 按岗位配置的判定规则（核心全满足 / 核心达标+加分项补足 / 智能矩阵权重）
