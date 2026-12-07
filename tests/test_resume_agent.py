@@ -588,3 +588,29 @@ def test_analyze_resume_low_confidence_when_related_terms_have_no_time(monkeypat
     assert result["meetsCriteria"] is False
     assert result["confidenceLevel"] in {"low", "medium"}
     assert result["confidenceScore"] < 80
+
+
+def test_parse_criteria_preserves_ecommerce_keywords_secondary_degree_and_range_guard() -> None:
+    from boss_agent.resume_agent import _parse_criteria
+
+    parsed = _parse_criteria("25-35岁，中专以上，3-5年行政及天猫美妆运营经验")
+    assert parsed["ageRange"] == (25, 35)
+    assert parsed["minEducation"] == "中专"
+    assert parsed["workYearsRange"] == (3, 5)
+    assert "minWorkYears" not in parsed
+    assert "行政" in parsed["experienceKeywords"]
+    assert "天猫" in parsed["experienceKeywords"]
+    assert "美妆" in parsed["experienceKeywords"]
+
+
+def test_extract_segment_years_uses_current_year_for_present(monkeypatch) -> None:
+    from datetime import date as real_date
+    from boss_agent import resume_agent
+
+    class FakeDate(real_date):
+        @classmethod
+        def today(cls) -> "FakeDate":
+            return cls(2028, 6, 1)
+
+    monkeypatch.setattr(resume_agent, "date", FakeDate)
+    assert resume_agent._extract_segment_years("2023.01 - 至今 负责天猫店铺运营") == 5
