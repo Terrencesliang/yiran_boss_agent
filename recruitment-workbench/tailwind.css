@@ -1179,6 +1179,16 @@
   background-clip:content-box;
 }
 #review-body::-webkit-scrollbar-thumb:hover { background:#b2d0af; background-clip:content-box; }
+#review-body .form { grid-template-columns:minmax(0,1fr); }
+#review-body .form label { display:grid; grid-template-columns:minmax(0,1fr); gap:6px; min-width:0; font-size:12.5px; font-weight:600; color:#3d5243; }
+#review-body .form input:not([type="file"]),
+#review-body .form select,
+#review-body .form textarea { width:100%; max-width:100%; min-width:0; box-sizing:border-box; font-weight:400; color:#1a2b1f; }
+#review-body .form select[multiple] { overflow-x:auto; }
+#review-body .form details { min-width:0; border:1px solid #e4ece6; border-radius:10px; padding:10px 12px; background:#fafcfa; }
+#review-body .form details > summary { font-size:12.5px; font-weight:600; color:#3d5243; }
+#review-body .form details[open] > summary { margin-bottom:10px; }
+#review-body .form details > label + label { margin-top:12px; }
 #review-body .form-actions { position:static; background:transparent; }
 #review-body .candidate-result {
   display:grid; grid-template-columns:minmax(0,1fr) auto; gap:.35rem 1.25rem;
