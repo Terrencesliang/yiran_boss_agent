@@ -184,6 +184,51 @@ class ChromeDebugClient:
             time.sleep(0.3)
         return False
 
+    def ensure_recommend_page(self, url_contains: str = "/web/chat/recommend", timeout: float = 10) -> bool:
+        """检测浏览器是否已在「推荐牛人」页，不在则跳转过去并等待页面就绪。
+
+        仅针对本机 Chrome 调试连接（127.0.0.1/localhost/::1）。复用已有标签页优先，
+        避免反复新开标签；跳转采用 CDP Page.navigate 而非脚本直连，节奏与人工一致。
+        """
+        if self.mock_dir is not None:
+            return True
+        endpoint = urlsplit(self.endpoint)
+        if endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("自动跳转推荐页需要本机 Chrome 调试连接")
+
+        def recommend_tabs():
+            return [page for page in self.list_pages()
+                    if page.get("type") == "page"
+                    and (url := urlsplit(page.get("url", ""))).scheme == "https"
+                    and url.hostname in {"www.zhipin.com", "zhipin.com"}
+                    and url.path.rstrip("/") in {"/web/chat/recommend", "/web/boss/recommend"}]
+
+        tabs = recommend_tabs()
+        target = "https://www.zhipin.com" + url_contains
+        if not tabs:
+            # 优先复用已有的 zhipin 标签页做导航，避免堆积过多标签；否则新开一个标签
+            existing = [page for page in self.list_pages()
+                        if page.get("type") == "page"
+                        and (url := urlsplit(page.get("url", ""))).scheme == "https"
+                        and url.hostname in {"www.zhipin.com", "zhipin.com"}]
+            ws_url = (existing[0] if existing else {}).get("webSocketDebuggerUrl")
+            if ws_url:
+                ws = self._connect_cdp(ws_url, timeout=10)
+                try:
+                    self._send_cdp_command(ws, "Page.navigate", {"url": target})
+                finally:
+                    ws.close()
+            else:
+                with urlopen(Request(f"{self.endpoint}/json/new?{quote(target, safe=':/')}", method="PUT"), timeout=5):
+                    pass
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            tabs = recommend_tabs()
+            if tabs and tabs[0].get("webSocketDebuggerUrl"):
+                return True
+            time.sleep(0.4)
+        return bool(recommend_tabs())
+
     def capture_visible_text(self, url_contains: str | None = None) -> dict[str, Any]:
         if self.mock_dir is not None:
             return json.loads((self.mock_dir / "evaluate_chat_text.json").read_text(encoding="utf-8"))
@@ -2630,6 +2675,20 @@ class ChromeDebugClient:
             and url_contains in page.get("url", "")
         ]
         if len(matches) != 1 or not matches[0].get("id") or not matches[0].get("webSocketDebuggerUrl"):
+            # 推荐牛人标签页缺失时，先尝试跳转过去再重查，而不是直接报错
+            try:
+                self.ensure_recommend_page(url_contains)
+            except (OSError, ValueError):
+                raise ValueError("unique_recommendation_tab_required")
+            matches = [
+                page for page in self.list_pages()
+                if page.get("type") == "page"
+                and urlsplit(page.get("url", "")).scheme == "https"
+                and urlsplit(page.get("url", "")).hostname == "www.zhipin.com"
+                and urlsplit(page.get("url", "")).path.rstrip("/") in {"/web/chat/recommend", "/web/boss/recommend"}
+                and url_contains in page.get("url", "")
+            ]
+        if len(matches) != 1 or not matches[0].get("id") or not matches[0].get("webSocketDebuggerUrl"):
             raise ValueError("unique_recommendation_tab_required")
         self._recommend_page_id = matches[0]["id"]
 
@@ -4535,6 +4594,33 @@ class ChromeDebugClient:
         state = self._recommend_job_filter_state(page["webSocketDebuggerUrl"])
         return state.get("selected") == " ".join(expected.split()) and (job_id is None or state.get("jobId") == job_id)
 
+    def wait_for_recommend_job_filter_ready(
+        self,
+        url_contains: str | None = "/web/chat/recommend",
+        timeout: float = 15,
+    ) -> bool:
+        """等待「推荐牛人」页的岗位下拉触发器/已选岗位渲染就绪。
+
+        跳转过去后页面异步加载，岗位下拉（trigger）或已选岗位（selected）可能尚未出现，
+        此时直接切岗位会得到 trigger_not_found / option_not_found。此方法轮询等待其就绪，
+        避免筛选流程因页面未加载完成而提前中止。
+        """
+        if self.mock_dir is not None:
+            return True
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                page = self._select_page(self.list_pages(), url_contains=url_contains)
+                websocket_url = page.get("webSocketDebuggerUrl")
+                if websocket_url:
+                    state = self._recommend_job_filter_state(websocket_url)
+                    if state.get("trigger") or state.get("selected"):
+                        return True
+            except (OSError, ValueError, RuntimeError):
+                pass
+            time.sleep(0.4)
+        return False
+
     def wait_for_recommend_results_stable(
         self,
         url_contains: str | None = "/web/chat/recommend",
@@ -4689,16 +4775,24 @@ class ChromeDebugClient:
             "method": "card_human_mouse_click",
             "clickedPoint": clicked_point,
         }
-        # 严格身份模式下，弹窗打开后立即建立卡片与详情容器的防串人事务绑定
+        # 严格身份模式下，弹窗打开后建立卡片与详情容器的防串人事务绑定。
+        # wasm 简历弹窗（lib-standard-resume）渲染较慢，detailRoots 可能尚未就绪，
+        # 因此绑定失败时轮询重试，避免因时序问题导致后续身份核验误判为串人。
         if strict_identity and payload["opened"]:
-            bound = self._evaluate_json(
-                websocket_url,
-                build_bind_recommend_detail_expression(
-                    json.dumps(str(located.get("candidateId") or ""), ensure_ascii=False),
-                    binding_token,
-                ),
-                timeout=10,
-            )
+            bind_deadline = time.monotonic() + 6.0
+            bound: dict[str, Any] = {}
+            while time.monotonic() < bind_deadline:
+                bound = self._evaluate_json(
+                    websocket_url,
+                    build_bind_recommend_detail_expression(
+                        json.dumps(str(located.get("candidateId") or ""), ensure_ascii=False),
+                        binding_token,
+                    ),
+                    timeout=10,
+                )
+                if bound.get("bound") and bound.get("bindingToken") == binding_token:
+                    break
+                time.sleep(random.uniform(0.3, 0.6))
             payload["bindingToken"] = bound.get("bindingToken", "")
             if bound.get("bound") and bound.get("bindingToken") == binding_token:
                 self._recommend_binding_token = binding_token

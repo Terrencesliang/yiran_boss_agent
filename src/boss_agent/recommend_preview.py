@@ -294,6 +294,9 @@ def run_recommend_preview(
             stop_reason = "page_challenge_detected"
         elif not _detail_closed(client, url_contains):
             stop_reason = "prior_detail_not_closed"
+        elif not client.wait_for_recommend_job_filter_ready(url_contains):
+            # 跳转后页面岗位下拉仍未就绪，等待超时则中止而非误判岗位
+            stop_reason = "recommend_job_filter_not_ready"
         else:
             identity = {"expected_job_id": expected_job_id} if expected_job_id is not None else {}
             job = client.switch_recommend_job_filter(planned_task.job, url_contains, exact=True, **identity)
