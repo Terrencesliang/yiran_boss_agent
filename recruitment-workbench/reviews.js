@@ -608,34 +608,66 @@ function shadowPanel(row) {
         (item.quotes && item.quotes.length?'<p class="muted">原文：'+escape(item.quotes[0])+'</p>':"")+'</li>';
     }).join("")+'</ul></section>';
 }
+const reasonIcons={
+  PASS:'<svg class="reason-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8"/></svg>',
+  FAIL:'<svg class="reason-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>',
+  UNKNOWN:'<svg class="reason-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.7 5.8a2.3 2.3 0 1 1 3.5 2c-.7.4-1.2.9-1.2 1.8v.4"/><circle cx="8" cy="12.3" r=".85" fill="currentColor" stroke="none"/></svg>',
+};
+const reasonOrder={PASS:0,FAIL:1,UNKNOWN:2};
+function reasonItemLabel(item) {
+  return candidateRequirement(item).replace(/^(?:岗位相关要求|加分项)\s*[:：]\s*/,"");
+}
 function reasonLines(row) {
-  const items=[...(row.official_criteria || []),...(row.preference_criteria || [])];
-  if(!items.length)return "";
-  const buckets={PASS:[],FAIL:[],UNKNOWN:[]};
-  const lines=items.map(item=>{
-    const status=item.status || "UNKNOWN";
-    const icon=status==="PASS"?"✓":status==="FAIL"?"✗":"?";
-    const label=candidateRequirement(item);
-    const short=label.split("：").pop();
-    (buckets[status] || buckets.UNKNOWN).push(short);
-    const quotes=(item.evidence_ids || []).map(id=>row.evidence?.[id]?.quote).filter(Boolean)
-      .map(text=>String(text).replace(/\s+/g," ").slice(0,160));
+  const entries=[
+    ...(row.official_criteria || []).map(item=>({item,bonus:false})),
+    ...(row.preference_criteria || []).map(item=>({item,bonus:true})),
+  ];
+  if(!entries.length)return "";
+  // 按已满足、不符合、待核实排序，保持同状态内原有顺序便于快速扫读
+  const sorted=entries.map((entry,index)=>({...entry,index})).sort((a,b)=>
+    (reasonOrder[a.item.status] ?? 2)-(reasonOrder[b.item.status] ?? 2) || a.index-b.index);
+  const counts={PASS:0,FAIL:0,UNKNOWN:0};
+  const lines=sorted.map(({item,bonus})=>{
+    const status=reasonIcons[item.status]?item.status:"UNKNOWN";
+    counts[status]+=1;
+    const label=reasonItemLabel(item);
+    const quoteEntry=(item.evidence_ids || [])
+      .map(id=>row.evidence?.[id]?.quote?{id,ref:row.evidence[id]}:null).find(Boolean);
     let detail=String(item.reason || "").trim();
     const generic=!detail || /三值|求值|子条件|按子条件/.test(detail);
     if(generic)detail=status==="PASS"?"简历原文可支持该条件":"简历中未找到可核对的相关描述";
-    if(status==="PASS" && quotes.length)detail=detail+"　原文："+quotes[0];
-    const tail=status==="PASS"?"，满足要求。":status==="FAIL"?"，不符合。":"，待人工确认。";
-    return '<li class="reason-line is-'+status.toLowerCase()+'"><span class="reason-icon">'+icon+
-      '</span><b>'+escape(label)+'</b><span>'+escape(detail+tail)+'</span></li>';
+    const cleaned=detail.replace(/[，,。.;；]+$/,"");
+    const hasEnding=status==="PASS"?/(满足要求|符合要求|符合条件)$/.test(cleaned):
+      status==="FAIL"?/(不符合|未满足|不通过)$/.test(cleaned):/(待人工确认|待确认|待核实)$/.test(cleaned);
+    const tail=hasEnding?"。":status==="PASS"?"，满足要求。":status==="FAIL"?"，不符合。":"，待人工确认。";
+    const quoteHtml=status==="PASS" && quoteEntry?
+      '<p class="reason-quote"><button type="button" class="reason-quote-ref" data-review-ref="'+escape(quoteEntry.id)+
+      '" data-source="'+escape(quoteEntry.ref.source_type || "")+'">原文</button><span>'+
+      escape(String(quoteEntry.ref.quote).replace(/\s+/g," ").slice(0,160))+'</span></p>':"";
+    return '<li class="reason-line is-'+status.toLowerCase()+'">'+
+      '<span class="reason-icon" aria-hidden="true">'+reasonIcons[status]+'</span>'+
+      '<div class="reason-content"><p class="reason-text">'+
+        (bonus?'<span class="reason-kind">加分</span>':'')+
+        '<strong class="reason-label">'+escape(label)+'：</strong>'+
+        '<span class="reason-detail">'+escape(cleaned+tail)+'</span></p>'+quoteHtml+
+      '</div></li>';
   }).join("");
-  const brief=[
-    buckets.PASS.length?"已满足："+buckets.PASS.slice(0,6).join("、"):"",
-    buckets.FAIL.length?"不符合："+buckets.FAIL.slice(0,4).join("、"):"",
-    buckets.UNKNOWN.length?"待核实："+buckets.UNKNOWN.slice(0,6).join("、"):""
-  ].filter(Boolean).join("；");
-  return '<section class="candidate-card candidate-reasons"><h3>筛选依据</h3>'+
-    (brief?'<p class="reason-brief">'+escape(brief)+'</p>':'')+
-    '<p class="muted">逐条对照简历原文：勾选表示有原文支持，叉号表示明确不符，问号表示简历里找不到可核对的内容。</p>'+
+  const summaryChips=[
+    counts.PASS?'<span class="reason-stat is-pass">已满足 '+counts.PASS+'</span>':"",
+    counts.FAIL?'<span class="reason-stat is-fail">不符合 '+counts.FAIL+'</span>':"",
+    counts.UNKNOWN?'<span class="reason-stat is-unknown">待核实 '+counts.UNKNOWN+'</span>':"",
+  ].filter(Boolean).join("");
+  return '<section class="candidate-card candidate-reasons">'+
+    '<header class="reason-head">'+
+      '<div class="reason-brand">'+
+        '<span class="reason-ai-badge" aria-hidden="true">Ai</span>'+
+        '<h3>AI 筛选依据</h3>'+
+      '</div>'+
+      '<div class="reason-meta">'+
+        (summaryChips?'<div class="reason-stats">'+summaryChips+'</div>':'')+
+        '<span class="reason-caption">对照简历原文核验</span>'+
+      '</div>'+
+    '</header>'+
     '<ul class="reason-list">'+lines+'</ul></section>';
 }
 function policyText(row) {
@@ -717,7 +749,7 @@ async function showReviewCandidate(id) {
   renderReviewDetail();
   if(!$("#review-detail").open) {
     $("#review-detail").showModal();
-    $("#review-detail").scrollTop=0;
+    $("#review-body").scrollTop=0;
   }
 }
 
