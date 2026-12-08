@@ -3082,13 +3082,16 @@ def test_capture_recommend_canvas_ocr_uses_wheel_and_clip_screenshot_without_to_
     assert result["status"] == "ok"
     assert result["segmentCount"] == 2
     assert len(clips) == 2
-    assert len(wheels) == 1
+    # 应包含一次向下翻页滚动，以及触底后一次向上回滚至简历中部（35%-55%）
+    assert len(wheels) == 2
     assert wheels[0][0] == 650.0 and wheels[0][1] == 350.0 and wheels[0][2] >= 160.0
+    assert wheels[1][0] == 650.0 and wheels[1][1] == 350.0
+    assert -260.0 <= wheels[1][2] <= -180.0
     assert result["scrollContainer"]["positions"] == [0, 400]
 
 
 def test_dispatch_human_mouse_wheel_emits_moves_and_split_wheel_ticks(monkeypatch) -> None:
-    # 验证拟人滚轮方法先移动光标进入面板，再分多格派发 mouseWheel 且累计 deltaY 准确
+    # 验证拟人滚轮方法先移动光标进入面板，再细粒度分格慢速派发 mouseWheel 且累计 deltaY 准确
     from unittest.mock import Mock
 
     client = ChromeDebugClient(endpoint="http://127.0.0.1:9222")
@@ -3107,9 +3110,20 @@ def test_dispatch_human_mouse_wheel_emits_moves_and_split_wheel_ticks(monkeypatc
     wheel_events = [params for method, params in events if method == "Input.dispatchMouseEvent" and params["type"] == "mouseWheel"]
     move_events = [params for method, params in events if method == "Input.dispatchMouseEvent" and params["type"] == "mouseMoved"]
     assert len(move_events) >= 6
-    assert len(wheel_events) >= 3
+    assert 8 <= len(wheel_events) <= 18
     assert abs(sum(item["deltaY"] for item in wheel_events) - 360.0) < 0.05
     fake_ws.close.assert_called_once()
+
+
+def test_recommend_preview_human_delay_defaults_to_4_to_6_seconds(monkeypatch) -> None:
+    from boss_agent.recommend_preview import _human_delay
+
+    monkeypatch.delenv("BOSS_AGENT_CANDIDATE_DELAY_MIN", raising=False)
+    monkeypatch.delenv("BOSS_AGENT_CANDIDATE_DELAY_MAX", raising=False)
+    client = ChromeDebugClient(endpoint="http://127.0.0.1:9222")
+
+    samples = [_human_delay(client) for _ in range(20)]
+    assert all(4.0 <= value <= 6.0 for value in samples)
 
 
 def test_canvas_ready_and_detail_expressions_avoid_to_data_url_and_mojibake() -> None:

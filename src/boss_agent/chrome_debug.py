@@ -4441,8 +4441,8 @@ class ChromeDebugClient:
         else:
             start_x = round(max(8.0, hover_x + random.uniform(-120.0, 120.0)), 2)
             start_y = round(max(8.0, hover_y + random.uniform(-90.0, 90.0)), 2)
-        # 将总滚动量拆分成 3 至 6 次自然滚轮格数，避免一次性大跨度跳变
-        wheel_ticks = max(3, min(6, int(abs(delta_y) / 110) + random.randint(2, 3)))
+        # 将总滚动量拆分成 8 至 18 格细粒度滚轮事件，放慢单屏滑动速度更贴近人工浏览
+        wheel_ticks = max(8, min(18, int(abs(delta_y) / 55) + random.randint(3, 5)))
         # 为每格滚轮分配随机权重使每步幅度略有波动
         weights = [random.uniform(0.75, 1.25) for _ in range(wheel_ticks)]
         total_weight = sum(weights)
@@ -4489,7 +4489,7 @@ class ChromeDebugClient:
                         "deltaY": step_delta,
                     },
                 )
-                time.sleep(random.uniform(0.035, 0.095))
+                time.sleep(random.uniform(0.065, 0.135))
         finally:
             # 结束前关闭本次 CDP 连接
             ws.close()
@@ -5094,6 +5094,19 @@ class ChromeDebugClient:
             if not scroll_info or scroll_height <= client_height + 6:
                 break
             if current_top + client_height >= scroll_height - 6:
+                # 触底采集完成后回滚至简历中部（35%-55%），贴合人工复看核心经历的阅读习惯
+                max_scroll_top = max(0.0, scroll_height - client_height)
+                back_delta = current_top - max_scroll_top * random.uniform(0.35, 0.55)
+                if back_delta > 40.0:
+                    self._dispatch_human_mouse_wheel(
+                        websocket_url,
+                        float(wheel_target["x"]),
+                        float(wheel_target["y"]),
+                        -back_delta,
+                        width=float(wheel_target.get("width", 0)),
+                        height=float(wheel_target.get("height", 0)),
+                    )
+                    time.sleep(random.uniform(0.25, 0.45))
                 break
             previous_scroll_top = current_top
             # 计算本段自然滚轮步距并向简历滚动容器派发真实 mouseWheel 事件
@@ -5106,8 +5119,8 @@ class ChromeDebugClient:
                 width=float(wheel_target.get("width", 0)),
                 height=float(wheel_target.get("height", 0)),
             )
-            # 滚轮停止后等待页面平滑重绘完成
-            time.sleep(random.uniform(0.65, 1.25))
+            # 段间模拟人工停顿阅读后再采集下一屏
+            time.sleep(random.uniform(0.9, 1.5))
 
         if segments:
             ocr_segments = []

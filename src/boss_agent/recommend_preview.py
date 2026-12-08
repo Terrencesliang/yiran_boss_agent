@@ -442,14 +442,14 @@ def profile_fingerprint(data: dict) -> str:
 
 
 def _human_delay(client: ChromeDebugClient) -> float:
-    """真人节奏：默认每个候选人之间停 6–12 秒，可用环境变量调整。"""
+    """真人节奏：默认每个候选人之间停 4–6 秒，可用环境变量调整。"""
     if client.mock_dir is not None:
         return 0
     try:
-        low = float(os.environ.get("BOSS_AGENT_CANDIDATE_DELAY_MIN", "6"))
-        high = float(os.environ.get("BOSS_AGENT_CANDIDATE_DELAY_MAX", "12"))
+        low = float(os.environ.get("BOSS_AGENT_CANDIDATE_DELAY_MIN", "4"))
+        high = float(os.environ.get("BOSS_AGENT_CANDIDATE_DELAY_MAX", "6"))
     except ValueError:
-        low, high = 6.0, 12.0
+        low, high = 4.0, 6.0
     if high < low:
         low, high = high, low
     return random.uniform(low, high) if high > 0 else 0
