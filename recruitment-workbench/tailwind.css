@@ -1138,15 +1138,48 @@
   border-radius:18px;
   box-shadow:0 24px 68px -18px rgba(18, 36, 26, .24);
 }
-#review-detail::backdrop { background:rgba(15, 28, 22, .42); }
+/* 固定头部 + 独立正文区滚动，规避 Top-Layer 圆角 dialog 嵌套 sticky/backdrop-filter 滚动闪屏 */
+#review-detail[open] {
+  display:flex;
+  flex-direction:column;
+  overflow:hidden;
+  animation:fade .16s ease-out;
+}
+#review-detail::backdrop {
+  background:rgba(15, 28, 22, .46);
+  backdrop-filter:none;
+  -webkit-backdrop-filter:none;
+  animation:fade .16s ease-out;
+}
 #review-detail .dialog-head {
+  position:static;
+  flex-shrink:0;
   padding:18px 26px 15px;
-  background:rgba(255, 255, 255, .96);
+  background:#fff;
   border-bottom:1px solid #edf2ee;
+  backdrop-filter:none;
+  -webkit-backdrop-filter:none;
 }
 #review-title { font-size:1.32rem; font-weight:700; line-height:1.3; letter-spacing:-.02em; color:#16241a; overflow-wrap:anywhere; }
 #review-position { margin-top:.28rem; color:#64748b; font-size:.84rem; overflow-wrap:anywhere; }
-#review-body { padding:20px 26px 28px; background:#f7f9f8; color:#1a2b1f; }
+#review-body {
+  flex:1 1 auto;
+  min-height:0;
+  overflow-y:auto;
+  overscroll-behavior:contain;
+  padding:20px 26px 28px;
+  background:#f7f9f8;
+  color:#1a2b1f;
+}
+#review-body::-webkit-scrollbar { width:9px; height:9px; }
+#review-body::-webkit-scrollbar-thumb {
+  background:#cde0cb;
+  border:2px solid transparent;
+  border-radius:20px;
+  background-clip:content-box;
+}
+#review-body::-webkit-scrollbar-thumb:hover { background:#b2d0af; background-clip:content-box; }
+#review-body .form-actions { position:static; background:transparent; }
 #review-body .candidate-result {
   display:grid; grid-template-columns:minmax(0,1fr) auto; gap:.35rem 1.25rem;
   margin:0 0 16px; padding:15px 20px; border:1px solid #e2ebe4; border-left:4px solid #4da753; border-radius:14px;
@@ -1289,7 +1322,7 @@
 }
 #review-body .candidate-checks li:last-child { border-bottom:0; padding-bottom:.1rem; }
 #review-body .candidate-review-status { font-size:.82rem; }
-#review-body [id^="candidate-section-"] { scroll-margin-top:6.5rem; }
+#review-body [id^="candidate-section-"] { scroll-margin-top:1rem; }
 #review-body #candidate-section-evidence { margin-top:.65rem; }
 @media (max-width:740px) {
   #review-detail { width:100%; max-width:100vw; max-height:100dvh; height:100dvh; border:0; border-radius:0; }

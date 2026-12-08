@@ -749,7 +749,7 @@ async function showReviewCandidate(id) {
   renderReviewDetail();
   if(!$("#review-detail").open) {
     $("#review-detail").showModal();
-    $("#review-detail").scrollTop=0;
+    $("#review-body").scrollTop=0;
   }
 }
 
