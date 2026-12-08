@@ -9,11 +9,15 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 # 导入系统平台标识，用于按操作系统定位本地 Tesseract 可执行文件
 import sys
+import tempfile
 import time
+import zlib
 from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urljoin, urlsplit
@@ -5069,8 +5073,8 @@ class ChromeDebugClient:
                     continue
                 break
             stalled_retries = 0
-            # 按 Canvas 在视口内的可见区域直接截 PNG
-            data_url = self._capture_clip_screenshot(websocket_url, clip, scale=2.0)
+            # 截取当前可见视口并本地裁剪 Canvas 区域，避免 CDP clip/scale 导致页面放大闪动
+            data_url = self._capture_clip_screenshot(websocket_url, clip)
             if scroll_top is not None:
                 positions.append(scroll_top)
             segments.append({
@@ -5131,7 +5135,7 @@ class ChromeDebugClient:
                     retry_view = {}
                 retry_clip = retry_view.get("clip") or {}
                 if retry_view.get("found") and float(retry_clip.get("width", 0)) >= 20 and float(retry_clip.get("height", 0)) >= 20:
-                    retry_url = self._capture_clip_screenshot(websocket_url, retry_clip, scale=2.0)
+                    retry_url = self._capture_clip_screenshot(websocket_url, retry_clip)
                     if retry_url:
                         retry_result = self._ocr_canvas_data_url_segment(
                             {**segments[0], "dataUrl": retry_url},
@@ -5177,7 +5181,7 @@ class ChromeDebugClient:
         clip = view.get("clip") or {}
         if float(clip.get("width", 0)) < 20 or float(clip.get("height", 0)) < 20:
             return {"status": "ocr_canvas_empty"}
-        data_url = self._capture_clip_screenshot(websocket_url, clip, scale=2.0)
+        data_url = self._capture_clip_screenshot(websocket_url, clip)
         if "," not in data_url:
             return {"status": "ocr_canvas_empty"}
 
@@ -5220,39 +5224,210 @@ class ChromeDebugClient:
             "resumeSource": "detail+canvas_ocr",
         }
 
-    def _capture_clip_screenshot(self, websocket_url: str, clip: dict[str, Any], scale: float = 2.0) -> str:
-        """按给定页面视口坐标框通过 CDP 直接裁剪截屏，返回 PNG Data URL。"""
-        # 组装 CDP captureScreenshot 所需的规范化裁剪参数
+    def _capture_clip_screenshot(self, websocket_url: str, clip: dict[str, Any], scale: float = 1.0) -> str:
+        """截取当前可见视口画面并在本地按 clip 坐标裁剪，返回 PNG Data URL。"""
+        # 不向 CDP 传 clip 或 scale，避免有界面 Chrome 覆写视口导致页面放大与回弹
         params = {
             "format": "png",
-            "captureBeyondViewport": False,
-            "clip": {
-                "x": max(0.0, float(clip["x"])),
-                "y": max(0.0, float(clip["y"])),
-                "width": max(1.0, float(clip["width"])),
-                "height": max(1.0, float(clip["height"])),
-                "scale": float(scale),
-            },
+            "fromSurface": True,
         }
-        # 通过 CDP 渲染管线直接截屏，不触碰页面内的 canvas API
         ws = self._connect_cdp(websocket_url, timeout=60)
         try:
             response = self._send_cdp_command(ws, method="Page.captureScreenshot", params=params)
         finally:
             ws.close()
         data = (response.get("result") or {}).get("data") or ""
-        return "data:image/png;base64," + data if data else ""
+        if not data:
+            return ""
+        cropped = self._crop_png_base64(data, clip)
+        return "data:image/png;base64," + cropped if cropped else ""
 
-    def _capture_page_screenshot(self, websocket_url: str, scale: float = 2) -> str:
+    def _capture_page_screenshot(self, websocket_url: str, scale: float = 1.0) -> str:
+        # 直接截取当前可见视口，不传 clip/scale 避免视口缩放闪动
         ws = self._connect_cdp(websocket_url, timeout=60)
         try:
-            response = self._send_cdp_command(ws, method="Page.captureScreenshot",
-                                              params={"format": "png", "captureBeyondViewport": False,
-                                                      "clip": {"x": 0, "y": 0, "width": 1440, "height": 900, "scale": scale}})
+            response = self._send_cdp_command(
+                ws,
+                method="Page.captureScreenshot",
+                params={"format": "png", "fromSurface": True},
+            )
         finally:
             ws.close()
         data = (response.get("result") or {}).get("data") or ""
         return "data:image/png;base64," + data if data else ""
+
+    @classmethod
+    def _crop_png_base64(cls, b64_data: str, clip: dict[str, Any]) -> str:
+        """将整屏 PNG Base64 按 CSS 坐标框裁剪后返回新的 Base64。"""
+        try:
+            png_bytes = base64.b64decode(b64_data)
+        except Exception:
+            return b64_data
+        cropped = cls._crop_png_bytes(png_bytes, clip)
+        if cropped == png_bytes:
+            return b64_data
+        return base64.b64encode(cropped).decode("ascii")
+
+    @classmethod
+    def _crop_png_bytes(cls, png_bytes: bytes, clip: dict[str, Any]) -> bytes:
+        """按 CSS 视口裁剪框与设备像素比在本地裁剪 PNG 字节。"""
+        ihdr = cls._parse_png_ihdr(png_bytes)
+        if ihdr is None:
+            return png_bytes
+        img_w, img_h, bit_depth, color_type, interlace = ihdr
+        x = max(0.0, float(clip.get("x", 0.0)))
+        y = max(0.0, float(clip.get("y", 0.0)))
+        w = float(clip.get("width", 0.0))
+        h = float(clip.get("height", 0.0))
+        if w <= 0 or h <= 0:
+            return png_bytes
+        viewport_w = float(clip.get("viewportWidth") or 0.0)
+        viewport_h = float(clip.get("viewportHeight") or 0.0)
+        if viewport_w > 0 and viewport_h > 0:
+            scale_x = img_w / viewport_w
+            scale_y = img_h / viewport_h
+        else:
+            dpr = float(clip.get("devicePixelRatio") or 1.0)
+            scale_x = scale_y = dpr if dpr > 0 else 1.0
+        left = max(0, min(img_w, int(round(x * scale_x))))
+        top = max(0, min(img_h, int(round(y * scale_y))))
+        right = max(0, min(img_w, int(round((x + w) * scale_x))))
+        bottom = max(0, min(img_h, int(round((y + h) * scale_y))))
+        if right <= left or bottom <= top:
+            return png_bytes
+        if left == 0 and top == 0 and right == img_w and bottom == img_h:
+            return png_bytes
+
+        # 优先使用 Pillow 内存裁剪，无依赖时在 macOS 回退原生 sips，最终回退纯标准库 PNG 裁剪
+        try:
+            from PIL import Image
+
+            with Image.open(BytesIO(png_bytes)) as img:
+                out = BytesIO()
+                img.crop((left, top, right, bottom)).save(out, format="PNG")
+                return out.getvalue()
+        except Exception:
+            pass
+
+        if sys.platform == "darwin" and Path("/usr/bin/sips").is_file():
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    src = Path(tmp_dir) / "src.png"
+                    dst = Path(tmp_dir) / "dst.png"
+                    src.write_bytes(png_bytes)
+                    # sips 参数顺序为先 Y/高、后 X/宽
+                    completed = subprocess.run(
+                        [
+                            "/usr/bin/sips",
+                            "--cropOffset",
+                            str(top),
+                            str(left),
+                            "-c",
+                            str(bottom - top),
+                            str(right - left),
+                            str(src),
+                            "--out",
+                            str(dst),
+                        ],
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    if completed.returncode == 0 and dst.is_file():
+                        return dst.read_bytes()
+            except Exception:
+                pass
+
+        if bit_depth != 8 or interlace != 0 or color_type not in (0, 2, 4, 6):
+            return png_bytes
+        return cls._crop_png_bytes_pure_python(png_bytes, left, top, right, bottom)
+
+    @staticmethod
+    def _parse_png_ihdr(png_bytes: bytes) -> tuple[int, int, int, int, int] | None:
+        if len(png_bytes) < 33 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n" or png_bytes[12:16] != b"IHDR":
+            return None
+        width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(">IIBBBBB", png_bytes[16:29])
+        if width <= 0 or height <= 0:
+            return None
+        return width, height, bit_depth, color_type, interlace
+
+    @staticmethod
+    def _crop_png_bytes_pure_python(png_bytes: bytes, left: int, top: int, right: int, bottom: int) -> bytes:
+        """零外部依赖的 8-bit 非交错 PNG 裁剪实现，用于跨平台兜底。"""
+        pos = 8
+        width = height = bit_depth = color_type = 0
+        idats: list[bytes] = []
+        total_len = len(png_bytes)
+        while pos + 12 <= total_len:
+            chunk_len = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+            chunk_type = png_bytes[pos + 4 : pos + 8]
+            chunk_data = png_bytes[pos + 8 : pos + 8 + chunk_len]
+            pos += 12 + chunk_len
+            if chunk_type == b"IHDR":
+                width, height, bit_depth, color_type, _, _, _ = struct.unpack(">IIBBBBB", chunk_data)
+            elif chunk_type == b"IDAT":
+                idats.append(chunk_data)
+            elif chunk_type == b"IEND":
+                break
+        bpp = {0: 1, 2: 3, 4: 2, 6: 4}.get(color_type)
+        if not bpp or not idats:
+            return png_bytes
+        raw = memoryview(zlib.decompress(b"".join(idats)))
+        row_len = width * bpp + 1
+        # 仅解码到裁剪区右边界与下边界，减少无效扫描开销
+        need = right * bpp
+        x0 = left * bpp
+        prev = bytearray(need)
+        out = bytearray()
+        for row_idx in range(bottom):
+            base = row_idx * row_len
+            ftype = raw[base]
+            src = raw[base + 1 : base + 1 + need]
+            if ftype == 0:
+                cur = bytearray(src)
+            elif ftype == 1:
+                cur = bytearray(src)
+                for idx in range(bpp, need):
+                    cur[idx] = (cur[idx] + cur[idx - bpp]) & 0xFF
+            elif ftype == 2:
+                cur = bytearray((src[idx] + prev[idx]) & 0xFF for idx in range(need))
+            elif ftype == 3:
+                cur = bytearray(need)
+                for idx in range(min(bpp, need)):
+                    cur[idx] = (src[idx] + (prev[idx] >> 1)) & 0xFF
+                for idx in range(bpp, need):
+                    cur[idx] = (src[idx] + ((cur[idx - bpp] + prev[idx]) >> 1)) & 0xFF
+            elif ftype == 4:
+                cur = bytearray(need)
+                for idx in range(min(bpp, need)):
+                    cur[idx] = (src[idx] + prev[idx]) & 0xFF
+                for idx in range(bpp, need):
+                    a = cur[idx - bpp]
+                    b = prev[idx]
+                    c = prev[idx - bpp]
+                    p = a + b - c
+                    pa = p - a if p >= a else a - p
+                    pb = p - b if p >= b else b - p
+                    pc = p - c if p >= c else c - p
+                    pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                    cur[idx] = (src[idx] + pr) & 0xFF
+            else:
+                return png_bytes
+            if row_idx >= top:
+                out.append(0)
+                out.extend(cur[x0:need])
+            prev = cur
+
+        def pack_chunk(tag: bytes, payload: bytes) -> bytes:
+            crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+            return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+        ihdr_data = struct.pack(">IIBBBBB", right - left, bottom - top, bit_depth, color_type, 0, 0, 0)
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + pack_chunk(b"IHDR", ihdr_data)
+            + pack_chunk(b"IDAT", zlib.compress(bytes(out), level=1))
+            + pack_chunk(b"IEND", b"")
+        )
 
     def _model_transcribe_image(self, data_url: str, prompt: str | None = None) -> str:
         """优先用多模态模型转写简历图片；失败或超额时返回空串，交给 Tesseract。"""
@@ -7988,7 +8163,10 @@ def build_inspect_recommend_canvas_viewport_expression() -> str:
       x: Math.round(clipLeft * 100) / 100,
       y: Math.round(clipTop * 100) / 100,
       width: Math.round(clipWidth * 100) / 100,
-      height: Math.round(clipHeight * 100) / 100
+      height: Math.round(clipHeight * 100) / 100,
+      viewportWidth: topWidth,
+      viewportHeight: topHeight,
+      devicePixelRatio: Number(window.devicePixelRatio || 1)
     },
     scrollContainer: scrollInfo
   });

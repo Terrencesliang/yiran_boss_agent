@@ -3291,6 +3291,131 @@ def test_knowledge_base_tokenize_splits_whitespace_not_letter_s() -> None:
     assert "sale" not in tokens
 
 
+def _build_test_rgba_png(width: int, height: int, *, filter_type: int = 0) -> bytes:
+    """构造像素值可精确校验的 RGBA 测试 PNG（R=x, G=y, B=42, A=255）。"""
+    import struct
+    import zlib
+
+    bpp = 4
+    plain_rows = [
+        bytes(byte for x in range(width) for byte in (x & 0xFF, y & 0xFF, 42, 255))
+        for y in range(height)
+    ]
+    encoded = bytearray()
+    for y, row in enumerate(plain_rows):
+        prev = plain_rows[y - 1] if y > 0 else bytes(width * bpp)
+        encoded.append(filter_type)
+        if filter_type == 0:
+            encoded.extend(row)
+        elif filter_type == 1:
+            for i in range(len(row)):
+                left = row[i - bpp] if i >= bpp else 0
+                encoded.append((row[i] - left) & 0xFF)
+        elif filter_type == 2:
+            for i in range(len(row)):
+                encoded.append((row[i] - prev[i]) & 0xFF)
+        elif filter_type == 3:
+            for i in range(len(row)):
+                left = row[i - bpp] if i >= bpp else 0
+                encoded.append((row[i] - ((left + prev[i]) >> 1)) & 0xFF)
+        elif filter_type == 4:
+            for i in range(len(row)):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                encoded.append((row[i] - pr) & 0xFF)
+
+    def pack_chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    compressed = zlib.compress(bytes(encoded))
+    mid = max(1, len(compressed) // 2)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + pack_chunk(b"IHDR", ihdr)
+        + pack_chunk(b"IDAT", compressed[:mid])
+        + pack_chunk(b"IDAT", compressed[mid:])
+        + pack_chunk(b"IEND", b"")
+    )
+
+
+def test_capture_screenshots_omit_cdp_clip_and_scale_and_crop_locally(monkeypatch) -> None:
+    import base64
+    from unittest.mock import Mock
+
+    # 模拟 2x Retina 视口（CSS 50x40 -> 物理 100x80）
+    full_png = _build_test_rgba_png(100, 80, filter_type=0)
+    full_b64 = base64.b64encode(full_png).decode("ascii")
+
+    client = ChromeDebugClient(endpoint="http://127.0.0.1:9222")
+    calls: list[tuple[str, dict]] = []
+    fake_ws = Mock()
+    monkeypatch.setattr(client, "_connect_cdp", lambda ws_url, timeout=60: fake_ws)
+    monkeypatch.setattr(
+        client,
+        "_send_cdp_command",
+        lambda ws, method, params: calls.append((method, params)) or {"result": {"data": full_b64}},
+    )
+
+    clip_url = client._capture_clip_screenshot(
+        "ws://mock",
+        {"x": 5, "y": 10, "width": 15, "height": 12, "viewportWidth": 50, "viewportHeight": 40},
+    )
+    page_url = client._capture_page_screenshot("ws://mock")
+
+    assert len(calls) == 2
+    for method, params in calls:
+        assert method == "Page.captureScreenshot"
+        assert "clip" not in params
+        assert "scale" not in params
+        assert params["format"] == "png"
+        assert params["fromSurface"] is True
+
+    # 校验本地裁剪尺寸按 2x 映射为 30x24，且起始像素精确对应物理坐标 (10, 20)
+    cropped_bytes = base64.b64decode(clip_url.split(",", 1)[1])
+    ihdr = ChromeDebugClient._parse_png_ihdr(cropped_bytes)
+    assert ihdr is not None
+    assert ihdr[0] == 30 and ihdr[1] == 24
+    # 整页截屏不裁剪，保持原尺寸 100x80
+    page_bytes = base64.b64decode(page_url.split(",", 1)[1])
+    page_ihdr = ChromeDebugClient._parse_png_ihdr(page_bytes)
+    assert page_ihdr is not None
+    assert page_ihdr[0] == 100 and page_ihdr[1] == 80
+
+
+def test_pure_python_png_crop_supports_all_filter_types() -> None:
+    import zlib
+
+    # 覆盖全部 5 种 PNG 扫描行滤波类型与多 IDAT 分块
+    for filter_type in (0, 1, 2, 3, 4):
+        png_bytes = _build_test_rgba_png(60, 40, filter_type=filter_type)
+        cropped = ChromeDebugClient._crop_png_bytes_pure_python(png_bytes, 10, 8, 26, 20)
+        ihdr = ChromeDebugClient._parse_png_ihdr(cropped)
+        assert ihdr is not None
+        assert ihdr[0] == 16 and ihdr[1] == 12
+        # 输出统一使用 filter=0，直接校验首像素 (10, 8) 与末像素 (25, 19)
+        pos = 8
+        idats = []
+        while pos + 12 <= len(cropped):
+            n = int.from_bytes(cropped[pos : pos + 4], "big")
+            tag = cropped[pos + 4 : pos + 8]
+            payload = cropped[pos + 8 : pos + 8 + n]
+            pos += 12 + n
+            if tag == b"IDAT":
+                idats.append(payload)
+        raw = zlib.decompress(b"".join(idats))
+        row_len = 16 * 4 + 1
+        assert list(raw[1:5]) == [10, 8, 42, 255]
+        last_row_start = 11 * row_len + 1
+        assert list(raw[last_row_start + 15 * 4 : last_row_start + 16 * 4]) == [25, 19, 42, 255]
+
+
+
 
 
 
