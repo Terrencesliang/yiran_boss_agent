@@ -103,8 +103,11 @@ class CaptureBatch:
     observed: list[dict] = field(default_factory=list)
     failed: list[dict] = field(default_factory=list)
     seen: set[str] = field(default_factory=set)
+    # 记录本轮滑过并见到的全部候选人 ID（含已读跳过），用于判断列表是否仍在加载新卡片
+    encountered: set[str] = field(default_factory=set)
     previous_fingerprints: dict[str, str] = field(default_factory=dict)
     duplicates: int = 0
+    skipped_viewed: int = 0
     scrolls: int = 0
     stop_reason: str | None = None
 
@@ -115,7 +118,7 @@ class CaptureBatch:
 
 def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget: int,
                           url_contains: str, job_id: str | None, delay: float, on_progress=None, on_candidate=None) -> None:
-    payload = client.capture_recommend_candidates(max_count=budget * 3, url_contains=url_contains)
+    payload = client.capture_recommend_candidates(max_count=max(budget * 3, 60), url_contains=url_contains)
     for card in payload.get("candidates", []):
         if batch.checked >= budget:
             break
@@ -123,8 +126,13 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
         if candidate_id is None:
             batch.failed.append({"candidate_id": None, "capture_status": "failed", "reason": "candidate_id_required"})
             continue
-        if candidate_id in batch.seen:
+        if candidate_id in batch.encountered:
             batch.duplicates += 1
+            continue
+        batch.encountered.add(candidate_id)
+        # 跳过 BOSS 页面已标记为已查看的简历，不点开也不消耗检查预算
+        if card.get("viewed") is True:
+            batch.skipped_viewed += 1
             continue
         batch.seen.add(candidate_id)
         try:
@@ -173,7 +181,7 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
 
 
 def _collect(client: ChromeDebugClient, budget: int, url_contains: str, job_title: str,
-             job_id: str | None, delay: float, max_scrolls: int, no_new_limit: int,
+             job_id: str | None, delay: float, max_scrolls: int | None, no_new_limit: int,
              on_progress=None, on_candidate=None) -> CaptureBatch:
     batch = CaptureBatch()
     consecutive_empty = 0
@@ -188,13 +196,15 @@ def _collect(client: ChromeDebugClient, budget: int, url_contains: str, job_titl
             if not client.verify_recommend_job_context(job_title, job_id, url_contains):
                 batch.stop_reason = "job_context_changed"
                 break
-            before = len(batch.seen)
+            before = len(batch.encountered)
             _collect_current_view(client, batch, budget, url_contains, job_id, delay,
                                   on_progress=on_progress, on_candidate=on_candidate)
-            consecutive_empty = consecutive_empty + 1 if len(batch.seen) == before else 0
+            # 按是否滑出未见过的新卡片 ID 判断停滞，避免连续滑过已读区时误报无新候选人
+            consecutive_empty = consecutive_empty + 1 if len(batch.encountered) == before else 0
             if batch.stop_reason:
                 break
-            if batch.checked >= budget or batch.scrolls >= max_scrolls or consecutive_empty >= no_new_limit:
+            scroll_limit_hit = max_scrolls is not None and batch.scrolls >= max_scrolls
+            if batch.checked >= budget or scroll_limit_hit or consecutive_empty >= no_new_limit:
                 batch.stop_reason = ("check_limit_reached" if batch.checked >= budget else
                                      "no_new_candidates" if consecutive_empty >= no_new_limit else "scroll_limit_reached")
                 break
@@ -218,6 +228,9 @@ def _collect(client: ChromeDebugClient, budget: int, url_contains: str, job_titl
         except Exception:
             batch.stop_reason = "recommend_viewport_capture_error"
             break
+        # 每次滑屏后刷新进度心跳并响应手动中断，避免连续滑过大量已读简历时触发无进展超时
+        if on_progress is not None:
+            on_progress(batch, None)
     return batch
 
 
@@ -227,7 +240,7 @@ def run_recommend_preview(
     profile_version: str | None = None, original_request: str | None = None,
     default_max_checks: int = 200, url_contains: str = "/web/chat/recommend",
     operation_delay: float = 0, max_filter_retries: int = 2, judge: SemanticJudge | None = None,
-    allow_live_preview: bool = False, max_scrolls: int = 8, no_new_limit: int = 2, on_prepared=None,
+    allow_live_preview: bool = False, max_scrolls: int | None = None, no_new_limit: int = 2, on_prepared=None,
     expected_job_id: str | None = None,
     shadow_evaluation: bool = False,
     include_candidate_profile: bool = False,
@@ -270,7 +283,8 @@ def run_recommend_preview(
         raise ValueError("live_preview_requires_explicit_authorization")
     if not 0 <= operation_delay <= 60 or not 0 <= max_filter_retries <= 5:
         raise ValueError("invalid_browser_preview_limits")
-    if type(max_scrolls) is not int or not 0 <= max_scrolls <= 40 or type(no_new_limit) is not int or not 1 <= no_new_limit <= 5:
+    if (max_scrolls is not None and (type(max_scrolls) is not int or not 0 <= max_scrolls <= 40)
+            or type(no_new_limit) is not int or not 1 <= no_new_limit <= 5):
         raise ValueError("invalid_scroll_limits")
     started_on = date.today()
     plan = plan_recruitment_task(planned_task, preview_only=True)
@@ -392,6 +406,7 @@ def run_recommend_preview(
             "recommended_contacts": len(result["contact_preview"]),
             "actual_successful_contacts": sum(item["greeted"] for item in batch.greetings),
             "duplicate_cards_skipped": batch.duplicates,
+            **({"viewed_cards_skipped": batch.skipped_viewed} if batch.skipped_viewed else {}),
         })
         if shadow_evaluation:
             official_rows = [row for key in ("ranked_candidates", "rejected_candidates", "review_candidates")

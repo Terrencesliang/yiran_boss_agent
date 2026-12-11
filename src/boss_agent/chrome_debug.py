@@ -7628,12 +7628,22 @@ def build_capture_recommend_candidates_expression_v2(max_count: int, *, minimize
   const firstLineMatching = (lines, patterns) => lines.find((line) => patterns.some((pattern) => pattern.test(line))) || '';
   const minimized = {json.dumps(minimize)};
   {_recommend_card_identity_javascript()}
+  // 识别 BOSS 推荐卡片原生已查看状态（优先 DOM .has-viewed，兜底读取卡片 Vue 组件状态）
+  const cardViewed = (el) => {{
+    if (el.classList?.contains('has-viewed') || el.querySelector?.('.has-viewed')) return true;
+    const wrap = el.matches?.('.candidate-card-wrap') ? el : el.querySelector?.('.candidate-card-wrap');
+    const inner = el.matches?.('.card-inner') ? el : el.querySelector?.('.card-inner');
+    const vue = wrap?.__vue__ || inner?.__vue__ || el.__vue__;
+    return Boolean(vue?.hasViewed || vue?.geekInfo?.viewed);
+  }};
   const parseCard = (el, index) => {{
     if (minimized) {{
-      return {{
+      const item = {{
         candidateId: cardIdentity(el),
         candidateName: text(el.querySelector('.name, .geek-name'))
       }};
+      if (cardViewed(el)) item.viewed = true;
+      return item;
     }}
     const raw = text(el);
     const lines = raw.split('\\n').map((line) => line.trim()).filter(Boolean);
@@ -7659,7 +7669,8 @@ def build_capture_recommend_candidates_expression_v2(max_count: int, *, minimize
       activeStatus: firstLineMatching(lines, [/在线|活跃|刚刚|今日|本周|近期/]),
       detailTextPreview: raw.slice(0, 800),
       cardIndex: index,
-      candidateId: cardIdentity(el) || el.getAttribute('data-id') || ''
+      candidateId: cardIdentity(el) || el.getAttribute('data-id') || '',
+      viewed: cardViewed(el)
     }};
   }};
   const isMainCandidateCard = (el) => {{

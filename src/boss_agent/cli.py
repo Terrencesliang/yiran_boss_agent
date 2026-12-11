@@ -1123,7 +1123,7 @@ def _execute_structured_preview(args: argparse.Namespace, audit: TaskExecutionAu
         max_filter_retries=2 if args.max_filter_retries is None else args.max_filter_retries,
         judge=partial(judge_project_evidence, model=args.model) if args.use_llm else None,
         allow_live_preview=args.allow_live_preview,
-        max_scrolls=8 if args.max_scrolls is None else args.max_scrolls,
+        max_scrolls=args.max_scrolls,
         no_new_limit=2 if args.no_new_viewports is None else args.no_new_viewports,
         on_prepared=record_prepared,
     )
