@@ -701,11 +701,11 @@ function newGreetingPanel() {
         '<div class="task-card-head">'+
           '<h2>填写筛选条件与加分项</h2>'+
           '<div class="controls">'+
-            '<button type="button" class="button is-small is-soft" data-use-greeting-requirements="1"'+(!selectedJob || jobReqSyncing.chat?' disabled':'')+'>'+(jobReqSyncing.chat?'正在同步 JD…':'重新同步 BOSS JD')+'</button>'+
-            '<button type="button" class="button is-small task-example-btn" data-use-greeting-example="1">填入示例</button>'+
+            '<button type="button" class="button is-small is-soft" data-use-greeting-requirements="1"'+(!selectedJob || state.jdImporting || jobReqSyncing.chat?' disabled':'')+'>'+(jobReqSyncing.chat?'AI正在解析中...':'重新同步 BOSS JD')+'</button>'+
+            '<button type="button" class="button is-small task-example-btn" data-use-greeting-example="1"'+(state.jdImporting || jobReqSyncing.chat?' disabled':'')+'>填入示例</button>'+
           '</div>'+
         '</div>'+
-        (matrix?
+        (state.jdImporting || jobReqSyncing.chat?aiParsingPlaceholder():matrix?
           '<div id="greeting-matrix-requirements">'+greetingMatrixSection("core")+greetingMatrixSection("bonus")+'</div>':
           '<div class="req-group"><label class="req-field" for="greeting-criteria">'+
             '<span class="req-label"><span>1. 核心要求</span><span class="req-badge is-core">必须满足</span></span>'+

@@ -54,8 +54,11 @@
   function enhance() {
     if (reduce.matches || !content.children.length) return;
     const page = currentPage();
-    // 仅首次渲染或切换页面时播入场动效，避免同页重绘反复闪跳
-    if (page && page === lastPage) return;
+    // 仅首次渲染或切换页面时播入场动效，同页重绘时移除模板自带的 .enter 避免闪跳
+    if (page && page === lastPage) {
+      content.querySelectorAll(".enter").forEach((el) => el.classList.remove("enter"));
+      return;
+    }
     lastPage = page;
     reveal(content);
     countUp(content);

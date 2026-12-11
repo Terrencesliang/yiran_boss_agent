@@ -490,6 +490,9 @@ function jobPolicyPanel() {
     '</div>'+
   '</div>';
 }
+function aiParsingPlaceholder() {
+  return '<div class="ai-parsing-box" role="status" aria-live="polite"><span class="ai-parsing-spinner" aria-hidden="true"></span><span>AI正在解析中...</span></div>';
+}
 function tasks() {
   const jobs=typeof workspace==="undefined"?[]:workspace.job_records;
   const options=jobs.map(job=>{
@@ -533,12 +536,12 @@ function tasks() {
             '<h2>填写筛选条件与加分项</h2>'+
             '<div class="controls">'+
               (typeof workspace!=="undefined" && workspace.mode!=="mock"?
-                '<button type="button" class="button is-small is-soft" data-resync-task-jd="1"'+(!state.job || (typeof jobReqSyncing!=="undefined" && jobReqSyncing.tasks)?' disabled':'')+'>'+
-                (typeof jobReqSyncing!=="undefined" && jobReqSyncing.tasks?'正在同步 JD…':'重新同步 BOSS JD')+'</button>':"")+
-              '<button type="button" class="button is-small task-example-btn" data-use-example>填入示例</button>'+
+                '<button type="button" class="button is-small is-soft" data-resync-task-jd="1"'+(!state.job || state.jdImporting || (typeof jobReqSyncing!=="undefined" && jobReqSyncing.tasks)?' disabled':'')+'>'+
+                (typeof jobReqSyncing!=="undefined" && jobReqSyncing.tasks?'AI正在解析中...':'重新同步 BOSS JD')+'</button>':"")+
+              '<button type="button" class="button is-small task-example-btn" data-use-example'+(state.jdImporting || (typeof jobReqSyncing!=="undefined" && jobReqSyncing.tasks)?' disabled':'')+'>填入示例</button>'+
             '</div>'+
           '</div>'+
-          '<div id="requirements-slot">'+requirementsEditor(activePolicyMode())+'</div>'+
+          '<div id="requirements-slot">'+(state.jdImporting || (typeof jobReqSyncing!=="undefined" && jobReqSyncing.tasks)?aiParsingPlaceholder():requirementsEditor(activePolicyMode()))+'</div>'+
           '<input type="hidden" id="request" value="'+escape(state.request)+'">'+
           '<p class="task-helper">逐条填写自动区分必选与优先，未识别项会列为参考不阻塞流程。</p>'+
         '</section>'+

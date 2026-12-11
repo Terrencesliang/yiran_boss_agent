@@ -1660,3 +1660,14 @@
   .faq-scope-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .faq-a-wrap { padding-left: 0; }
 }
+.ai-parsing-box {
+  min-height: 220px; padding: 36px 20px; border-radius: 12px;
+  border: 1px dashed #cfe3cd; background: #fafdf9;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+  color: #2b6d3b; font-size: 14px; font-weight: 600;
+}
+.ai-parsing-spinner {
+  width: 28px; height: 28px; border-radius: 999px;
+  border: 3px solid #dff3da; border-top-color: #2b6d3b;
+  animation: spin-slow .75s linear infinite;
+}
