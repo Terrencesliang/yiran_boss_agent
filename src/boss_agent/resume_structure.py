@@ -14,15 +14,22 @@ HEADINGS = {
     "技能": "skills", "技能与证书": "skills", "专业技能": "skills", "skills": "skills",
     "证书": "skills", "certifications": "skills", "其他信息": "other",
 }
-DEGREE = r"博士|硕士|本科|学士|大专|中专|bachelor(?:'s)?|master(?:'s)?|doctorate|phd"
-DEGREE_NAME = {"本科": "本科", "硕士": "硕士", "博士": "博士", "大专": "大专", "中专": "中专",
+DEGREE = r"专升本|博士|硕士|本科|学士|大专|中专|bachelor(?:'s)?|master(?:'s)?|doctorate|phd"
+DEGREE_NAME = {"专升本": "大专", "本科": "本科", "硕士": "硕士", "博士": "博士", "大专": "大专", "中专": "中专",
                "学士": "本科", "bachelor": "本科", "master": "硕士", "doctorate": "博士", "phd": "博士"}
+# 显式非全日制关键词采用包含匹配，避免漏掉“湖南某某开放大学”等带前缀的学校或描述，同时排除“邮电大学”等误命中“电大”
+NON_FULL_TIME_PATTERN = re.compile(
+    r"非全日制|非统招|自考|自学考试|成考|成人(?:教育|高考|大专|本科)|"
+    r"函授|网络教育|网教|远程教育|开放大学|广播电视大学|(?<![邮机光水发供核微])电大(?!学)|开放教育|在职|夜大|业余"
+)
+EXPLICIT_FULL_TIME_PATTERN = re.compile(r"(?<!非)全日制")
+UPGRADE_TO_BACHELOR_PATTERN = re.compile(r"专升本")
 EDUCATION_FIELDS = {"education_level", "education_mode", "major", "major_group", "graduation_year", "education_start_year", "degree"}
 EDUCATION_RANGE = re.compile(r"\b(?:19|20)\d{2}(?:[./年-]\d{1,2}月?)?\s*(?:至|到|[-–—~～])\s*((?:19|20)\d{2})([./年-]\d{1,2}月?)?\b")
 SCHOOL = re.compile(r"大学|学院|university", re.I)
 SCHOOL_KEY = re.compile(r"[\u3400-\u9fff]{1,40}(?:大学|学院)")
 SCHOOL_ACTIVITY = re.compile(r"^(?:在校期间|社团经历|校内活动|校园活动)|(?:大学|学院)\s*(?:红十字会|学生会|志愿者协会)")
-DOM_EDUCATION_VALUE = re.compile(r"\s*(?P<major>[^•·・\r\n]{2,40}?)\s*[•·・]\s*(?P<degree>博士|硕士|本科|大专|中专)\s*")
+DOM_EDUCATION_VALUE = re.compile(r"\s*(?P<major>[^•·・\r\n]{2,40}?)\s*[•·・]\s*(?P<degree>专升本|博士|硕士|本科|大专|中专)\s*")
 KNOWN_SCHOOLS = ("湖南工业大学科技学院", "广州科技职业技术大学", "广东药科大学", "广东海洋大学",
                  "广东科技学院", "广州华立学院", "湖南工业大学", "武汉工程大学")
 
@@ -120,14 +127,19 @@ def _education_observations(line: str, section: str) -> list[tuple[str, str]]:
     if re.search(r"要求|招聘|招生|未取得|未毕业|未获得|\bnot\b", line, re.I):
         return []
     values = []
-    degree = re.search(DEGREE, line, re.I)
-    if degree and degree[0] in {"博士", "硕士", "本科", "大专", "中专"} and not line[degree.end():].startswith("学位"):
+    # 专升本按专科归类，优先级高于同行出现的“本科”字样
+    upgrade = UPGRADE_TO_BACHELOR_PATTERN.search(line)
+    degree = upgrade or re.search(DEGREE, line, re.I)
+    if upgrade:
+        values.append(("education_level", "大专"))
+    elif degree and degree[0] in {"博士", "硕士", "本科", "大专", "中专"} and not line[degree.end():].startswith("学位"):
         values.append(("education_level", DEGREE_NAME[degree[0].casefold().removesuffix("'s")]))
     for degree_token in re.finditer(r"学士|硕士学位|博士学位|bachelor(?:'s)?|master(?:'s)?|doctorate|phd", line, re.I):
         values.append(("degree", degree_token[0]))
-    mode = re.search(r"非全日制|全日制", line)
-    if mode:
-        values.append(("education_mode", mode[0]))
+    if NON_FULL_TIME_PATTERN.search(line):
+        values.append(("education_mode", "非全日制"))
+    elif EXPLICIT_FULL_TIME_PATTERN.search(line):
+        values.append(("education_mode", "全日制"))
     major = re.search(r"(?:专业\s*[:：]\s*|主修\s*)([^，。；、:：]{2,28})", line)
     if major:
         values.append(("major", major[1].strip()))
@@ -140,7 +152,8 @@ def _education_observations(line: str, section: str) -> list[tuple[str, str]]:
         schools = list(SCHOOL.finditer(prefix))
         if schools:
             prefix = prefix[schools[-1].end():]
-        prefix = re.sub(r"非全日制|全日制", "", prefix).strip(" \t,，·•・|｜/\"“’「」")
+        prefix = NON_FULL_TIME_PATTERN.sub("", prefix)
+        prefix = EXPLICIT_FULL_TIME_PATTERN.sub("", prefix).strip(" \t,，·•・|｜/\"“’「」")
         if find_major(prefix) or known_major_group(prefix) or (
             (interval or schools) and re.fullmatch(r"[\u3400-\u9fff][\u3400-\u9fff（）()·]{1,27}", prefix)
         ):
@@ -178,12 +191,16 @@ def extract_resume_observations(sources: dict[str, str]) -> list[ResumeObservati
                     continue
                 record = f"{source}:{school_line.start()}"
                 major = fields_match["major"].strip()
-                for field, value, line in (
+                dom_items = [
                     ("major_group" if known_major_group(major) else "major", major, fields_line),
-                    ("education_level", fields_match["degree"], fields_line),
+                    ("education_level", DEGREE_NAME[fields_match["degree"]], fields_line),
                     ("education_start_year", years[0][:4], years_line),
                     ("graduation_year", years[1], years_line),
-                ):
+                ]
+                # 学校名命中开放大学/广播电视大学等非全日制关键词时，直接绑定到同一教育记录
+                if NON_FULL_TIME_PATTERN.search(school):
+                    dom_items.append(("education_mode", "非全日制", school_line))
+                for field, value, line in dom_items:
                     observations.append(ResumeObservation(field, value, source, line[0], line.start(), line.end(),
                                                           quality, record_id=record, record_school=school))
                 handled.update((index-2,index-1,index))

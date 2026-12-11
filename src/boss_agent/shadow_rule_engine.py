@@ -6,6 +6,7 @@ import re
 
 from boss_agent.candidate_evidence import stable_id, hr_totals
 from boss_agent.major_catalog import describe_major
+from boss_agent.resume_structure import DEGREE_NAME, NON_FULL_TIME_PATTERN
 from boss_agent.rule_engine import DEGREE_RANK, evaluate_condition
 from boss_agent.task_parser import DEGREES
 from boss_agent.task_schema import ConditionGroup, iter_criteria
@@ -129,7 +130,91 @@ def _finding(condition, path, status, *codes, ids=(), observed=None, children=()
                 requires_review=status in {"UNKNOWN", "CONFLICT"})
 
 
+def _shadow_education_mode(rule, path, context, facts):
+    # 1. 优先核验同一教育记录的显式学习形式与包含式非全日制关键词
+    explicit_facts = [fact for fact in facts if fact["field"] == "education_mode"]
+    part_ids, full_ids, part_obs, full_obs = [], [], [], []
+    for fact in explicit_facts:
+        verified = context.verified(fact["evidence_ids"])
+        if verified is None or not fact["evidence_ids"]:
+            return _finding(rule, path, "UNKNOWN", "EVIDENCE_REFERENCE_INVALID")
+        if not verified:
+            continue
+        raw = str(fact["normalized_value"] or fact["raw_value"] or "")
+        if NON_FULL_TIME_PATTERN.search(raw):
+            part_obs.append(fact)
+            part_ids.extend(verified)
+        elif raw == "全日制":
+            full_obs.append(fact)
+            full_ids.extend(verified)
+    for fact in facts:
+        if fact["field"] == "education_mode":
+            continue
+        verified = context.verified(fact["evidence_ids"])
+        if verified is None or not fact["evidence_ids"]:
+            continue
+        matched_ids = [ref for ref in verified if NON_FULL_TIME_PATTERN.search(context.refs[ref]["quote"])]
+        if matched_ids:
+            part_obs.append(fact)
+            part_ids.extend(matched_ids)
+    part_ids = list(dict.fromkeys(part_ids))
+    full_ids = list(dict.fromkeys(full_ids))
+    if part_ids and full_ids:
+        return _finding(rule, path, "CONFLICT", "EDUCATION_SOURCE_CONFLICT",
+                        ids=part_ids + full_ids, observed=part_obs + full_obs)
+    if part_ids or full_ids:
+        inferred = "part_time" if part_ids else "full_time"
+        ids = part_ids or full_ids
+        obs = part_obs or full_obs
+    else:
+        # 2. 无显式标注时，按同一教育记录的学历与起止年限默认判定（大专满3年、本科满4年为全日制）
+        inferred, ids, obs = None, [], []
+        field_groups = {}
+        for name in ("education_level", "education_start_year", "graduation_year"):
+            selected = [fact for fact in facts if fact["field"] == name]
+            if not selected or any(fact["extraction_status"] == "CONFLICT" for fact in selected):
+                field_groups = {}
+                break
+            verified_items, verified_ids = [], []
+            for fact in selected:
+                verified = context.verified(fact["evidence_ids"])
+                if verified is None or not fact["evidence_ids"]:
+                    return _finding(rule, path, "UNKNOWN", "EVIDENCE_REFERENCE_INVALID")
+                if verified:
+                    verified_items.append(fact)
+                    verified_ids.extend(verified)
+            if not verified_items:
+                field_groups = {}
+                break
+            field_groups[name] = (verified_items, verified_ids)
+        if field_groups:
+            levels = {DEGREES.get(DEGREE_NAME.get(fact["normalized_value"], fact["normalized_value"]),
+                                  fact["normalized_value"])
+                      for fact in field_groups["education_level"][0]}
+            starts = {int(fact["normalized_value"]) for fact in field_groups["education_start_year"][0]
+                      if isinstance(fact["normalized_value"], str) and fact["normalized_value"].isdecimal()}
+            ends = {int(fact["normalized_value"]) for fact in field_groups["graduation_year"][0]
+                    if isinstance(fact["normalized_value"], str) and fact["normalized_value"].isdecimal()}
+            if len(levels) == len(starts) == len(ends) == 1:
+                level = next(iter(levels))
+                span = next(iter(ends)) - next(iter(starts))
+                if (level == "associate" and span >= 3) or (level == "bachelor" and span >= 4):
+                    inferred = "full_time"
+                    ids = [ref for _, group_ids in field_groups.values() for ref in group_ids]
+                    obs = [fact for group_items, _ in field_groups.values() for fact in group_items]
+        if inferred is None:
+            return _finding(rule, path, "UNKNOWN", "EDUCATION_NOT_PROVIDED")
+    expected = rule.value if isinstance(rule.value, list) else [rule.value]
+    if rule.operator not in {"equals", "one_of"}:
+        return _finding(rule, path, "UNKNOWN", "RULE_SCOPE_UNCLEAR")
+    ok = inferred in expected
+    return _finding(rule, path, "PASS" if ok else "FAIL", "EDUCATION_MATCHED" if ok else "EDUCATION_OUT_OF_SCOPE",
+                    ids=ids, observed=obs)
+
+
 def _education(rule, path, context, facts):
+    if rule.field == "education_mode":
+        return _shadow_education_mode(rule, path, context, facts)
     relevant = [fact for fact in facts if fact["field"] in MAJOR] if rule.field in MAJOR else [
         fact for fact in facts if fact["field"] == rule.field]
     base = "MAJOR" if rule.field in MAJOR else "EDUCATION"

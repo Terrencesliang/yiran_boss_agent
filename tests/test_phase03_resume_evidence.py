@@ -47,7 +47,10 @@ def test_historical_education_interval(key, text, year):
     )
     assert evidence.anonymous_candidate_id and evidence.anonymous_candidate_id != key
     assert evidence.date_precision == "year" and evidence.capture_status == "partial"
-    assert evaluate_condition(rule("education_mode", "equals", "full_time"), resume).status == "UNKNOWN"
+    # 本科起止满4年默认判为全日制，不足4年且未标注学习形式保持 UNKNOWN
+    span = year - int(resume.facts["education_start_year"][0].value)
+    expected_mode = "PASS" if span >= 4 else "UNKNOWN"
+    assert evaluate_condition(rule("education_mode", "equals", "full_time"), resume).status == expected_mode
 
 
 @pytest.mark.parametrize("text,precision", [
@@ -67,12 +70,12 @@ def test_graduation_formats(text, precision):
 
 def test_different_education_records_cannot_donate_fields():
     task = parse_recruitment_task("岗位：样例岗位，计算机大类全日制本科，2026届")
-    text = ("教育经历\n样例甲大学\n软件工程\n本科 2022 - 2026\n"
+    text = ("教育经历\n样例甲大学\n软件工程\n本科 2026届\n"
             "样例乙大学\n行政管理\n全日制硕士 2026 - 2028")
     result = rank_recruitment_preview(task, [{"candidate_id": "demo", "sources": {"dom": text}}])
     assert result["summary"]["needs_review"] == 1
     assert result["summary"]["qualified"] == 0
-    text = text.replace("本科 2022", "全日制本科 2022")
+    text = text.replace("本科 2026届", "全日制本科 2026届")
     result = rank_recruitment_preview(task, [{"candidate_id": "demo", "sources": {"dom": text}}])
     assert result["summary"]["qualified"] == 1
 
@@ -89,7 +92,7 @@ def test_cross_source_and_same_record_year_conflicts():
 
 def test_different_schools_across_sources_do_not_donate_fields():
     task = parse_recruitment_task("岗位：样例岗位，计算机大类全日制本科，2026届")
-    sources = {"dom": "教育经历\n样例甲大学\n软件工程\n本科 2022 - 2026",
+    sources = {"dom": "教育经历\n样例甲大学\n软件工程\n本科 2026届",
                "ocr": "教育经历\n样例乙大学\n全日制本科 2022 - 2026"}
     result = rank_recruitment_preview(task, [{"candidate_id": "demo", "sources": sources}])
     assert result["summary"]["needs_review"] == 1

@@ -5,7 +5,7 @@ import json
 import re
 
 from boss_agent.education_pipeline import validate_value
-from boss_agent.resume_structure import EDUCATION_FIELDS, ResumeObservation
+from boss_agent.resume_structure import EDUCATION_FIELDS, NON_FULL_TIME_PATTERN, ResumeObservation
 from boss_agent.work_timeline import PERIOD, WorkRecord
 
 
@@ -64,7 +64,7 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
         values = {field: raw for field, raw in item["fields"].items()
                   if isinstance(raw, str) and raw in quote and (validate_value(field, raw) or
                      field == "major" and re.fullmatch(r"[\w（）()· -]{2,40}", raw))
-                  and not (field == "education_mode" and raw == "全日制" and "非全日制" in quote)}
+                  and not (field == "education_mode" and raw == "全日制" and NON_FULL_TIME_PATTERN.search(quote))}
         for field, value in values.items():
             observations.append(ResumeObservation(field, value, source, quote, start, start+len(quote),
                                                  "ai_verified_text", record_id=f"{source}:{start}",

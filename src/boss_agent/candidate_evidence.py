@@ -8,7 +8,10 @@ from unicodedata import normalize
 
 from boss_agent.major_catalog import CATALOG_VERSION, BusinessMajorAlias, BusinessMajorScope, describe_major
 from boss_agent.education_pipeline import build_education
-from boss_agent.resume_structure import DEGREE, DEGREE_NAME, EDUCATION_FIELDS, HEADINGS, report_major_observations, section_lines
+from boss_agent.resume_structure import (
+    DEGREE, DEGREE_NAME, EDUCATION_FIELDS, EXPLICIT_FULL_TIME_PATTERN, HEADINGS,
+    NON_FULL_TIME_PATTERN, UPGRADE_TO_BACHELOR_PATTERN, report_major_observations, section_lines,
+)
 from boss_agent.task_schema import iter_criteria
 from boss_agent.work_timeline import HR_DUTY, HR_ROLE, NON_HR, OTHER_ROLE, ONGOING, PERIOD, report_day_windows
 
@@ -60,11 +63,19 @@ def extract_education(index: EvidenceIndex, observations, scopes: tuple[Business
         field = item.field
         raw = item.value
         if field == "education_level":
-            token = re.search(DEGREE, item.quote, re.I)
+            token = UPGRADE_TO_BACHELOR_PATTERN.search(item.quote) or re.search(DEGREE, item.quote, re.I)
             if not token:
                 continue
             raw = token[0]
             normalized = DEGREE_NAME[raw.casefold().removesuffix("'s")]
+        elif field == "education_mode":
+            # 非全日制关键词采用包含匹配，保留实际命中的原文片段并归一化为“非全日制”
+            non_full = NON_FULL_TIME_PATTERN.search(item.quote)
+            token = non_full or EXPLICIT_FULL_TIME_PATTERN.search(item.quote)
+            if not token:
+                continue
+            raw = token[0]
+            normalized = "非全日制" if non_full else "全日制"
         else:
             if _normalized(raw) not in _normalized(item.quote):
                 continue

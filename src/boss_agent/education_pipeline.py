@@ -5,7 +5,9 @@ import json
 import re
 
 from boss_agent.major_catalog import describe_major, suggest_majors
-from boss_agent.resume_structure import DEGREE, DEGREE_NAME, KNOWN_SCHOOLS, SCHOOL_ACTIVITY, section_lines
+from boss_agent.resume_structure import (
+    DEGREE, DEGREE_NAME, KNOWN_SCHOOLS, NON_FULL_TIME_PATTERN, SCHOOL_ACTIVITY, section_lines,
+)
 
 
 FIELDS = ("school", "major", "major_group", "education_level", "degree", "education_mode",
@@ -21,7 +23,7 @@ def validate_value(field, raw):
         major = describe_major(value)
         return major["normalized_major"] or major["major_category"]
     if field == "education_level":
-        if re.fullmatch(DEGREE, value, re.I) and value in {"博士", "硕士", "本科", "大专", "中专"}:
+        if re.fullmatch(DEGREE, value, re.I) and value in {"专升本", "博士", "硕士", "本科", "大专", "中专"}:
             return DEGREE_NAME[value]
         return None
     if field == "school":
@@ -29,7 +31,9 @@ def validate_value(field, raw):
     if field == "degree":
         return value if re.fullmatch(r"学士|硕士学位|博士学位|bachelor(?:'s)?|master(?:'s)?|doctorate|phd", value, re.I) else None
     if field == "education_mode":
-        return value if value in {"全日制", "非全日制"} else None
+        if value in {"全日制", "非全日制"}:
+            return value
+        return "非全日制" if NON_FULL_TIME_PATTERN.search(value) else None
     return value if re.fullmatch(r"(?:19|20)\d{2}", value) else None
 
 
@@ -91,7 +95,7 @@ def build_education(index, records, facts, capture_status, model=None):
                     if field not in wanted or ref not in refs or not normalized:
                         continue
                     quote = index.refs[ref]["quote"][:320]
-                    if raw.strip() not in quote or (field == "education_mode" and raw == "全日制" and "非全日制" in quote):
+                    if raw.strip() not in quote or (field == "education_mode" and raw == "全日制" and NON_FULL_TIME_PATTERN.search(quote)):
                         continue
                     key = sha256(json.dumps([index.id, record_id, field, raw], ensure_ascii=False).encode()).hexdigest()[:24]
                     if key in by_id or any(by_id[k]["field"] == field and by_id[k]["raw_value"] == raw for k in record["fact_ids"]):

@@ -12,8 +12,8 @@ from typing import Callable, Literal
 import unicodedata
 
 from boss_agent.resume_structure import (
-    EDUCATION_FIELDS, ResumeObservation,
-    extract_resume_observations, split_resume_sources,
+    DEGREE_NAME, EDUCATION_FIELDS, EXPLICIT_FULL_TIME_PATTERN, NON_FULL_TIME_PATTERN,
+    ResumeObservation, extract_resume_observations, split_resume_sources,
 )
 from boss_agent.major_catalog import CATALOG_VERSION, find_major, normalize_major_name
 from boss_agent.task_parser import DEGREES, FIELDS, NUMBER, _number
@@ -91,9 +91,13 @@ def _normalize(field: str, value: str) -> str | int | None:
     if not value:
         return None
     if field == "education_level":
-        return DEGREES.get(value)
+        return DEGREES.get(DEGREE_NAME.get(value, value))
     if field == "education_mode":
-        return {"全日制": "full_time", "非全日制": "part_time"}.get(value)
+        if NON_FULL_TIME_PATTERN.search(value):
+            return "part_time"
+        if EXPLICIT_FULL_TIME_PATTERN.search(value):
+            return "full_time"
+        return None
     if field == "major":
         major = find_major(value)
         return major.name if major else value
@@ -288,7 +292,69 @@ def _hr_duration(rule: Criterion, resume: ResumeEvidence) -> Finding | None:
                    evidence, method=HR_DURATION_POLICY)
 
 
+def _education_year_int(value: str | int | None) -> int | None:
+    if type(value) is int and 1900 <= value <= 2099:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"(?:19|20)\d{2}", value.strip()):
+        return int(value.strip())
+    return None
+
+
+def _evaluate_education_mode(rule: Criterion, resume: ResumeEvidence) -> Finding:
+    # 1. 有显式学习形式（含非全日制关键词包含匹配）时，始终以显式为准，优先于起止年限推断
+    explicit = resume.facts.get("education_mode", [])
+    part_evidence: list[Evidence] = [item.evidence for item in explicit if item.value == "part_time"]
+    full_evidence: list[Evidence] = [item.evidence for item in explicit if item.value == "full_time"]
+    # 仅在未提取到显式 education_mode 时兜底扫描同一教育记录的其他字段原文，避免带入年份字段的冲突标记
+    if not part_evidence and not full_evidence:
+        for field_name in EDUCATION_FIELDS:
+            for item in resume.facts.get(field_name, []):
+                quote = item.evidence.quote
+                if NON_FULL_TIME_PATTERN.search(quote):
+                    part_evidence.append(replace(item.evidence, conflict=False))
+                elif EXPLICIT_FULL_TIME_PATTERN.search(quote):
+                    full_evidence.append(replace(item.evidence, conflict=False))
+    part_evidence = list(dict.fromkeys(part_evidence))
+    full_evidence = list(dict.fromkeys(full_evidence))
+    if (part_evidence and full_evidence) or any(item.evidence.conflict for item in explicit):
+        combined = list(dict.fromkeys([*part_evidence, *full_evidence]))
+        return Finding(rule.field, rule.value, "UNKNOWN", "来源之间存在冲突，需要核实", combined)
+    if part_evidence:
+        matched = _matches(rule, "part_time")
+        return Finding(rule.field, rule.value, "PASS" if matched else "FAIL",
+                       "简历显式标注为非全日制" if not matched else "明确观测值满足条件", part_evidence)
+    if full_evidence:
+        matched = _matches(rule, "full_time")
+        return Finding(rule.field, rule.value, "PASS" if matched else "FAIL",
+                       "明确观测值满足条件" if matched else "明确观测值不满足条件", full_evidence)
+
+    # 2. 无显式标注时，按同一教育记录的学历与就读起止年限默认判定（大专满3年、本科满4年默认全日制）
+    levels = resume.facts.get("education_level", [])
+    starts = resume.facts.get("education_start_year", [])
+    ends = resume.facts.get("graduation_year", [])
+    if not any(item.evidence.conflict for item in (*levels, *starts, *ends)):
+        level_values = {item.value for item in levels if item.value is not None}
+        start_years = {year for item in starts if (year := _education_year_int(item.value)) is not None}
+        end_years = {year for item in ends if (year := _education_year_int(item.value)) is not None}
+        if len(level_values) == 1 and len(start_years) == 1 and len(end_years) == 1:
+            level = next(iter(level_values))
+            span = next(iter(end_years)) - next(iter(start_years))
+            evidence = list(dict.fromkeys(item.evidence for item in (*levels, *starts, *ends)))
+            if level == "associate" and span >= 3:
+                matched = _matches(rule, "full_time")
+                return Finding(rule.field, rule.value, "PASS" if matched else "FAIL",
+                               f"大专学历且就读起止满{span}年，默认判定为全日制", evidence)
+            if level == "bachelor" and span >= 4:
+                matched = _matches(rule, "full_time")
+                return Finding(rule.field, rule.value, "PASS" if matched else "FAIL",
+                               f"本科学历且就读起止满{span}年，默认判定为全日制", evidence)
+
+    return Finding(rule.field, rule.value, "UNKNOWN", "缺少可核实的明确观测值", [])
+
+
 def _deterministic(rule: Criterion, resume: ResumeEvidence) -> Finding:
+    if rule.field == "education_mode":
+        return _evaluate_education_mode(rule, resume)
     if rule.field == "resume_keywords":
         # 关键词匹配需返回真实原文切片作为证据，并对 ASCII 词加词边界避免子串误中
         keywords = [str(item).strip() for item in (rule.value if isinstance(rule.value, list) else [rule.value]) if str(item).strip()]
@@ -602,6 +668,15 @@ def evaluate_condition(
                 groups = "、".join(sorted({str(fact.value) for fact in catalog_facts}))
                 reason = result.reason if result.status == "UNKNOWN" else f"简历专业经本科专业目录归入{groups}"
                 return replace(result, reason=reason, method="major_catalog")
+        if condition.field == "education_mode" and condition.operator == "equals":
+            model_finding = model_findings.get(requirement_key(condition))
+            education_records = {item.record_id for item in resume.observations
+                                 if item.field in EDUCATION_FIELDS and item.record_id}
+            # 单段教育经历且 AI 未给出明确结论时，按显式非全日制或大专3年/本科4年规则兜底
+            if (model_finding is None or model_finding.status == "UNKNOWN") and len(education_records) <= 1:
+                fallback = _evaluate_education_mode(condition, resume)
+                if fallback.status != "UNKNOWN":
+                    return fallback
         return model_findings.get(requirement_key(condition)) or Finding(
             condition.field, condition.value, "UNKNOWN", "未取得可核验的 AI 判定", method="llm")
     return _semantic(condition, resume, judge) if condition.operator == "verify" else _deterministic(condition, resume)
