@@ -233,6 +233,16 @@ async function refreshWorkspace(renderNow=false) {
   const firstLoad=workspace.connection!=="online";
   try {data=await api("/api/workspace");workspace.connection="online";}
   catch(error){workspace.connection="offline";if(typeof updateWorkspaceStatus==="function")updateWorkspaceStatus();throw error;}
+  // 会话 Cookie 过期时后端仅返回精简字段，先提示刷新并阻断后续 diff，避免每轮轮询误触发整页重绘
+  const sessionBanner=$("#session-expired-banner");
+  if(data.session_required){
+    workspace.session_required=true;
+    if(sessionBanner)sessionBanner.hidden=false;
+    if(typeof updateWorkspaceStatus==="function")updateWorkspaceStatus();
+    return;
+  }
+  workspace.session_required=false;
+  if(sessionBanner)sessionBanner.hidden=true;
   const jobsChanged=JSON.stringify(workspace.job_records)!==JSON.stringify(data.job_records);
   const publishedChanged=JSON.stringify(workspace.published_jobs)!==JSON.stringify(data.published_jobs);
   const exampleChanged=workspace.example_request!==data.example_request;
@@ -1735,11 +1745,13 @@ content.addEventListener("submit",async event=>{
     }
   }catch(error){state.message=error.message;render();}
 });
+$("#session-reload-btn")?.addEventListener("click",()=>location.reload());
 refreshWorkspace().catch(()=>{});
 setInterval(async ()=>{
   const wasRunning=running(), active=selectedRun()?.status;
   try {
     await refreshWorkspace();
+    if(workspace.session_required)return;
     const progress=$("[data-greeting-progress]");
     if(progress){
       const run=workspace.runs.find(item=>item.id===progress.dataset.greetingProgress);

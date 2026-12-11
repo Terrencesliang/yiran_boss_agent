@@ -45,8 +45,18 @@
       });
   }
 
+  let lastPage = null;
+
+  function currentPage() {
+    return (typeof state !== "undefined" && state?.page) || document.querySelector("[data-page].active")?.dataset.page || "";
+  }
+
   function enhance() {
-    if (reduce.matches) return;
+    if (reduce.matches || !content.children.length) return;
+    const page = currentPage();
+    // 仅首次渲染或切换页面时播入场动效，避免同页重绘反复闪跳
+    if (page && page === lastPage) return;
+    lastPage = page;
     reveal(content);
     countUp(content);
   }

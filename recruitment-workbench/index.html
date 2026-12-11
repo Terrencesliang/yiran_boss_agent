@@ -7,8 +7,8 @@
 <link rel="icon" href="/vendor/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/vendor/app.css?v=review-detail-v4">
 <script src="/app.js?v=chat-ui-v2" defer></script><script src="/condition-editor.js?v=matrix-weights" defer></script>
-<script src="/operations.js?v=knowledge-faq-v1" defer></script><script src="/task-workflow.js?v=task-console-a9" defer></script>
-<script src="/reviews.js?v=review-detail-v3" defer></script><script src="/motion.js?v=match-percent" defer></script>
+<script src="/operations.js?v=session-guard-v1" defer></script><script src="/task-workflow.js?v=task-console-a9" defer></script>
+<script src="/reviews.js?v=review-detail-v3" defer></script><script src="/motion.js?v=page-transition-v1" defer></script>
 </head>
 <body>
 <svg class="icon-sprite" aria-hidden="true" focusable="false">
@@ -61,6 +61,13 @@
       </div>
     </header>
     <main class="canvas">
+      <div id="session-expired-banner" class="view" role="alert" hidden>
+        <div class="notice danger">
+          <strong>当前登录信息已过期，请刷新界面</strong>
+          <p>刷新后将重新建立本地会话，恢复岗位与运行状态同步。</p>
+          <button type="button" class="button is-primary is-small" id="session-reload-btn">刷新界面</button>
+        </div>
+      </div>
       <div class="view" id="content" aria-live="polite"></div>
     </main>
   </div>
