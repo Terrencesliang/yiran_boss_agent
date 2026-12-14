@@ -177,6 +177,12 @@ def _collect(client: ChromeDebugClient, budget: int, url_contains: str, job_titl
              on_progress=None, on_candidate=None) -> CaptureBatch:
     batch = CaptureBatch()
     consecutive_empty = 0
+    # 每次筛选都先把推荐列表滚回顶部，避免复用浏览器标签时从上次滚动位置继续，
+    # 导致第二次筛选「从筛过的人继续」或重复联系已处理过的候选人。
+    try:
+        client.advance_recommend_viewport(url_contains, to_top=True)
+    except Exception:
+        pass
     while True:
         try:
             if not client.has_recommend_session(url_contains):
