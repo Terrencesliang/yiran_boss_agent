@@ -5,7 +5,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from boss_agent.chrome_debug import ChromeDebugClient, build_capture_recommend_candidates_expression_v2
+from boss_agent.chrome_debug import (
+    ChromeDebugClient,
+    build_advance_recommend_viewport_expression,
+    build_capture_recommend_candidates_expression_v2,
+)
 from boss_agent.recommend_preview import run_recommend_preview
 from boss_agent.task_parser import parse_recruitment_task
 from test_browser_recruitment_preview import detail, write_mock_data
@@ -138,3 +142,54 @@ console.log({expression});
     assert by_id["dom-viewed"].get("viewed") is True
     assert by_id["vue-viewed"].get("viewed") is True
     assert not by_id["unread"].get("viewed")
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="需要 Node 执行模拟 DOM")
+@pytest.mark.parametrize("to_top,initial_top,expected_top", [(False, 100, 659), (True, 1200, 0)])
+def test_advance_recommend_viewport_skips_body_and_scrolls_scrolling_element(to_top, initial_top, expected_top):
+    expression = build_advance_recommend_viewport_expression(to_top=to_top)
+    script = f"""
+const html = {{
+  tagName: 'HTML',
+  scrollTop: {initial_top},
+  clientHeight: 699,
+  scrollHeight: 5449,
+  contains: () => true
+}};
+// 模拟 Chrome 标准模式下 body 即使 overflowY=scroll，scrollTop 也恒为 0 且赋值无效
+const body = {{
+  tagName: 'BODY',
+  innerText: '',
+  clientHeight: 699,
+  scrollHeight: 5449,
+  parentElement: html,
+  get scrollTop() {{ return 0; }},
+  set scrollTop(_v) {{}}
+}};
+const wrap = {{
+  tagName: 'DIV',
+  clientHeight: 5449,
+  scrollHeight: 5449,
+  parentElement: body
+}};
+const card = {{
+  parentElement: wrap,
+  getClientRects: () => [{{width: 100, height: 100}}]
+}};
+globalThis.document = {{
+  body,
+  documentElement: html,
+  scrollingElement: html,
+  defaultView: {{
+    getComputedStyle: el => ({{overflowY: el === body ? 'scroll' : 'visible'}})
+  }},
+  querySelector: () => null,
+  querySelectorAll: () => [card]
+}};
+const out = JSON.parse({expression});
+console.log(JSON.stringify({{out, htmlScrollTop: html.scrollTop}}));
+"""
+    result = subprocess.run(["node"], input=script, encoding="utf-8", capture_output=True, check=True)
+    payload = json.loads(result.stdout)
+    assert payload["out"] == {"advanced": True, "reason": ""}
+    assert payload["htmlScrollTop"] == expected_top

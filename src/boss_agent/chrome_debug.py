@@ -7891,13 +7891,17 @@ def build_advance_recommend_viewport_expression(*, to_top: bool = False) -> str:
   const card = [...doc.querySelectorAll('li.card-item[data-geekid], li.card-item[data-geek-id], .candidate-card-wrap[data-geekid], .candidate-card-wrap[data-geek-id], .card-inner[data-geekid], .card-inner[data-geek-id]')]
     .find(el => el.getClientRects().length);
   let scroller = card?.parentElement;
-  while (scroller && !(
+  // 标准模式下 body 的 scrollTop 赋值无效，向上遍历时跳过 body/html，交由 doc.scrollingElement 统一处理
+  while (scroller && scroller !== doc.body && scroller !== doc.documentElement && !(
     /auto|scroll/.test(doc.defaultView.getComputedStyle(scroller).overflowY)
     && scroller.scrollHeight > scroller.clientHeight
   )) scroller = scroller.parentElement;
-  if (!scroller && card && doc.scrollingElement?.contains(card)
+  if ((!scroller || scroller === doc.body || scroller === doc.documentElement)
+      && card && doc.scrollingElement?.contains(card)
       && doc.scrollingElement.scrollHeight > doc.scrollingElement.clientHeight) {
     scroller = doc.scrollingElement;
+  } else if (scroller === doc.body || scroller === doc.documentElement) {
+    scroller = null;
   }
   if (!scroller) return JSON.stringify({advanced: false, reason: 'scroll_container_unverified'});
   const before = scroller.scrollTop;
