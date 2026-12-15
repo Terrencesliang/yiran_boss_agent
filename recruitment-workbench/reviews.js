@@ -134,10 +134,23 @@ function selectedReviewRows() {
 }
 const conditionNames={education_mode:"是否全日制",hr_experience_months:"人力资源工作时长",
   major_group:"专业",OR:"任选一项的条件",AND:"组合条件"};
+const captureDetailHints={
+  card_out_of_viewport:"卡片未滚入可视区，未完成简历采集",
+  card_occluded:"卡片被页面浮层遮挡，未完成简历采集",
+  card_click_point_overlaps_action:"卡片点击区与操作按钮重叠，未完成简历采集",
+  not_found:"列表卡片已变化或未找到，未完成简历采集",
+  candidate_card_changed:"滚动后卡片身份变化，未完成简历采集",
+  detail_open_timeout:"点击卡片后简历弹窗超时未打开",
+  detail_identity_unverified:"简历弹窗身份核验未通过",
+  detail_loading:"简历详情加载超时",
+  binding_failed:"简历弹窗防串人绑定失败",
+};
 function screeningReasons(row) {
   if(row.official_status==="CAPTURE_FAILED") {
-    return [row.capture_reason==="candidate_id_required"?
-      "未能确认候选人身份，未完成简历采集":"未能完成简历采集"];
+    if(row.capture_reason==="candidate_id_required") return ["未能确认候选人身份，未完成简历采集"];
+    if(row.capture_detail_reason && captureDetailHints[row.capture_detail_reason])
+      return [captureDetailHints[row.capture_detail_reason]];
+    return ["未能完成简历采集"];
   }
   const reasons=[];
   if(row.official_status==="UNKNOWN" && row.review_reason==="capture_incomplete")
@@ -736,7 +749,7 @@ function renderReviewDetail() {
     '<h4>筛选条件</h4>'+reviewCriteria(row.official_criteria,evidence)+
     (row.preference_criteria?.length?'<h4>加分项</h4>'+reviewCriteria(row.preference_criteria,evidence):'')+
     (row.shadow?'<h4>辅助分析 '+pill(row.shadow.status)+'</h4>'+reviewCriteria(row.shadow.criteria || [],evidence):'')+
-    (row.capture_reason?'<p>'+escape(row.capture_reason)+'</p>':'')+
+    (row.capture_reason?'<p>'+escape(row.capture_reason+(row.capture_detail_reason?' ('+row.capture_detail_reason+')':''))+'</p>':'')+
     '<details><summary>运行记录与工作时长计算</summary><p>'+escape(row.candidate_id)+'</p><pre class="response">'+
     escape(JSON.stringify({任务:task,人力资源工作时长:raw.hr_timeline},null,2))+'</pre></details></details></div>';
 }

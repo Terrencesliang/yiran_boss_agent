@@ -4779,6 +4779,8 @@ class ChromeDebugClient:
             "method": "card_human_mouse_click",
             "clickedPoint": clicked_point,
         }
+        if not payload["opened"]:
+            payload["reason"] = "detail_open_timeout"
         # 严格身份模式下，弹窗打开后建立卡片与详情容器的防串人事务绑定。
         # wasm 简历弹窗（lib-standard-resume）渲染较慢，detailRoots 可能尚未就绪，
         # 因此绑定失败时轮询重试，避免因时序问题导致后续身份核验误判为串人。
@@ -4800,6 +4802,8 @@ class ChromeDebugClient:
             payload["bindingToken"] = bound.get("bindingToken", "")
             if bound.get("bound") and bound.get("bindingToken") == binding_token:
                 self._recommend_binding_token = binding_token
+            else:
+                payload["bindingReason"] = str(bound.get("reason") or "binding_failed")
         return payload
 
     def capture_candidate_resume(
@@ -7589,6 +7593,35 @@ def _recommend_card_identity_javascript() -> str:
 """.strip()
 
 
+def _recommend_main_card_filter_javascript() -> str:
+    """统一过滤推荐页中的非候选人卡片（热搜牛人引导、曝光升级广告、为你推荐相似牛人）。"""
+    return r"""
+  const nonCandidateCardSelectors = ['.anonymous-geek-guide-card', '.quick-top-item'];
+  const isNonCandidateCard = (el, item) => nonCandidateCardSelectors.some((sel) => {
+    const cls = sel.slice(1);
+    return Boolean(el.classList?.contains(cls) || el.closest?.(sel) || (item || el).querySelector?.(sel));
+  });
+  const isSimilarRecommendItem = (el) => {
+    const item = el?.matches?.('li.card-item') ? el : el?.closest?.('li.card-item');
+    if (!item) return false;
+    const titleText = text(item.querySelector?.('div.title, .title'));
+    const raw = text(item);
+    const hasSimilarTitle = (titleText.includes('\u4e3a\u4f60\u63a8\u8350') && titleText.includes('\u76f8\u4f3c'))
+      || (raw.includes('\u4e3a\u4f60\u63a8\u8350') && raw.includes('\u76f8\u4f3c'));
+    return hasSimilarTitle && (item.querySelectorAll?.('div.geek-card, .geek-card') || []).length > 0;
+  };
+  const isMainCandidateCard = (el) => {
+    const raw = text(el);
+    if (raw.length <= 20) return false;
+    const item = el?.matches?.('li.card-item') ? el : el?.closest?.('li.card-item');
+    if (isNonCandidateCard(el, item)) return false;
+    if (isSimilarRecommendItem(el)) return false;
+    const titleText = text((item || el).querySelector?.('div.title, .title'));
+    return !(titleText.includes('\u4e3a\u4f60\u63a8\u8350') && titleText.includes('\u76f8\u4f3c'));
+  };
+""".strip()
+
+
 def _recommend_detail_binding_javascript() -> str:
     return r"""
   const detailVisible = el => Boolean(el?.getClientRects().length
@@ -7673,32 +7706,28 @@ def build_capture_recommend_candidates_expression_v2(max_count: int, *, minimize
       viewed: cardViewed(el)
     }};
   }};
-  const isMainCandidateCard = (el) => {{
-    const raw = text(el);
-    if (raw.length <= 20) return false;
-    const item = el?.matches?.('li.card-item') ? el : el?.closest?.('li.card-item');
-    const guide = '.anonymous-geek-guide-card';
-    if (el.classList?.contains('anonymous-geek-guide-card') || el.closest?.(guide)
-        || (item || el).querySelector?.(guide)) return false;
-    const titleText = text((item || el).querySelector?.('div.title, .title'));
-    const itemText = text(item || el);
-    const hasSimilarRecommendTitle = (titleText.includes('\u4e3a\u4f60\u63a8\u8350') && titleText.includes('\u76f8\u4f3c'))
-      || (itemText.includes('\u4e3a\u4f60\u63a8\u8350') && itemText.includes('\u76f8\u4f3c'));
-    const isSimilarRecommendItem = Boolean(
-      item && hasSimilarRecommendTitle && item.querySelectorAll('div.geek-card, .geek-card').length > 0
-    );
-    return !isSimilarRecommendItem;
-  }};
+  {_recommend_main_card_filter_javascript()}
   const primaryCards = Array.from(doc.querySelectorAll('li.card-item')).filter((el) => isVisible(el) && isMainCandidateCard(el));
   const cards = (primaryCards.length ? primaryCards : Array.from(doc.querySelectorAll('[data-geekid], [data-geek-id], .geek-card, .recommend-card, .candidate-card')))
     .filter((el) => isVisible(el) && isMainCandidateCard(el))
     .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
   const seen = new Set();
   const candidates = [];
+  let skippedWithoutIdentity = 0;
   cards.forEach((card) => {{
     const item = parseCard(card, candidates.length);
+    if (minimized) {{
+      if (!item.candidateId) {{
+        skippedWithoutIdentity += 1;
+        return;
+      }}
+      if (seen.has(item.candidateId)) return;
+      seen.add(item.candidateId);
+      candidates.push(item);
+      return;
+    }}
     const key = item.candidateId + ':' + item.candidateName + ':' + (item.detailTextPreview || '').slice(0, 60);
-    if ((!seen.has(key) || minimized) && (item.candidateName || minimized)) {{
+    if (!seen.has(key) && item.candidateName) {{
       seen.add(key);
       candidates.push(item);
     }}
@@ -7708,7 +7737,9 @@ def build_capture_recommend_candidates_expression_v2(max_count: int, *, minimize
     url: location.href,
     frameUrl: frame?.src || '',
     count: candidates.slice(0, {max_count}).length,
-    candidates: candidates.slice(0, {max_count})
+    candidates: candidates.slice(0, {max_count}),
+    skippedWithoutIdentity,
+    identityUnavailable: minimized && cards.length > 0 && candidates.length === 0
   }});
 }})()
 """.strip()
@@ -7909,26 +7940,7 @@ def build_locate_recommend_candidate_expression(
       && style.display !== 'none'
       && style.visibility !== 'hidden';
   }};
-  const isSimilarRecommendItem = (el) => {{
-    const item = el?.matches?.('li.card-item') ? el : el?.closest?.('li.card-item');
-    if (!item) return false;
-    const titleText = text(item.querySelector('div.title, .title'));
-    const raw = text(item);
-    const hasSimilarTitle = (titleText.includes('\u4e3a\u4f60\u63a8\u8350') && titleText.includes('\u76f8\u4f3c'))
-      || (raw.includes('\u4e3a\u4f60\u63a8\u8350') && raw.includes('\u76f8\u4f3c'));
-    return hasSimilarTitle && item.querySelectorAll('div.geek-card, .geek-card').length > 0;
-  }};
-  const isInSimilarRecommendItem = (el) => {{
-    const item = el?.closest?.('li.card-item');
-    return Boolean(item && isSimilarRecommendItem(item));
-  }};
-  const isMainCandidateCard = (el) => {{
-    const raw = text(el);
-    if (raw.length <= 20) return false;
-    if (isSimilarRecommendItem(el) || isInSimilarRecommendItem(el)) return false;
-    const titleText = text(el.querySelector?.('div.title, .title'));
-    return !(titleText.includes('\u4e3a\u4f60\u63a8\u8350') && titleText.includes('\u76f8\u4f3c'));
-  }};
+  {_recommend_main_card_filter_javascript()}
   const primaryCards = Array.from(doc.querySelectorAll('li.card-item'))
     .filter((el) => isVisible(el) && isMainCandidateCard(el));
   const cards = (primaryCards.length ? primaryCards : Array.from(doc.querySelectorAll('[data-geekid], [data-geek-id], .geek-card, .recommend-card, .candidate-card')))
@@ -7956,7 +7968,21 @@ def build_locate_recommend_candidate_expression(
     && (!viewWidth || r.right <= viewWidth - 4);
   if (!inViewport(target.getBoundingClientRect()) && typeof target.scrollIntoView === 'function') {{
     target.scrollIntoView({{ behavior: 'smooth', block: 'center', inline: 'nearest' }});
-    await sleep(280);
+    // 轮询等待平滑滚动停止且目标进入视口，避免固定 280ms 过早判越界或遮挡
+    let prevTop = null;
+    let stableTicks = 0;
+    for (let tick = 0; tick < 12; tick += 1) {{
+      await sleep(100);
+      const rect = target.getBoundingClientRect();
+      const curTop = Math.round(rect.top);
+      if (prevTop !== null && Math.abs(curTop - prevTop) <= 1 && inViewport(rect)) {{
+        stableTicks += 1;
+        if (stableTicks >= 2) break;
+      }} else {{
+        stableTicks = 0;
+      }}
+      prevTop = curTop;
+    }}
   }}
   const actualId = cardIdentity(target) || (!strict && target.getAttribute('data-id')) || '';
   if (strict && (!target.isConnected || actualId !== {escaped_candidate_id})) {{
@@ -8869,16 +8895,7 @@ def build_click_recommend_card_greet_expression(
     const style = el.ownerDocument.defaultView.getComputedStyle(el);
     return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
   }};
-  const isSimilarRecommendItem = (el) => {{
-    const item = el?.matches?.('li.card-item') ? el : el?.closest?.('li.card-item');
-    if (!item) return false;
-    const titleText = text(item.querySelector('div.title, .title'));
-    const raw = text(item);
-    const hasSimilarTitle = (titleText.includes('\u4e3a\u4f60\u63a8\u8350') && titleText.includes('\u76f8\u4f3c'))
-      || (raw.includes('\u4e3a\u4f60\u63a8\u8350') && raw.includes('\u76f8\u4f3c'));
-    return hasSimilarTitle && item.querySelectorAll('div.geek-card, .geek-card').length > 0;
-  }};
-  const isMainCandidateCard = (el) => text(el).length > 20 && !isSimilarRecommendItem(el);
+  {_recommend_main_card_filter_javascript()}
   const primaryCards = Array.from(doc.querySelectorAll('li.card-item')).filter((el) => isVisible(el) && isMainCandidateCard(el));
   const cards = (primaryCards.length
     ? primaryCards
@@ -8952,16 +8969,7 @@ def build_click_recommend_card_greet_expression(
     const style = el.ownerDocument.defaultView.getComputedStyle(el);
     return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
   }};
-  const isSimilarRecommendItem = (el) => {{
-    const item = el?.matches?.('li.card-item') ? el : el?.closest?.('li.card-item');
-    if (!item) return false;
-    const titleText = text(item.querySelector('div.title, .title'));
-    const raw = text(item);
-    const hasSimilarTitle = (titleText.includes('\u4e3a\u4f60\u63a8\u8350') && titleText.includes('\u76f8\u4f3c'))
-      || (raw.includes('\u4e3a\u4f60\u63a8\u8350') && raw.includes('\u76f8\u4f3c'));
-    return hasSimilarTitle && item.querySelectorAll('div.geek-card, .geek-card').length > 0;
-  }};
-  const isMainCandidateCard = (el) => text(el).length > 20 && !isSimilarRecommendItem(el);
+  {_recommend_main_card_filter_javascript()}
   const primaryCards = Array.from(doc.querySelectorAll('li.card-item')).filter((el) => isVisible(el) && isMainCandidateCard(el));
   const cards = (primaryCards.length
     ? primaryCards

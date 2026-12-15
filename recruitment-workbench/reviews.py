@@ -227,6 +227,7 @@ class ReviewStore:
                            shadow=alternative or None, different=diff,
                            compatibility_different=bool(alternative and alternative["compatibility_status"] != status),
                            candidate_evidence=raw, evidence=refs, capture_reason=row.get("reason"),
+                           capture_detail_reason=row.get("detail_reason"),
                            review_reason=row.get("review_reason"),
                            hr_review_hint=hr_review_hint(raw),
                            reason_codes=reason_codes,

@@ -7,6 +7,7 @@ from uuid import uuid4
 import json
 import os
 import random
+import re
 import time
 
 from boss_agent.candidate_adapter import adapt_recommend_candidate, stable_candidate_id
@@ -108,6 +109,7 @@ class CaptureBatch:
     previous_fingerprints: dict[str, str] = field(default_factory=dict)
     duplicates: int = 0
     skipped_viewed: int = 0
+    consecutive_failures: int = 0
     scrolls: int = 0
     stop_reason: str | None = None
 
@@ -116,15 +118,47 @@ class CaptureBatch:
         return len(self.observed) + len(self.failed)
 
 
+def _record_capture_failure(
+    client: ChromeDebugClient,
+    batch: CaptureBatch,
+    failed_row: dict,
+    url_contains: str,
+    max_consecutive_failures: int,
+) -> None:
+    batch.failed.append(failed_row)
+    batch.consecutive_failures += 1
+    # 连续失败达到阈值时立即复查风控与登录态，避免单屏内继续刷出批量失败
+    if max_consecutive_failures > 0 and batch.consecutive_failures >= max_consecutive_failures:
+        if client.has_recommend_challenge(url_contains):
+            batch.stop_reason = "page_challenge_detected"
+        elif not client.has_recommend_session(url_contains):
+            batch.stop_reason = "session_expired"
+        else:
+            batch.stop_reason = "consecutive_capture_failures"
+
+
 def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget: int,
-                          url_contains: str, job_id: str | None, delay: float, on_progress=None, on_candidate=None) -> None:
+                          url_contains: str, job_id: str | None, delay: float, on_progress=None, on_candidate=None,
+                          max_consecutive_failures: int = 3) -> None:
     payload = client.capture_recommend_candidates(max_count=max(budget * 3, 60), url_contains=url_contains)
+    # 整屏存在候选人区卡片却完全提取不到 data-geekid，说明页面可能改版或异常，提前中止而非静默漏人
+    if payload.get("identityUnavailable") is True:
+        batch.stop_reason = "recommend_card_identity_unavailable"
+        return
     for card in payload.get("candidates", []):
         if batch.checked >= budget:
             break
         candidate_id = stable_candidate_id(card)
         if candidate_id is None:
-            batch.failed.append({"candidate_id": None, "capture_status": "failed", "reason": "candidate_id_required"})
+            _record_capture_failure(
+                client,
+                batch,
+                {"candidate_id": None, "capture_status": "failed", "reason": "candidate_id_required"},
+                url_contains,
+                max_consecutive_failures,
+            )
+            if batch.stop_reason:
+                break
             continue
         if candidate_id in batch.encountered:
             batch.duplicates += 1
@@ -135,6 +169,7 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
             batch.skipped_viewed += 1
             continue
         batch.seen.add(candidate_id)
+        detail_reason: str | None = None
         try:
             if not _detail_closed(client, url_contains):
                 batch.failed.append({"candidate_id": candidate_id, "capture_status": "failed", "reason": "prior_detail_not_closed"})
@@ -143,8 +178,15 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
             opened = client.open_recommend_candidate(candidate_id, url_contains=url_contains, strict_identity=True)
             if opened.get("opened") is not True or opened.get("candidateId") != candidate_id:
                 detail = {}
+                raw_reason = opened.get("reason") if opened.get("opened") is not True else "opened_candidate_id_mismatch"
+                if isinstance(raw_reason, str) and re.fullmatch(r"[a-z0-9_]{1,64}", raw_reason):
+                    detail_reason = raw_reason
             else:
                 detail = client.capture_candidate_resume(url_contains, expected_candidate_id=candidate_id)
+                if detail.get("captureStatus") != "ready":
+                    raw_reason = detail.get("captureReason") or detail.get("captureStatus") or opened.get("bindingReason")
+                    if isinstance(raw_reason, str) and re.fullmatch(r"[a-z0-9_]{1,64}", raw_reason):
+                        detail_reason = raw_reason
             standard = adapt_recommend_candidate(card, opened, detail, job_id=job_id)
             fingerprints = {
                 key: sha256(text.strip().encode()).hexdigest()
@@ -156,6 +198,7 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
             if stale:
                 raise ValueError("repeated_detail_content_identity_unverified")
             batch.observed.append(standard.to_ranking_input())
+            batch.consecutive_failures = 0
         except ValueError as exc:
             # Adapter errors are short identifiers; transport details never enter a report.
             reason = str(exc)
@@ -165,9 +208,15 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
                 "detail_missing", "detail_changed_during_ocr",
             }:
                 reason = "candidate_capture_error"
-            batch.failed.append({"candidate_id": candidate_id, "capture_status": "failed", "reason": reason})
+            failed_row = {"candidate_id": candidate_id, "capture_status": "failed", "reason": reason}
+            if detail_reason:
+                failed_row["detail_reason"] = detail_reason
+            _record_capture_failure(client, batch, failed_row, url_contains, max_consecutive_failures)
         except Exception:
-            batch.failed.append({"candidate_id": candidate_id, "capture_status": "failed", "reason": "candidate_capture_error"})
+            failed_row = {"candidate_id": candidate_id, "capture_status": "failed", "reason": "candidate_capture_error"}
+            if detail_reason:
+                failed_row["detail_reason"] = detail_reason
+            _record_capture_failure(client, batch, failed_row, url_contains, max_consecutive_failures)
         else:
             if on_candidate is not None:
                 on_candidate(batch, batch.observed[-1])

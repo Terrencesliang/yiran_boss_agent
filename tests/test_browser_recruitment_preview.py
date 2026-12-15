@@ -300,3 +300,158 @@ def test_detected_prior_page_filters_stop_collection(tmp_path, monkeypatch):
     result = run_recommend_preview(client, parse_recruitment_task("岗位：设计师，本科"))
     assert result["stop_reason"] == "existing_page_filters_require_reset"
     assert result["summary"]["checked"] == 0
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="需要 Node 执行模拟 DOM")
+def test_candidate_capture_filters_quick_top_and_unknown_cards_without_identity():
+    expression = build_capture_recommend_candidates_expression_v2(10, minimize=True)
+    script = """
+const style = {getComputedStyle: () => ({display:'block', visibility:'visible'}),
+  innerHeight:800, innerWidth:1200};
+globalThis.window = style;
+globalThis.location = {href:'https://www.zhipin.com/web/chat/recommend'};
+const makeCard = (id, cls='') => ({
+  innerText:'候选人\\n本科，电商运营经验丰富，熟悉天猫平台推广与店铺增长',
+  classList:{contains:name => name === cls},
+  getAttribute:key => key === 'data-geekid' ? id : null,
+  getBoundingClientRect:() => ({width:100,height:100,top:0,bottom:100,left:0,right:100}),
+  matches:() => true,
+  closest:() => null,
+  querySelector:selector => selector === '.' + cls ? {} :
+    selector.includes('.name') ? {innerText:'候选人'} : null,
+  querySelectorAll:() => []
+});
+globalThis.document = {defaultView:style, documentElement:{}, querySelector:() => null,
+  querySelectorAll:() => [
+    makeCard('real-1'),
+    makeCard(null, 'quick-top-item'),
+    makeCard(null, 'anonymous-geek-guide-card'),
+    makeCard(null, 'future-ad-card'),
+    makeCard('real-2')
+  ]};
+""" + f"console.log({expression});"
+    result = subprocess.run(["node"], input=script, encoding="utf-8", capture_output=True, check=True)
+    data = json.loads(result.stdout)
+    assert [item["candidateId"] for item in data["candidates"]] == ["real-1", "real-2"]
+    assert data["skippedWithoutIdentity"] == 1
+    assert data["identityUnavailable"] is False
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="需要 Node 执行模拟 DOM")
+def test_candidate_capture_flags_identity_unavailable_when_all_cards_lack_geekid():
+    expression = build_capture_recommend_candidates_expression_v2(10, minimize=True)
+    script = """
+const style = {getComputedStyle: () => ({display:'block', visibility:'visible'}),
+  innerHeight:800, innerWidth:1200};
+globalThis.window = style;
+globalThis.location = {href:'https://www.zhipin.com/web/chat/recommend'};
+const makeCard = () => ({
+  innerText:'候选人\\n本科，电商运营经验丰富，熟悉天猫平台推广与店铺增长',
+  classList:{contains:() => false},
+  getAttribute:() => null,
+  getBoundingClientRect:() => ({width:100,height:100,top:0,bottom:100,left:0,right:100}),
+  matches:() => true,
+  closest:() => null,
+  querySelector:selector => selector.includes('.name') ? {innerText:'候选人'} : null,
+  querySelectorAll:() => []
+});
+globalThis.document = {defaultView:style, documentElement:{}, querySelector:() => null,
+  querySelectorAll:() => [makeCard(), makeCard()]};
+""" + f"console.log({expression});"
+    result = subprocess.run(["node"], input=script, encoding="utf-8", capture_output=True, check=True)
+    data = json.loads(result.stdout)
+    assert data["candidates"] == []
+    assert data["skippedWithoutIdentity"] == 2
+    assert data["identityUnavailable"] is True
+
+
+def test_identity_unavailable_stops_preview_without_silent_skip(tmp_path, monkeypatch):
+    client = ChromeDebugClient("http://127.0.0.1:9222", tmp_path)
+    monkeypatch.setattr(client, "capture_recommend_candidates", lambda **_: {
+        "candidates": [], "count": 0, "skippedWithoutIdentity": 3, "identityUnavailable": True,
+    })
+    result = run_recommend_preview(client, parse_recruitment_task("岗位：设计师，本科"))
+    assert result["stop_reason"] == "recommend_card_identity_unavailable"
+    assert result["summary"]["checked"] == 0
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="需要 Node 执行模拟 DOM")
+def test_locate_recommend_candidate_waits_for_smooth_scroll_to_settle():
+    from boss_agent.chrome_debug import build_locate_recommend_candidate_expression
+    expression = build_locate_recommend_candidate_expression(json.dumps("geek-slow"), strict_identity=True)
+    script = """
+const style = {getComputedStyle: () => ({display:'block', visibility:'visible'}),
+  innerHeight:800, innerWidth:1200};
+globalThis.window = style;
+let top = 1200;
+const card = {
+  isConnected: true,
+  innerText: '候选人\\n本科，电商运营经验丰富，熟悉天猫平台推广与店铺增长',
+  classList: {contains: () => false},
+  getAttribute: key => key === 'data-geekid' ? 'geek-slow' : null,
+  getBoundingClientRect: () => ({width:600, height:160, top, bottom:top + 160, left:40, right:640}),
+  matches: sel => sel === 'li.card-item',
+  closest: () => null,
+  contains: () => true,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  scrollIntoView: () => {
+    setTimeout(() => { top = 700; }, 120);
+    setTimeout(() => { top = 320; }, 380);
+  }
+};
+globalThis.document = {
+  defaultView: style,
+  documentElement: {clientHeight: 800, clientWidth: 1200},
+  querySelector: () => null,
+  querySelectorAll: sel => sel.includes('li.card-item') ? [card] : [],
+  elementFromPoint: () => card
+};
+""" + f"Promise.resolve({expression}).then(res => console.log(res));"
+    result = subprocess.run(["node"], input=script, encoding="utf-8", capture_output=True, check=True)
+    data = json.loads(result.stdout)
+    assert data["located"] is True
+    assert data["candidateId"] == "geek-slow"
+
+
+def test_capture_failed_preserves_open_detail_reason(tmp_path, monkeypatch):
+    client = ChromeDebugClient("http://127.0.0.1:9222", tmp_path)
+    monkeypatch.setattr(client, "capture_recommend_candidates", lambda **_: {
+        "candidates": [{"candidateId": "geek-occluded", "candidateName": "测试"}],
+        "count": 1,
+    })
+    monkeypatch.setattr(client, "open_recommend_candidate", lambda *_, **__: {
+        "opened": False, "located": False, "reason": "card_occluded",
+    })
+    result = run_recommend_preview(client, parse_recruitment_task("岗位：设计师，本科"), default_max_checks=1)
+    assert result["capture_failed_candidates"][0]["reason"] == "card_open_failed_or_identity_mismatch"
+    assert result["capture_failed_candidates"][0]["detail_reason"] == "card_occluded"
+
+
+def test_consecutive_capture_failures_trip_circuit_breaker(tmp_path, monkeypatch):
+    client = ChromeDebugClient("http://127.0.0.1:9222", tmp_path)
+    cards = [{"candidateId": f"geek-{i}", "candidateName": f"候选人{i}"} for i in range(1, 7)]
+    monkeypatch.setattr(client, "capture_recommend_candidates", lambda **_: {"candidates": cards, "count": len(cards)})
+    monkeypatch.setattr(client, "open_recommend_candidate", lambda *_, **__: {
+        "opened": False, "located": False, "reason": "detail_open_timeout",
+    })
+    result = run_recommend_preview(client, parse_recruitment_task("岗位：设计师，本科"), default_max_checks=6)
+    assert result["stop_reason"] == "consecutive_capture_failures"
+    assert result["summary"]["checked"] == 3
+    assert result["summary"]["capture_failed"] == 3
+
+
+def test_consecutive_capture_failures_detect_mid_page_challenge(tmp_path, monkeypatch):
+    client = ChromeDebugClient("http://127.0.0.1:9222", tmp_path)
+    cards = [{"candidateId": f"geek-{i}", "candidateName": f"候选人{i}"} for i in range(1, 6)]
+    monkeypatch.setattr(client, "capture_recommend_candidates", lambda **_: {"candidates": cards, "count": len(cards)})
+    attempts = {"count": 0}
+    def fail_open(*_, **__):
+        attempts["count"] += 1
+        return {"opened": False, "located": False, "reason": "detail_open_timeout"}
+    monkeypatch.setattr(client, "open_recommend_candidate", fail_open)
+    # 模拟进入单屏后第 3 次打开失败时页面弹出风控验证
+    monkeypatch.setattr(client, "has_recommend_challenge", lambda *_: attempts["count"] >= 3)
+    result = run_recommend_preview(client, parse_recruitment_task("岗位：设计师，本科"), default_max_checks=5)
+    assert result["stop_reason"] == "page_challenge_detected"
+    assert result["summary"]["checked"] == 3
