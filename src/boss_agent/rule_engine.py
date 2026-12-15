@@ -300,15 +300,18 @@ def _education_year_int(value: str | int | None) -> int | None:
     return None
 
 
-def _evaluate_education_mode(rule: Criterion, resume: ResumeEvidence) -> Finding:
+def _evaluate_single_education_mode(
+    rule: Criterion,
+    facts_by_field: dict[str, list[Fact]],
+) -> Finding:
     # 1. 有显式学习形式（含非全日制关键词包含匹配）时，始终以显式为准，优先于起止年限推断
-    explicit = resume.facts.get("education_mode", [])
+    explicit = facts_by_field.get("education_mode", [])
     part_evidence: list[Evidence] = [item.evidence for item in explicit if item.value == "part_time"]
     full_evidence: list[Evidence] = [item.evidence for item in explicit if item.value == "full_time"]
     # 仅在未提取到显式 education_mode 时兜底扫描同一教育记录的其他字段原文，避免带入年份字段的冲突标记
     if not part_evidence and not full_evidence:
         for field_name in EDUCATION_FIELDS:
-            for item in resume.facts.get(field_name, []):
+            for item in facts_by_field.get(field_name, []):
                 quote = item.evidence.quote
                 if NON_FULL_TIME_PATTERN.search(quote):
                     part_evidence.append(replace(item.evidence, conflict=False))
@@ -329,9 +332,9 @@ def _evaluate_education_mode(rule: Criterion, resume: ResumeEvidence) -> Finding
                        "明确观测值满足条件" if matched else "明确观测值不满足条件", full_evidence)
 
     # 2. 无显式标注时，按同一教育记录的学历与就读起止年限默认判定（大专满3年、本科满4年默认全日制）
-    levels = resume.facts.get("education_level", [])
-    starts = resume.facts.get("education_start_year", [])
-    ends = resume.facts.get("graduation_year", [])
+    levels = facts_by_field.get("education_level", [])
+    starts = facts_by_field.get("education_start_year", [])
+    ends = facts_by_field.get("graduation_year", [])
     if not any(item.evidence.conflict for item in (*levels, *starts, *ends)):
         level_values = {item.value for item in levels if item.value is not None}
         start_years = {year for item in starts if (year := _education_year_int(item.value)) is not None}
@@ -350,6 +353,49 @@ def _evaluate_education_mode(rule: Criterion, resume: ResumeEvidence) -> Finding
                                f"本科学历且就读起止满{span}年，默认判定为全日制", evidence)
 
     return Finding(rule.field, rule.value, "UNKNOWN", "缺少可核实的明确观测值", [])
+
+
+def _group_education_record_ids(resume: ResumeEvidence) -> list[set[str]]:
+    records_by_source: dict[str, dict[str, str | None]] = {}
+    for name in EDUCATION_FIELDS:
+        for fact in resume.facts.get(name, []):
+            if fact.evidence.record_id:
+                records_by_source.setdefault(fact.evidence.source, {})[fact.evidence.record_id] = fact.evidence.record_school
+    schools = {school for records in records_by_source.values() for school in records.values() if school}
+    if len(schools) <= 1 and not any(len(records) > 1 for records in records_by_source.values()):
+        return []
+    record_groups: dict[str, set[str]] = {}
+    for records in records_by_source.values():
+        for record_id, school in records.items():
+            key = school if school and all(list(group.values()).count(school) <= 1
+                                           for group in records_by_source.values()) else record_id
+            record_groups.setdefault(key, set()).add(record_id)
+    return [record_groups[key] for key in sorted(record_groups)]
+
+
+def _evaluate_education_mode(rule: Criterion, resume: ResumeEvidence) -> Finding:
+    groups = _group_education_record_ids(resume)
+    if len(groups) <= 1:
+        return _evaluate_single_education_mode(rule, resume.facts)
+
+    # 多段教育经历逐段判定，避免不同学历段的非全日制标注与年份跨度互相覆盖
+    segment_findings = [
+        _evaluate_single_education_mode(
+            rule,
+            {name: [fact for fact in resume.facts.get(name, []) if fact.evidence.record_id in group_ids]
+             for name in EDUCATION_FIELDS},
+        )
+        for group_ids in groups
+    ]
+    for finding in segment_findings:
+        if finding.status == "PASS":
+            return finding
+    unknowns = [finding for finding in segment_findings if finding.status == "UNKNOWN"]
+    if unknowns:
+        evidence = list(dict.fromkeys(ev for finding in segment_findings for ev in finding.evidence))
+        return Finding(rule.field, rule.value, "UNKNOWN", unknowns[0].reason, evidence)
+    evidence = list(dict.fromkeys(ev for finding in segment_findings for ev in finding.evidence))
+    return Finding(rule.field, rule.value, "FAIL", segment_findings[0].reason, evidence)
 
 
 def _deterministic(rule: Criterion, resume: ResumeEvidence) -> Finding:
@@ -670,10 +716,8 @@ def evaluate_condition(
                 return replace(result, reason=reason, method="major_catalog")
         if condition.field == "education_mode" and condition.operator == "equals":
             model_finding = model_findings.get(requirement_key(condition))
-            education_records = {item.record_id for item in resume.observations
-                                 if item.field in EDUCATION_FIELDS and item.record_id}
-            # 单段教育经历且 AI 未给出明确结论时，按显式非全日制或大专3年/本科4年规则兜底
-            if (model_finding is None or model_finding.status == "UNKNOWN") and len(education_records) <= 1:
+            # AI 未给出明确结论时，按各段教育经历的显式标注或大专3年/本科4年学制规则兜底
+            if model_finding is None or model_finding.status == "UNKNOWN":
                 fallback = _evaluate_education_mode(condition, resume)
                 if fallback.status != "UNKNOWN":
                     return fallback

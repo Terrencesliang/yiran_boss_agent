@@ -130,7 +130,7 @@ def _finding(condition, path, status, *codes, ids=(), observed=None, children=()
                 requires_review=status in {"UNKNOWN", "CONFLICT"})
 
 
-def _shadow_education_mode(rule, path, context, facts):
+def _shadow_single_education_mode(rule, path, context, facts):
     # 1. 优先核验同一教育记录的显式学习形式与包含式非全日制关键词
     explicit_facts = [fact for fact in facts if fact["field"] == "education_mode"]
     part_ids, full_ids, part_obs, full_obs = [], [], [], []
@@ -210,6 +210,28 @@ def _shadow_education_mode(rule, path, context, facts):
     ok = inferred in expected
     return _finding(rule, path, "PASS" if ok else "FAIL", "EDUCATION_MATCHED" if ok else "EDUCATION_OUT_OF_SCOPE",
                     ids=ids, observed=obs)
+
+
+def _shadow_education_mode(rule, path, context, facts):
+    grouped = {}
+    for fact in facts:
+        record_id = fact.get("record_id")
+        if record_id:
+            grouped.setdefault(record_id, []).append(fact)
+    if len(grouped) <= 1:
+        return _shadow_single_education_mode(rule, path, context, facts)
+
+    # 多段教育经历按 record_id 各自独立判定学习形式，避免跨段混算导致年限推断失效
+    results = [_shadow_single_education_mode(rule, path, context, group_facts)
+               for _, group_facts in sorted(grouped.items())]
+    for result in results:
+        if result["status"] == "PASS":
+            return result
+    for status in ("CONFLICT", "UNKNOWN"):
+        for result in results:
+            if result["status"] == status:
+                return result
+    return results[0]
 
 
 def _education(rule, path, context, facts):

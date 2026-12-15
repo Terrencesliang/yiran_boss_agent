@@ -357,12 +357,34 @@ function educationRecordCards(row,history) {
         reason:items.map(item=>item.reason).find(Boolean),
         human:items.some(item=>item.human)};
     }
+    // 未显式提取学习形式但学制跨度达标时，仅在展示层补充按学制推断提示，不改写原始提取事实
+    if(!merged.education_mode && merged.education_level && !merged.education_level.conflict
+      && merged.education_start_year && !merged.education_start_year.conflict
+      && merged.graduation_year && !merged.graduation_year.conflict) {
+      const startYear=Number(merged.education_start_year.value);
+      const endYear=Number(merged.graduation_year.value);
+      const span=Number.isFinite(startYear) && Number.isFinite(endYear) ? endYear-startYear : -1;
+      const level=merged.education_level.value;
+      if((level==="大专" && span>=3) || (level==="本科" && span>=4)) {
+        merged.education_mode={
+          label:educationFields.education_mode || "学习形式",
+          value:"全日制",
+          conflict:false,
+          inferred:true,
+          source:null,
+          meta:["按学制跨度 "+span+" 年推断"],
+          reason:null,
+          human:false,
+        };
+      }
+    }
     const rows=Object.entries(merged).map(([key,item])=>
       '<div class="edu-row"><span class="edu-label">'+escape(item.label)+'</span>'+
       '<span class="edu-value">'+escape(item.value)+'</span>'+
       '<span class="edu-side">'+
         (item.conflict?'<span class="edu-tag is-warn">原文不一致</span>':
-         item.human?'<span class="edu-tag is-human">人工确认</span>':'')+
+         item.human?'<span class="edu-tag is-human">人工确认</span>':
+         item.inferred?'<span class="edu-tag">按学制推断</span>':'')+
         (item.source?'<button type="button" class="edu-source" data-review-ref="'+escape(item.source)+'">原文</button>':'')+
       '</span>'+
       (item.meta.length || item.reason?'<span class="edu-note">'+escape([...item.meta,item.reason].filter(Boolean).join(" · "))+'</span>':'')+
@@ -630,11 +652,42 @@ const reasonOrder={PASS:0,FAIL:1,UNKNOWN:2};
 function reasonItemLabel(item) {
   return candidateRequirement(item).replace(/^(?:岗位相关要求|加分项)\s*[:：]\s*/,"");
 }
+function mergeEducationReasonEntries(entries) {
+  const levelIdx=entries.findIndex(entry=>!entry.bonus && entry.item.field==="education_level");
+  const modeIdx=entries.findIndex(entry=>!entry.bonus && entry.item.field==="education_mode");
+  if(levelIdx<0 || modeIdx<0) return entries;
+  const levelItem=entries[levelIdx].item;
+  const modeItem=entries[modeIdx].item;
+  const statuses=[levelItem.status,modeItem.status];
+  const mergedStatus=statuses.includes("FAIL")?"FAIL":statuses.includes("UNKNOWN")?"UNKNOWN":"PASS";
+  const primary=mergedStatus==="FAIL"?(modeItem.status==="FAIL"?modeItem:levelItem):
+    mergedStatus==="UNKNOWN"?(modeItem.status==="UNKNOWN"?modeItem:levelItem):levelItem;
+  const modeLabel=expectedLabels[modeItem.expected] || String(modeItem.expected || "");
+  const levelLabel=expectedLabels[levelItem.expected] || String(levelItem.expected || "");
+  const combinedLabel=(modeLabel+levelLabel) || reasonItemLabel(levelItem);
+  const mergedReason=mergedStatus==="PASS"
+    ? [levelItem.reason,modeItem.reason].map(text=>String(text || "").trim()).filter(Boolean).join("；")
+    : String(primary.reason || "").trim();
+  const mergedItem={
+    ...primary,
+    field:"education_combined",
+    status:mergedStatus,
+    reason:mergedReason,
+    evidence_ids:[...new Set([...(primary.evidence_ids || []),...(levelItem.evidence_ids || []),...(modeItem.evidence_ids || [])])],
+    _combinedLabel:combinedLabel,
+  };
+  const firstIdx=Math.min(levelIdx,modeIdx);
+  return entries.reduce((acc,entry,idx)=>{
+    if(idx===firstIdx) acc.push({item:mergedItem,bonus:false});
+    else if(idx!==levelIdx && idx!==modeIdx) acc.push(entry);
+    return acc;
+  },[]);
+}
 function reasonLines(row) {
-  const entries=[
+  const entries=mergeEducationReasonEntries([
     ...(row.official_criteria || []).map(item=>({item,bonus:false})),
     ...(row.preference_criteria || []).map(item=>({item,bonus:true})),
-  ];
+  ]);
   if(!entries.length)return "";
   // 按已满足、不符合、待核实排序，保持同状态内原有顺序便于快速扫读
   const sorted=entries.map((entry,index)=>({...entry,index})).sort((a,b)=>
@@ -643,7 +696,7 @@ function reasonLines(row) {
   const lines=sorted.map(({item,bonus})=>{
     const status=reasonIcons[item.status]?item.status:"UNKNOWN";
     counts[status]+=1;
-    const label=reasonItemLabel(item);
+    const label=item._combinedLabel || reasonItemLabel(item);
     const quoteEntry=(item.evidence_ids || [])
       .map(id=>row.evidence?.[id]?.quote?{id,ref:row.evidence[id]}:null).find(Boolean);
     let detail=String(item.reason || "").trim();
