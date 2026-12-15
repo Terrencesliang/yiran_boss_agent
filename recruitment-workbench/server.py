@@ -342,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             # 勾选“筛选后自动打招呼”时，按工作台开关补足联系意图与人数上限
             task = workspace.auto_greet_task(task, payload.get("auto_greet") is True)
-            # 按岗位配置的判定规则（核心全满足 / 核心达标+加分项补足 / 智能矩阵权重）
+            # 按岗位配置的判定规则生效；未单独保存过规则时与前端默认保持一致使用 strict_core
             job_key = payload.get("job_id") or (record.get("job_id") if record else "")
             policy = workspace.job_policy(job_key)
             if policy:
@@ -353,6 +353,8 @@ class Handler(BaseHTTPRequestHandler):
                     min_bonus_count=policy["min_bonus_count"],
                     min_bonus_percent=policy.get("min_bonus_percent", 40),
                 )
+            else:
+                task = replace(task, decision_mode="strict_core")
             # 仅在智能矩阵权重模式下，将前端逐行配置的必须满足标记与 10 分制权重回写到解析条件
             if task.decision_mode == "matrix":
                 task = apply_matrix_weights(task, payload.get("core_weights"), payload.get("bonus_weights"))

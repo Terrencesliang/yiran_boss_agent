@@ -756,7 +756,7 @@ function policyText(row) {
     const veto=row.must_pass_failed?"（必选项未通过）":row.core_circuit_broken?"（核心未达最低达标率）":"";
     return "本次判定：智能矩阵权重（核心最低 ≥"+(row.min_core_percent ?? 70)+"%，加分补足 ≥"+(row.min_bonus_percent ?? 40)+"%）"+tier+veto+"。";
   }
-  if(mode==="strict_core")return "本次判定：核心要求需全部满足，加分项只影响排序。";
+  if(mode==="strict_core")return "本次判定：核心要求全满直接通过（不管加分项）；加分项满足足够多时可适当弥补未满足的核心项。";
   if(mode==="weighted")return "本次判定：核心满足 ≥"+(row.min_core_percent ?? 100)+"% 且加分项 ≥"+(row.min_bonus_count ?? 0)+" 项。";
   if(mode==="strict_all")return "本次判定：全部条件（核心+加分）满足才算符合。";
   return "此运行按旧口径判定（优先条件仅计分）；匹配度为按现有条件补算。";
@@ -767,6 +767,8 @@ function verdictText(row) {
   if(row.official_status!=="PASS")return "请查看下方岗位要求。";
   const pending=(row.preference_criteria || []).filter(item=>item.status!=="PASS");
   if(row.strict_all_conditions)return pending.length?"必选条件已满足，但优先条件仍未全部符合。":"全部条件均符合。";
+  if(row.decision_mode==="strict_core" && row.hard_filter_status!=="PASS")
+    return "部分核心要求未满足，但加分项命中充足，已弥补通过。";
   return pending.length?"满足本次筛选的硬性要求，部分优先条件未命中。":"满足本次筛选的硬性要求。";
 }
 function renderReviewDetail() {

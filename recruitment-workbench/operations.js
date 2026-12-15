@@ -465,7 +465,7 @@ const greetingModes=[["strict_core","核心要求全部满足"],["matrix","智�
 const greetingModeLabels={strict_core:"核心要求全部满足",strict_all:"所有条件都满足（最严）",
   weighted:"核心差一点，加分项补足",matrix:"智能矩阵权重"};
 const greetingModeDesc={
-  strict_core:"核心全满即通过，加分项仅影响排序",
+  strict_core:"核心全满即通过，加分项充足可适当弥补核心",
   matrix:"自定义权重与达标阈值",
   weighted:"核心达标后用加分项补足",
   strict_all:"核心与加分项全部满足才通过",
@@ -476,7 +476,7 @@ function greetingModeOptions(mode) {
   if(!options.some(([value])=>value===mode))options.push([mode,greetingModeLabels[mode]||mode]);
   return options;
 }
-const greetingHints={strict_core:"核心要求全部满足就通过；加分项只影响排序，不卡通过。",
+const greetingHints={strict_core:"核心要求全部满足直接通过（不管加分项）；若核心部分未满但加分项满足足够多，也可适当弥补通过。",
   strict_all:"核心和加分项都要满足，最严格。",
   weighted:"核心要求可以差一点，用加分项补足：达到门槛就通过。",
   matrix:"核心全满足直接符合；核心达标但未全满时，加分项达标也可符合；勾选“必须满足”的项若不符则直接淘汰。"};
