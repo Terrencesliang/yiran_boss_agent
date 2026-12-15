@@ -221,10 +221,17 @@ function confirmAction(message,actionLabel,title="请确认操作") {
 }
 async function startPlan() {
   if(state.previewSubmitting) return;
+  const activeRun=state.previewRun && workspace.runs.find(item=>item.id===state.previewRun);
+  if(activeRun && ["queued","running"].includes(activeRun.status)) return;
   const input=$("#preview-count-input");
   const wanted=input?Number(input.value):null;
-  const planned=state.plan?.task?.max_checks ?? 20;
   try {
+    // 已执行过的快照会被后端 submissions 锁定，上一轮结束后再筛需先重新生成快照
+    if(state.previewRun) {
+      await parseTask();
+      if(!state.plan?.snapshot || state.plan.plan?.blockers?.length) return;
+    }
+    const planned=state.plan?.task?.max_checks ?? 20;
     // 调整人数会生成新的草稿快照，所以顺序是：改人数 → 确认 → 开始预览
     if(state.plan?.snapshot && Number.isInteger(wanted) && wanted>0 && wanted!==planned) {
       await changeSnapshot("resize",{max_checks:wanted});

@@ -17,7 +17,8 @@ from boss_agent.task_validator import task_blockers
 
 PARSER_VERSION = RECRUITMENT_PARSER_POLICY + ":semantic-1"
 SCHEMA_VERSION = 1
-TTL = 3600
+# 规则快照有效期为 2 小时
+TTL = 7200
 RUN_RETENTION = 30 * 86400
 
 
