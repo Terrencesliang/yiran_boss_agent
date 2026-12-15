@@ -3,6 +3,7 @@
 import re
 import unicodedata
 
+from boss_agent.category_catalog import normalize_category_name
 from boss_agent.major_catalog import find_major, known_major_group
 from boss_agent.task_schema import LEGACY_EXPERIENCE_FIELDS, Condition, ConditionGroup, Criterion, RecruitmentTask
 from boss_agent.task_validator import SENSITIVE, decode_model_clauses
@@ -30,8 +31,17 @@ DURATION_SUFFIX = re.compile(
 )
 COHORTS = re.compile(r"(?:\d{2}(?:\d{2})?\s*届(?:[、\s]|或)*)+(?:应届生|应届毕业生)?")
 DEGREES = {"中专": "secondary", "大专": "associate", "本科": "bachelor", "硕士": "master", "博士": "doctorate"}
+CATEGORY_PHRASE = re.compile(
+    r"(?:必须\s*)?(?:具有|具备|有(?!机)|做过)?([^:()]*?)(?:类目|品类)"
+    r"(?:\s*相关)?(?:\s*(?:经验|经历))?(?:者|的)?"
+)
+CATEGORY_QUALIFIER = re.compile(
+    r"且|类目|品类|经验|经历|专业|学历|排除|不接受|不要|非必须|不限"
+    rf"|{'|'.join(DEGREES)}|(?:{NUMBER})\s*(?:年|个?月)|\b(?:AND|OR|NOT)\b", re.I,
+)
 FIELDS = {
     "专业": "major", "专业大类": "major_group", "行业": "industry_experience",
+    "类目": "product_category", "筛选类目": "product_category", "品类": "product_category",
     "工具": "tools", "技能": "skills", "证书": "certificates", "资格证书": "certificates",
     "项目成果": "project_outcomes", "项目经历": "project_experience", "能力": "custom_ability",
 }
@@ -136,7 +146,8 @@ def parse_recruitment_task(text: str, *, model_output: str | None = None) -> Rec
             unsupported.append(clause)
             continue
         clause = re.sub(r"^(?:请\s*)?(?:在|从)?推荐牛人(?:页面|页|中|里)?\s*", "", clause)
-        clause = re.sub(r"^(?:帮我|请)?\s*(?:筛选|筛查|找出|只看)", "", clause).strip()
+        if not re.match(r"筛选类目\s*:", clause):
+            clause = re.sub(r"^(?:帮我|请)?\s*(?:筛选|筛查|找出|只看)", "", clause).strip()
         clause = re.sub(r"^请\s*", "", clause)
         if clause in outreach:
             continue
@@ -245,21 +256,37 @@ def _logical_parts(text: str, token: str) -> list[str]:
     return [*cuts, text[start:].strip()]
 
 
+def _category_filter(value: str, source: str) -> list[Condition]:
+    names = [normalize_category_name(part) for part in re.split(r"或者|或|、|/", value)]
+    if not all(names) or any(name in {"不限", "不要求", "无需"} for name in names):
+        return []
+    return [Criterion("product_category", "has_any", list(dict.fromkeys(names)), source)]
+
+
 def _parse_condition(text: str, source: str, preference: bool) -> list[Condition]:
     if COHORTS.fullmatch(text):
         return _parse_leaf(text, source, preference)
     if re.fullmatch(r"(?:有\s*)?[^:()]+\s*(?:实操|实践|实际使用)(?:经验|经历)", text):
         return _parse_leaf(text, source, preference)
     # Preserve explicit field labels across alternatives, e.g. 工具: Figma 或 Sketch.
-    labeled = re.fullmatch(r"([^:]+):\s*(.+)", text)
+    labeled = re.fullmatch(r"([^:]+?)\s*:\s*(.+)", text)
     if labeled and labeled[1] in FIELDS and not re.search(r"\b(?:AND|OR|NOT)\b|并且|且|[:()]", labeled[2], re.I):
         field = FIELDS[labeled[1]]
+        if field == "product_category":
+            return _category_filter(labeled[2], source)
         parts = [item.strip() for item in re.split(r"或|、", labeled[2])]
         if field in SEMANTIC_FIELDS:
             leaves = [Criterion(field, "verify", item, source) for item in parts if item]
             return leaves if len(leaves) < 2 else [ConditionGroup("OR" if "或" in labeled[2] else "AND", leaves)]
         return [Criterion(field, "one_of" if len(parts) > 1 else "equals",
                           parts if len(parts) > 1 else parts[0], source)] if all(parts) else []
+    # 共享类目后缀的多选先合并，含年限、否定或其他条件时保留原有解析路径。
+    category = CATEGORY_PHRASE.fullmatch(text)
+    if category:
+        if text.startswith(("不要求", "无需", "没有")):
+            return []
+        if not CATEGORY_QUALIFIER.search(category[1]):
+            return _category_filter(category[1], source)
     for operator, separator in (("OR", r"或者|或(?!以上)|\bOR\b"), ("AND", r"并且|且|\bAND\b")):
         parts = _logical_parts(text, separator)
         if not parts or not all(parts):
@@ -286,6 +313,8 @@ def _parse_leaf(text: str, source: str, preference: bool) -> list[Condition]:
     field_value = re.fullmatch(r"([^:]+):\s*(.+)", text)
     if field_value and field_value[1] in FIELDS:
         field = FIELDS[field_value[1]]
+        if field == "product_category":
+            return []
         return [Criterion(field, "verify" if field in SEMANTIC_FIELDS else "equals", field_value[2], source)]
     duration_text = text.removeprefix("有").strip()
     duration = DURATION.fullmatch(duration_text) or DURATION_SUFFIX.fullmatch(duration_text)
@@ -355,3 +384,8 @@ def _parse_leaf(text: str, source: str, preference: bool) -> list[Condition]:
     if preference and text or re.search(r"经验|经历|熟悉|负责|熟练|交付|成果|能力|证书|资格", text):
         return [Criterion("job_related_preference" if preference else "job_related_requirement", "verify", text, source)]
     return []
+
+
+if __name__ == "__main__":
+    for example in ["筛选类目：美妆、服饰", "最好做过美妆或母婴类目", "有宠物类目经验"]:
+        print(example, parse_recruitment_task(example).to_dict())

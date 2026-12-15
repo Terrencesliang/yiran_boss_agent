@@ -4,9 +4,10 @@ const labels = {overview:"工作总览", tasks:"招聘任务", candidates:"已�
 const statusText = {PASS:"符合", PARTIAL:"部分符合", FAIL:"不符合", UNKNOWN:"不符合", CAPTURE_FAILED:"采集失败"};
 const fields = {education_level:"学历", education_mode:"学习形式", graduation_year:"毕业届别",
   graduate_status:"应届身份", major:"专业", major_group:"专业类", hr_experience_months:"人力经历（月）",
-  hands_on_tools:"实操工具", OR:"满足任一专业条件", AND:"全部满足"};
+  hands_on_tools:"实操工具", product_category:"筛选类目", OR:"满足任一专业条件", AND:"全部满足"};
 const state = {autoGreet:true, bossFilterOpen:false, page:"tasks", reports:[], report:0, catalog:null, status:"", query:"", discipline:"",
   catalogPage:0, request:"", jdImporting:false, jdImportNote:"", jdImportError:false,
+  productCategories:categoryDraft(), categoryFilterOpen:false,
   job:"", plan:null, message:""};
 
 function escape(value) {
@@ -241,11 +242,12 @@ function renderSideActions() {
     const busy=Boolean(state.plan?.changing || state.previewSubmitting);
     return '<button type="button" class="button is-primary task-parse-btn" data-run-plan="1"'+(busy?' disabled':'')+'>'+
         (state.previewSubmitting?"正在提交…":"开始筛选")+'</button>'+
-      '<button class="button task-reparse-btn" id="parse-button" type="submit"'+((!state.job || pending)?' disabled':'')+'>'+
-        (pending?"正在解析…":"重新解析")+'</button>'+note;
+      '<div class="task-plan-options"><button class="button task-reparse-btn" id="parse-button" type="submit"'+(pending?' disabled':'')+'>'+
+        (pending?"正在解析…":"重新解析")+'</button>'+
+      '<button class="button" type="button" data-edit-plan="1"'+(busy?' disabled':'')+'>修改条件</button></div>'+note;
   }
   const label=!state.job?"请先选择招聘岗位":pending?"正在解析…":"解析招聘要求";
-  return '<button class="button is-primary task-parse-btn" id="parse-button" type="submit"'+((!state.job || pending)?' disabled':'')+'>'+
+  return '<button class="button is-primary task-parse-btn" id="parse-button" type="submit"'+((!state.job || !combinedRequest() || pending || state.editPlan)?' disabled':'')+'>'+
     label+'</button>'+note;
 }
 function taskSteps() {
@@ -262,7 +264,7 @@ function taskSteps() {
   const configSub=run?"已完成岗位与筛选条件配置":
     !hasJob?"请先在左侧选择招聘岗位":
     policyDirty?"判定规则已调整，待点击保存":
-    !hasCriteria?"请填写核心要求或加分项":
+    !hasCriteria?"请选择筛选类目，或填写核心要求、加分项":
     state.plan?.pending?"正在解析筛选条件…":
     hasBlockers?"部分条件需补充，请修改后重新解析":
     expired?"条件快照已过期，请点击重新解析":
@@ -334,6 +336,52 @@ function bossPageFilterEditor() {
     '<input type="checkbox" data-boss-first-degree '+(state.bossPageFilters["只看第一学历"]==="是"?"checked":"")+
     '><span>只看第一学历（全日制本科）</span></label>'+majorEditor+'</div></details>';
 }
+function categoryNames() {
+  const catalog=typeof workspace!=="undefined"?workspace.category_catalog?.categories:null;
+  const names=(catalog || []).map(item=>typeof item==="string"?item:item?.name).filter(Boolean);
+  return names.length?names:["美妆个护","服饰鞋包","食品饮料","母婴","3C数码","家居百货","大健康"];
+}
+function categoryList(text) {
+  return [...new Set(text.split(/[,，、]/).map(name=>name.trim()).filter(Boolean))];
+}
+function categoryDraft(saved) {
+  const level=saved?.level==="soft"?"soft":"hard";
+  return {categories:Array.isArray(saved?.categories)?categoryList(saved.categories.join("、")):[],
+    level,must_pass:level==="hard" && saved?.must_pass===true,
+    weight:Math.max(1,Math.min(10,Math.round(Number(saved?.weight) || 5))),
+    customInput:typeof saved?.customInput==="string"?saved.customInput:""};
+}
+function categoryFilterEditor(mode) {
+  const {categories,level,weight,must_pass,customInput}=state.productCategories;
+  const names=categoryNames(), count=categories.length, matrix=mode==="matrix";
+  const kind=level==="hard"?"core":"bonus";
+  if(matrix)ensureMatrixRows();
+  const custom=categories.filter(name=>!names.includes(name));
+  return '<details class="category-filter-box"'+(state.categoryFilterOpen?' open':'')+'>'+
+    '<summary class="task-filter-summary"><span>筛选类目</span><span class="task-filter-right">'+
+    '<span class="task-filter-badge'+(count?' is-active':'')+'">'+(count?'已选 '+count+' 项':'未设置')+
+    '</span><i class="task-chevron" aria-hidden="true"></i></span></summary>'+
+    '<div class="task-filter-body"><p class="task-filter-note">匹配任一所选类目的产品或品牌经历即可。</p>'+
+    '<div class="category-chips">'+names.map(name=>
+      '<button type="button" data-category-toggle="'+escape(name)+'" aria-pressed="'+categories.includes(name)+'">'+escape(name)+'</button>').join("")+
+    custom.map(name=>'<button type="button" data-category-toggle="'+escape(name)+'" aria-label="移除 '+escape(name)+
+      '" aria-pressed="true">'+escape(name)+' <span aria-hidden="true">×</span></button>').join("")+'</div>'+
+    '<div class="category-custom"><input id="category-custom" aria-label="自定义类目" placeholder="自定义类目，回车添加" value="'+escape(customInput)+'">'+
+      '<button type="button" class="button is-small" data-category-add>添加</button></div>'+
+    '<div class="category-settings"><div class="category-level" role="group" aria-label="类目级别">'+
+      [["hard","硬性要求"],["soft","优先加分"]].map(([key,label])=>'<button type="button" data-category-level="'+key+
+        '" aria-pressed="'+(level===key)+'">'+label+'</button>').join("")+'</div>'+
+    (matrix && level==="hard"?'<label class="matrix-toggle"><input id="category-must" type="checkbox"'+(must_pass?' checked':'')+
+      '><span class="matrix-switch" aria-hidden="true"></span><span>必须满足</span></label>':"")+
+    (matrix?'<label class="matrix-weight-wrap">权重分<input class="matrix-weight" id="category-weight" type="number" min="1" max="10" step="1" required value="'+
+      escape(weight)+'"'+(must_pass?' disabled':'')+'>'+(must_pass?'不计权重':count?
+        '<span class="matrix-pct" data-category-pct="'+kind+'">'+Math.round(weight*100/matrixTotalWeight(kind))+'%</span>':"")+'</label>':"")+
+    '</div></div></details>';
+}
+function refreshCategoryFilter() {
+  const slot=$("#category-filter-slot");
+  if(slot)slot.innerHTML=categoryFilterEditor(activePolicyMode());
+}
 function activePolicyMode() {
   const select=document.querySelector("#policy-mode");
   if(select)return select.value || "strict_all";
@@ -360,18 +408,23 @@ function syncMatrixToLines() {
   state.coreLines=(state.matrixCore || []).map(item=>String(item.text || "").trim()).filter(Boolean).join("\n");
   state.bonusLines=(state.matrixBonus || []).map(item=>String(item.text || "").trim()).filter(Boolean).join("\n");
 }
+function matrixTotalWeight(kind) {
+  const core=kind==="core";
+  const {categories,level,weight,must_pass}=state.productCategories;
+  const categoryWeight=categories.length && !must_pass && level===(core?"hard":"soft")?weight:0;
+  return (core?state.matrixCore:state.matrixBonus).reduce((total,row)=>
+    !String(row.text || "").trim() || (core && row.must_pass)?total:total+row.weight,categoryWeight);
+}
 function renderMatrixSection(kind) {
   ensureMatrixRows();
   const isCore=kind==="core";
   const rows=isCore?state.matrixCore:state.matrixBonus;
-  // 统计所有非“必须满足”行的权重之和，用于计算各条占比
-  const weightedRows=rows.filter(row=>!(isCore && row.must_pass));
-  const totalWeight=weightedRows.reduce((sum,row)=>sum+(Number(row.weight) || 0),0);
+  const totalWeight=matrixTotalWeight(kind);
   const rowHtml=rows.map((row,index)=>{
     const mustPass=isCore && Boolean(row.must_pass);
     const weightVal=Number(row.weight) || 0;
     // 所有非红线行均实时展示当前权重占比
-    const pct=totalWeight>0 && !mustPass?Math.round(weightVal*100/totalWeight):0;
+    const pct=totalWeight>0 && !mustPass && String(row.text || "").trim()?Math.round(weightVal*100/totalWeight):0;
     return '<div class="matrix-row'+(mustPass?' is-veto':'')+'" data-matrix-kind="'+kind+'" data-matrix-index="'+index+'">'+
       '<span class="matrix-idx">'+(index+1)+'</span>'+
       '<input class="matrix-text" type="text" data-matrix-field="text" placeholder="'+
@@ -401,15 +454,16 @@ function refreshMatrixMetrics(kind) {
   // 读取当前分组的数据行并计算所有非红线项的总权重
   const isCore=kind==="core";
   const rows=isCore?state.matrixCore:state.matrixBonus;
-  const weightedRows=rows.filter(row=>!(isCore && row.must_pass));
-  const totalWeight=weightedRows.reduce((sum,row)=>sum+(Number(row.weight) || 0),0);
+  const totalWeight=matrixTotalWeight(kind);
+  const categoryPct=document.querySelector('[data-category-pct="'+kind+'"]');
+  if(categoryPct)categoryPct.textContent=Math.round(state.productCategories.weight*100/totalWeight)+"%";
   // 逐行更新每条条件的权重占比百分比
   rows.forEach((row,index)=>{
     const pctEl=section.querySelector('[data-matrix-kind="'+kind+'"][data-matrix-index="'+index+'"] .matrix-pct');
     if(!pctEl)return;
     const mustPass=isCore && Boolean(row.must_pass);
     const weightVal=Number(row.weight) || 0;
-    const pct=totalWeight>0 && !mustPass?Math.round(weightVal*100/totalWeight):0;
+    const pct=totalWeight>0 && !mustPass && String(row.text || "").trim()?Math.round(weightVal*100/totalWeight):0;
     pctEl.textContent=pct+"%";
   });
 }
@@ -494,6 +548,7 @@ function aiParsingPlaceholder() {
   return '<div class="ai-parsing-box" role="status" aria-live="polite"><span class="ai-parsing-spinner" aria-hidden="true"></span><span>AI正在解析中...</span></div>';
 }
 function tasks() {
+  syncCategoryJob();
   const jobs=typeof workspace==="undefined"?[]:workspace.job_records;
   const options=jobs.map(job=>{
     const duplicate=jobs.some(other=>other.job_id!==job.job_id && other.job_name===job.job_name);
@@ -502,7 +557,7 @@ function tasks() {
   }).join("");
   const sync=typeof syncStatus==="function"?syncStatus():"";
   const filterHtml=bossPageFilterEditor();
-  const parseLabel=!state.job?"请先选择招聘岗位":state.plan?.pending?"正在解析…":state.plan?.task?"重新解析":"解析招聘要求";
+  const mode=(workspace.job_policies || {})[state.job]?.decision_mode || "strict_core";
   const greetOn=state.autoGreet!==false;
   return '<div class="task-header enter">'+
       '<div class="task-header-copy"><h1>招聘任务</h1><p class="subtitle">选岗并确定判定规则，填写筛选条件与加分项，解析确认后开始筛选</p></div>'+
@@ -541,7 +596,8 @@ function tasks() {
               '<button type="button" class="button is-small task-example-btn" data-use-example'+(state.jdImporting || (typeof jobReqSyncing!=="undefined" && jobReqSyncing.tasks)?' disabled':'')+'>填入示例</button>'+
             '</div>'+
           '</div>'+
-          '<div id="requirements-slot">'+(state.jdImporting || (typeof jobReqSyncing!=="undefined" && jobReqSyncing.tasks)?aiParsingPlaceholder():requirementsEditor(activePolicyMode()))+'</div>'+
+          filterHtml+'<div id="category-filter-slot">'+categoryFilterEditor(mode)+'</div>'+
+          '<div id="requirements-slot">'+(state.jdImporting || (typeof jobReqSyncing!=="undefined" && jobReqSyncing.tasks)?aiParsingPlaceholder():requirementsEditor(mode))+'</div>'+
           '<input type="hidden" id="request" value="'+escape(state.request)+'">'+
           '<p class="task-helper">逐条填写自动区分必选与优先，未识别项会列为参考不阻塞流程。</p>'+
         '</section>'+
@@ -549,7 +605,6 @@ function tasks() {
       '<aside class="task-side-col">'+
         '<div class="task-side">'+
           '<h2 class="task-side-title">执行设置</h2>'+
-          (filterHtml?filterHtml+'<hr class="task-side-divider">':'')+
           (typeof workspace!=="undefined" && workspace.mode!=="mock"
             ?'<div class="task-greet-setting"><label class="task-switch-row" for="auto-greet">'+
                '<span>筛选后自动打招呼</span>'+
@@ -610,10 +665,106 @@ function details(id) {
     (typeof dispositionControl==="function"?dispositionControl(id):"");
   $("#detail").showModal();
 }
+const brandLibrary={brands:null,categories:[],draft:{},editing:false,busy:false,error:"",message:""};
+const brandSources={seed:"种子",llm:"AI 推断",web_search:"联网核验",manual:"人工维护"};
+function brandCategoryCard() {
+  const {brands,categories,draft,editing,busy,error,message}=brandLibrary;
+  const names=categories.length?categories:categoryNames();
+  const disabled=busy?" disabled":"";
+  const custom=draft.category==="";
+  const rows=(brands || []).map((item,index)=>'<tr><td>'+escape(item.brand)+'</td><td>'+escape(item.category)+
+    '</td><td>'+escape(item.sub_category || "—")+'</td><td><span class="task-filter-badge">'+
+    escape(brandSources[item.source] || item.source || "—")+'</span></td><td>'+escape(item.note || "—")+'</td>'+
+    '<td><div class="controls"><button type="button" class="button is-small" data-brand-edit="'+index+'"'+disabled+'>编辑</button>'+
+    '<button type="button" class="button is-small" data-brand-delete="'+index+'"'+disabled+'>删除</button></div></td></tr>').join("");
+  return '<div class="task-card-head"><h2>品牌类目库</h2><button type="button" class="button is-small" data-brand-refresh'+disabled+'>刷新列表</button></div>'+
+    '<form id="brand-category-form"><fieldset class="brand-fields"'+disabled+'>'+
+      '<label>品牌名<input name="brand" required placeholder="例如 UNOVE" value="'+escape(draft.brand)+'"'+(editing?' readonly':'')+'></label>'+
+      '<label>归属类目<select name="category">'+names.map(name=>'<option value="'+escape(name)+'"'+
+        (draft.category===name?' selected':'')+'>'+escape(name)+'</option>').join("")+
+        '<option value=""'+(custom?' selected':'')+'>自定义类目</option></select></label>'+
+      '<label class="brand-custom"'+(custom?'':' hidden')+'>自定义类目<input name="custom" required'+(custom?'':' disabled')+
+        ' value="'+escape(draft.custom)+'"></label>'+
+      '<label>细分品类<input name="sub_category" placeholder="例如 护发" value="'+escape(draft.sub_category)+'"></label>'+
+      '<label>备注<input name="note" placeholder="选填" value="'+escape(draft.note)+'"></label>'+
+      '<div class="controls"><button class="button is-primary" type="submit">保存品牌</button>'+
+        (editing?'<button type="button" class="button" data-brand-cancel>取消</button>':"")+'</div></fieldset></form>'+
+    (error?'<p role="alert" class="danger">'+escape(error)+'</p>':
+      '<p class="muted" role="status">'+escape(busy?"正在更新品牌类目库…":message || "保存后来源将标记为人工维护。")+'</p>')+
+    (rows?'<div class="table-wrap"><table><thead><tr><th>品牌名</th><th>归属类目</th><th>细分品类</th><th>来源</th><th>备注</th><th>操作</th></tr></thead>'+
+      '<tbody>'+rows+'</tbody></table></div>':brands?'<p class="empty">暂无品牌记录</p>':"");
+}
+function refreshBrandCard() {
+  const card=$("#brand-category-card");
+  if(card)card.innerHTML=brandCategoryCard();
+}
+async function updateBrandLibrary(payload,remove=false) {
+  if(brandLibrary.busy)return;
+  const url="/api/brand-categories";
+  Object.assign(brandLibrary,{busy:true,error:"",message:""});
+  refreshBrandCard();
+  try {
+    const response=payload?await post(remove?url+"/delete":url,payload):null;
+    const result=Array.isArray(response?.brands)?response:await api(url);
+    // 写接口也返回完整的最新列表，无需重复请求或重新渲染 FAQ 表单。
+    if(!Array.isArray(result.brands))throw new Error("无法读取品牌列表，请刷新重试。");
+    brandLibrary.brands=result.brands;
+    if(result.categories)brandLibrary.categories=result.categories;
+    if(payload) {
+      brandLibrary.message="已"+(remove?"删除":"保存")+"品牌「"+payload.brand+"」";
+      if(!remove || brandLibrary.draft.brand===payload.brand)Object.assign(brandLibrary,{draft:{},editing:false});
+    }
+  } catch(error) {
+    brandLibrary.error=error.message;
+  } finally {
+    brandLibrary.busy=false;
+    refreshBrandCard();
+  }
+}
+content.addEventListener("input",event=>{
+  if(event.target.form?.id==="brand-category-form")brandLibrary.draft[event.target.name]=event.target.value;
+});
+content.addEventListener("change",event=>{
+  const form=event.target.form;
+  if(form?.id!=="brand-category-form" || event.target.name!=="category")return;
+  brandLibrary.draft.category=event.target.value;
+  const input=form.elements.custom;
+  input.disabled=input.parentElement.hidden=Boolean(event.target.value);
+  if(!input.disabled)input.focus();
+});
+content.addEventListener("submit",event=>{
+  if(event.target.id!=="brand-category-form")return;
+  event.preventDefault();
+  const data=Object.fromEntries(new FormData(event.target));
+  updateBrandLibrary({brand:data.brand.trim(),category:(data.category || data.custom).trim(),
+    sub_category:data.sub_category.trim(),note:data.note.trim()});
+});
+content.addEventListener("click",async event=>{
+  const button=event.target.closest("#brand-category-card button[type=button]");
+  if(!button || brandLibrary.busy)return;
+  const data=button.dataset;
+  if(Object.hasOwn(data,"brandRefresh"))return updateBrandLibrary();
+  if(Object.hasOwn(data,"brandDelete")) {
+    const {brand}=brandLibrary.brands[data.brandDelete];
+    if(await confirmAction("确认删除品牌「"+brand+"」的类目记录？","删除","删除品牌"))updateBrandLibrary({brand},true);
+    return;
+  }
+  const item=brandLibrary.brands?.[data.brandEdit];
+  const names=brandLibrary.categories.length?brandLibrary.categories:categoryNames();
+  const draft=item?{...item}:{};
+  if(item && !names.includes(item.category)) {
+    draft.custom=item.category;
+    draft.category="";
+  }
+  Object.assign(brandLibrary,{draft,editing:Boolean(item),message:"",error:""});
+  refreshBrandCard();
+  $("#brand-category-form").elements[item?"category":"brand"].focus();
+});
 const corePages = {overview, candidates:candidatePage, tasks, catalog};
 function navigate(page, updateUrl=true) {
   if(!Object.hasOwn(labels,page)) page="tasks";
   if(updateUrl && location.hash !== "#"+page) history.pushState(null,"","#"+page);
+  if(page==="knowledge-faq" && state.page!==page)Object.assign(brandLibrary,{brands:null,error:""});
   state.page=page;
   state.message="";
   render();
@@ -625,7 +776,7 @@ function navigate(page, updateUrl=true) {
         syncJobRequirements({target:"chat",jobName:selectedJob});
       }
     }else if(page==="tasks" && state.job){
-      if(!String(state.coreLines||"").trim() && !String(state.bonusLines||"").trim() && !jobReqSyncing.tasks){
+      if(!combinedRequest() && !jobReqSyncing.tasks){
         syncJobRequirements({target:"tasks",jobId:state.job});
       }
     }
@@ -637,6 +788,7 @@ function render() {
   try {
     if(!pageRenderer) throw new Error("页面模块未加载，请刷新工作台。");
     pageContent=pageRenderer();
+    if(state.page==="knowledge-faq")pageContent+='<section class="task-card enter" id="brand-category-card">'+brandCategoryCard()+'</section>';
   } catch(error) {
     console.error("Workbench page:",state.page,error);
     pageContent=title(labels[state.page],"")+'<p class="danger" role="alert">'+escape(error.message)+'</p>';
@@ -650,6 +802,8 @@ function render() {
   content.innerHTML=(state.message?'<p class="danger">'+escape(state.message)+'</p>':'')+
     pageContent;
   if(state.page==="catalog" && $("#catalog-results")) listCatalog();
+  if(state.page==="knowledge-faq" && !brandLibrary.brands && !brandLibrary.error)updateBrandLibrary();
+  if(state.page==="tasks" && state.plan)updatePlanResult();
 }
 document.addEventListener("click", event=>{
   const button=event.target.closest("button");
@@ -671,7 +825,11 @@ document.addEventListener("click", event=>{
     }
     input?.focus();
   }
-  if(button.dataset.editPlan && !state.plan?.changing && typeof beginConditionEdit==="function") {beginConditionEdit();updatePlanResult();}
+  if(button.dataset.editPlan && !state.plan?.changing && typeof beginConditionEdit==="function") {
+    beginConditionEdit();
+    updatePlanResult();
+    $("#plan-result")?.scrollIntoView({block:"nearest"});
+  }
   if(Object.hasOwn(button.dataset,"resyncTaskJd")) {
     if(state.job && typeof syncJobRequirements==="function")syncJobRequirements({target:"tasks",jobId:state.job,force:true});
     return;
@@ -689,6 +847,8 @@ document.addEventListener("click", event=>{
       ensureMatrixRows();
       const slot=document.querySelector("#requirements-slot");
       if(slot)slot.innerHTML=requirementsEditor("matrix");
+      refreshMatrixMetrics("core");
+      refreshMatrixMetrics("bonus");
     } else {
       if($("#core-lines"))$("#core-lines").value=state.coreLines;
       if($("#bonus-lines"))$("#bonus-lines").value="";
@@ -703,12 +863,76 @@ document.addEventListener("click", event=>{
   if(typeof handleEditorClick==="function")handleEditorClick(button.dataset);
 });
 $("#close-detail").addEventListener("click",()=>$("#detail").close());
+function categoryChanged() {
+  state.categoryFilterOpen=true;
+  refreshCategoryFilter();
+  refreshMatrixMetrics("core");
+  refreshMatrixMetrics("bonus");
+  scheduleTaskParse(true);
+}
+function addCustomCategory() {
+  const draft=state.productCategories;
+  const names=categoryList($("#category-custom").value);
+  draft.customInput="";
+  $("#category-custom").value="";
+  const selected=[...new Set([...draft.categories,...names])];
+  if(selected.length!==draft.categories.length) {
+    draft.categories=selected;
+    categoryChanged();
+  } else persistTask();
+  $("#category-custom").focus();
+}
+content.addEventListener("keydown",event=>{
+  if(event.target.id==="category-custom" && event.key==="Enter" && !event.isComposing) {
+    event.preventDefault();
+    addCustomCategory();
+  }
+});
+content.addEventListener("click",event=>{
+  const button=event.target.closest(".category-filter-box button");
+  if(!button)return;
+  const draft=state.productCategories;
+  const {categoryToggle:name,categoryLevel:level}=button.dataset;
+  if(Object.hasOwn(button.dataset,"categoryAdd"))return addCustomCategory();
+  if(name) {
+    draft.categories=draft.categories.includes(name)?draft.categories.filter(item=>item!==name):[...draft.categories,name];
+  } else if(level && level!==draft.level) {
+    draft.level=level;
+    draft.must_pass=false;
+  } else return;
+  categoryChanged();
+  const buttons=document.querySelectorAll(".category-filter-box button");
+  [...buttons].find(item=>name?item.dataset.categoryToggle===name:item.dataset.categoryLevel===level)?.focus({preventScroll:true});
+});
 content.addEventListener("change",event=>{
+  if(event.target.id==="category-must") {
+    state.productCategories.must_pass=event.target.checked;
+    categoryChanged();
+    $("#category-must").focus({preventScroll:true});
+  }
+  if(event.target.id==="category-weight") {
+    if(!event.target.checkValidity())event.target.value=state.productCategories.weight;
+    state.productCategories.weight=Number(event.target.value);
+    refreshMatrixMetrics("core");
+    refreshMatrixMetrics("bonus");
+    scheduleTaskParse(true);
+  }
   if(event.target.id==="report") {state.report=Number(event.target.value);render();}
   if(event.target.id==="status") {state.status=event.target.value;render();}
   if(event.target.id==="discipline") {state.discipline=event.target.value;state.catalogPage=0;listCatalog();}
 });
 content.addEventListener("input",event=>{
+  if(event.target.id==="category-custom") {
+    state.productCategories.customInput=event.target.value;
+    persistTask();
+  }
+  if(event.target.id==="category-weight") {
+    if(event.target.checkValidity()) {
+      state.productCategories.weight=Number(event.target.value);
+      refreshMatrixMetrics(state.productCategories.level==="hard"?"core":"bonus");
+    }
+    scheduleTaskParse(false);
+  }
   if(event.target.id==="query"){state.query=event.target.value;state.catalogPage=0;listCatalog();}
   if(typeof syncEditor==="function")syncEditor(event);
   if(event.target.id==="request") {
@@ -767,6 +991,7 @@ content.addEventListener("change",event=>{
   }
   if(event.target.id==="job") {
     state.job=event.target.value;
+    syncCategoryJob();
     state.request="";
     state.coreLines="";
     state.bonusLines="";
@@ -776,14 +1001,11 @@ content.addEventListener("change",event=>{
     state.jdImportError=false;
     const slot=document.querySelector("#job-policy-slot");
     if(slot)slot.innerHTML=jobPolicyPanel();
+    refreshCategoryFilter();
     const reqSlot=document.querySelector("#requirements-slot");
     if(reqSlot)reqSlot.innerHTML=requirementsEditor(activePolicyMode());
-    if(state.job && typeof syncJobRequirements==="function") {
-      scheduleTaskParse(false);
-      syncJobRequirements({target:"tasks",jobId:state.job});
-    } else {
-      scheduleTaskParse(false);
-    }
+    scheduleTaskParse(true);
+    if(state.job && typeof syncJobRequirements==="function")syncJobRequirements({target:"tasks",jobId:state.job});
   }
 });
 let parseTimer;
@@ -795,6 +1017,21 @@ const restoredTask=loadTaskState();
 let parseVersion=Number.isSafeInteger(restoredTask.version) && restoredTask.version>=0?restoredTask.version:0;
 const parseTab=/^[a-f0-9]{32}$/.test(restoredTask.tab || "")?restoredTask.tab:crypto.randomUUID().replaceAll("-","");
 state.job=typeof restoredTask.job==="string"?restoredTask.job:"";
+let categoryJob=state.job;
+const categoryDrafts=new Map(Object.entries(restoredTask.categoryDrafts || {}));
+state.productCategories=categoryDraft(restoredTask.productCategories || categoryDrafts.get(state.job));
+state.categoryFilterOpen=Boolean(state.productCategories.categories.length || state.productCategories.customInput);
+// 岗位管理页跳转和同步后清空岗位也会改变 state.job。
+function syncCategoryJob() {
+  if(categoryJob===state.job)return;
+  if(categoryJob)categoryDrafts.set(categoryJob,state.productCategories);
+  const record=typeof workspace!=="undefined"?workspace.job_records?.find(item=>item.job_id===state.job):null;
+  const saved=categoryDrafts.get(state.job) || record?.product_categories || (record && workspace.job_requirements?.[record.job_name]?.product_categories);
+  state.productCategories=categoryDraft(saved || (!categoryJob && state.productCategories));
+  categoryDrafts.delete(state.job);
+  state.categoryFilterOpen=Boolean(state.productCategories.categories.length || state.productCategories.customInput);
+  categoryJob=state.job;
+}
 state.request=typeof restoredTask.request==="string"?restoredTask.request:"";
 state.coreLines=typeof restoredTask.coreLines==="string"?restoredTask.coreLines:"";
 state.bonusLines=typeof restoredTask.bonusLines==="string"?restoredTask.bonusLines:"";
@@ -810,13 +1047,19 @@ try{const savedAuto=sessionStorage.getItem("workbench-auto-greet");if(savedAuto!
 state.bossPageFilters=restoredTask.bossPageFilters && typeof restoredTask.bossPageFilters==="object"?restoredTask.bossPageFilters:{};
 let parseController;
 const planHeaders={"Content-Type":"application/json","X-Workbench":"local-ui"};
-function combinedRequest() {
-  const lines=(text,prefix)=>String(text || "").split("\n").map(item=>item.trim()).filter(Boolean).map(item=>prefix+item);
+function categorySource({categories,level}=state.productCategories) {
+  return categories.length?(level==="soft"?"偏好类目：":"筛选类目：")+categories.join("、"):"";
+}
+function combinedRequest(includeCategoryFallback=true) {
+  const lines=(text,prefix)=>String(text || "").split("\n").map(item=>item.trim()).filter(Boolean)
+    .map(item=>item.startsWith("偏好类目：")?item:prefix+item);
   return [state.request.trim(), ...lines(state.coreLines,""), ...lines(state.bonusLines,"优先考虑：")]
-    .filter(Boolean).join("\n");
+    .filter(Boolean).join("\n") || (includeCategoryFallback?categorySource():"");
 }
 function persistTask() {
+  syncCategoryJob();
   try {sessionStorage.setItem(taskStorageKey,JSON.stringify({tab:parseTab,version:parseVersion,job:state.job,
+    productCategories:state.productCategories,categoryDrafts:Object.fromEntries(categoryDrafts),
     request:state.request,coreLines:state.coreLines,bonusLines:state.bonusLines,matrixCore:state.matrixCore,matrixBonus:state.matrixBonus,
     run:state.previewRun,snapshot:state.plan?.snapshot?.plan_id,bossPageFilters:state.bossPageFilters}));} catch {}
 }
@@ -825,7 +1068,10 @@ async function restoreSnapshot() {
   const version=parseVersion;
   try {
     const saved=await api("/api/plans/"+restoredTask.snapshot);
-    if(version!==parseVersion || saved.job_id!==state.job || saved.source_text!==combinedRequest())return;
+    const text=combinedRequest(false);
+    // 原文已有等价条件时后端不追加类目，否则快照中会多出一行勾选原文。
+    if(version!==parseVersion || saved.job_id!==state.job ||
+      ![combinedRequest(),[text,categorySource()].filter(Boolean).join("\n")].includes(saved.source_text))return;
     state.plan=saved;
   } catch(error) {
     if(version!==parseVersion)return;
@@ -854,6 +1100,7 @@ function updatePlanResult(preserveStale=false) {
   }
 }
 function scheduleTaskParse(ready) {
+  syncCategoryJob();
   clearTimeout(parseTimer);
   const invalidate=Boolean(state.plan);
   ++parseVersion;
@@ -914,10 +1161,10 @@ async function parseTask() {
   clearTimeout(parseTimer);
   const isMatrix=activePolicyMode()==="matrix";
   if(isMatrix)syncMatrixToLines();
-  const job=state.job, request=combinedRequest();
+  const job=state.job, request=combinedRequest(false);
   const activeRun=state.previewRun && typeof workspace!=="undefined" &&
     workspace.runs.find(run=>run.id===state.previewRun);
-  if(!job || !request.trim() || state.plan?.pending || state.previewSubmitting ||
+  if(!job || !combinedRequest() || state.plan?.pending || state.previewSubmitting ||
       ["queued","running"].includes(activeRun?.status)) return;
   if($("#plan") && !$("#plan").reportValidity())return;
   const version=++parseVersion;
@@ -930,6 +1177,8 @@ async function parseTask() {
   const bodyPayload={request,job_id:job,tab:parseTab,generation:version,boss_page_filters:state.bossPageFilters,auto_greet:state.autoGreet!==false,force_rule:state.forceRule===true,
     core_lines:String(state.coreLines||"").split("\n").map(item=>item.trim()).filter(Boolean),
     bonus_lines:String(state.bonusLines||"").split("\n").map(item=>item.trim()).filter(Boolean)};
+  const {categories,level,must_pass,weight}=state.productCategories;
+  if(categories.length)bodyPayload.product_categories={categories,level,must_pass:isMatrix && level==="hard" && must_pass,weight};
   if(isMatrix) {
     bodyPayload.core_weights=(state.matrixCore || []).filter(item=>String(item.text || "").trim());
     bodyPayload.bonus_weights=(state.matrixBonus || []).filter(item=>String(item.text || "").trim());
@@ -937,7 +1186,7 @@ async function parseTask() {
   try{result=await api("/api/plan",{method:"POST",headers:planHeaders,
     body:JSON.stringify(bodyPayload),signal:parseController?.signal});}
   catch(error){result={error:error.message};}
-  if(version!==parseVersion || state.job!==job || combinedRequest()!==request)return;
+  if(version!==parseVersion || state.job!==job || combinedRequest(false)!==request)return;
   state.plan=result;
   if(result.snapshot) state.previewRun="";
   maybeAutoRewrite(result);
@@ -961,7 +1210,9 @@ async function changeSnapshot(action, extras={}) {
     if(action==="revise")state.previewRun="";
     persistTask();
   } catch(error) {
-    if(state.plan===original) original.actionError=error.message;
+    if(state.plan===original) original.actionError=action==="revise" && error.message==="人工修改包含不支持的条件" &&
+      [...extras.hard_filters,...extras.soft_preferences].some(item=>item.field==="product_category")?
+      "当前服务不支持直接修订筛选类目。仅修改独立类目时，请点击「应用类目并重新解析」。":error.message;
   } finally {
     original.changing=false;
   }
@@ -1212,6 +1463,7 @@ content.addEventListener("input",event=>{
 
 content.addEventListener("toggle",event=>{
   if(event.target.classList?.contains("boss-page-filters")) state.bossFilterOpen=event.target.open;
+  if(event.target.classList?.contains("category-filter-box"))state.categoryFilterOpen=event.target.open;
 },true);
 
 content.addEventListener("click",async event=>{
@@ -1306,6 +1558,7 @@ content.addEventListener("change",event=>{
       state.matrixCore[index].must_pass=Boolean(event.target.checked);
       const slot=document.querySelector("#requirements-slot");
       if(slot)slot.innerHTML=requirementsEditor("matrix");
+      refreshMatrixMetrics("core");
       if(scroller)scroller.scrollTop=prevTop;
       persistTask();
       if(state.job && typeof scheduleSaveJobRequirements==="function"){
@@ -1376,6 +1629,7 @@ content.addEventListener("change",event=>{
   }
   if(event.target.id!=="policy-mode")return;
   const mode=event.target.value;
+  refreshCategoryFilter();
   document.querySelectorAll(".policy-card").forEach(card=>{
     const radio=card.querySelector('input[name="policy-mode-radio"]');
     const active=radio?.value===mode;
@@ -1434,6 +1688,7 @@ content.addEventListener("click",event=>{
     syncMatrixToLines();
     const slot=document.querySelector("#requirements-slot");
     if(slot)slot.innerHTML=requirementsEditor("matrix");
+    refreshMatrixMetrics(kind);
     persistTask();
     if(state.job && typeof scheduleSaveJobRequirements==="function"){
       scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,coreRows:state.matrixCore,bonusRows:state.matrixBonus,source:"manual"});

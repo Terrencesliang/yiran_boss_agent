@@ -11,6 +11,9 @@ from hashlib import sha256
 from typing import Callable, Literal
 import unicodedata
 
+from boss_agent import brand_resolver, resume_agent
+from boss_agent.category_catalog import expand_category_terms, list_category_names, normalize_category_name
+from boss_agent.experience_match import _negated, split_sections
 from boss_agent.resume_structure import (
     DEGREE_NAME, EDUCATION_FIELDS, EXPLICIT_FULL_TIME_PATTERN, NON_FULL_TIME_PATTERN,
     ResumeObservation, extract_resume_observations, split_resume_sources,
@@ -398,7 +401,122 @@ def _evaluate_education_mode(rule: Criterion, resume: ResumeEvidence) -> Finding
     return Finding(rule.field, rule.value, "FAIL", segment_findings[0].reason, evidence)
 
 
-def _deterministic(rule: Criterion, resume: ResumeEvidence) -> Finding:
+def _category_lines(resume: ResumeEvidence) -> tuple[list[Evidence], list[Evidence]]:
+    work, intent = [], []
+    for source, text in resume.sources.items():
+        cursor = 0
+        # 分段会去掉标题、缩进和空行，逐行顺序回定位，避免引用到其他段落的同名词。
+        for kind, body in split_sections(text):
+            for line in body.splitlines():
+                start = text.index(line, cursor)
+                cursor = start + len(line)
+                if kind in {"work", "project", "intent"}:
+                    lines = intent if kind == "intent" else work
+                    lines.append(Evidence(source, line, start, cursor, resume.anonymous_candidate_id,
+                                          "product_category", capture_status=resume.capture_status))
+    return work, intent
+
+
+def _category_hits(text, targets, pattern, cache_path):
+    # 种子品牌也在词典里，同一处命中保留品牌库的细分类目和来源。
+    brands = {}
+    for entry, start, end in brand_resolver.find_cached_brands_in_text(text, cache_path):
+        category = normalize_category_name(entry["category"])
+        if category in targets:
+            sub = f"（{entry['sub_category']}）" if entry.get("sub_category") else ""
+            brands[start, end] = (category, f"识别品牌「{entry['brand']}」→ {category}{sub}（来源：本地品牌库）")
+    found = False
+    for match in pattern.finditer(text):
+        found = True
+        if match.span() not in brands:
+            yield match.span(), match[0], f"工作或项目经历命中类目词「{match[0]}」"
+    for span, (category, reason) in brands.items():
+        yield span, category, reason
+    # 公司主营方向不能覆盖候选人自己对类目经历的否定或弱提及。
+    if found or brands:
+        return
+    for company in resume_agent._load_company_business_aliases():
+        category = next((name for tag in company["businessTags"]
+                         if (name := normalize_category_name(tag)) in targets), None)
+        if not category:
+            continue
+        names = [company["company"], *company.get("aliases", [])]
+        for match in brand_resolver.term_pattern(*names).finditer(text):
+            yield match.span(), category, f"识别公司「{match[0]}」→ {category}（来源：公司知识库）"
+
+
+def _evaluate_product_category(rule: Criterion, resume: ResumeEvidence, judge: SemanticJudge | None = None,
+                               *, llm_client=None, web_search=None, cache_path=None) -> Finding:
+    values = rule.value if isinstance(rule.value, list) else [rule.value]
+    targets = list(dict.fromkeys(normalize_category_name(str(value)) for value in values if str(value).strip()))
+    unknown = Finding(rule.field, rule.value, "UNKNOWN", "缺少可核实的产品或类目经历")
+    if not targets:
+        return unknown
+    work, intent = _category_lines(resume)
+    text = "\n".join(line.quote for line in work)
+    pattern = brand_resolver.term_pattern(*expand_category_terms(targets))
+
+    def finding(status, reason, start, value, method="rule"):
+        line = work[text.count("\n", 0, start)]
+        return Finding(rule.field, rule.value, status, reason, [replace(line, value=value)], method=method)
+
+    negative = weak = None
+    if text:
+        for (start, end), value, reason in _category_hits(text, targets, pattern, cache_path):
+            if _negated(text, start):
+                negative = finding("FAIL", f"明确否定相关经历，{reason}", start, value)
+            elif brand_resolver.category_hedged(text, start, end):
+                weak = finding("PARTIAL", f"仅弱提及，{reason}", start, value)
+            else:
+                return finding("PASS", reason, start, value)
+    if negative or weak:
+        return negative or weak
+    for line in intent:
+        if match := pattern.search(line.quote):
+            return Finding(rule.field, rule.value, "FAIL", "目标类目仅出现在求职意向，缺少实际经历",
+                           [replace(line, value=match[0])])
+    if not text:
+        return unknown
+
+    inferred = brand_resolver.infer_categories_from_work_text(
+        text, targets, llm_client=llm_client, web_search=web_search, cache_path=cache_path,
+    )
+    if inferred:
+        category = inferred["category"]
+        status = "PASS" if category in targets else "FAIL"
+        name = inferred.get("brand") or inferred.get("product") or inferred.get("shop") or inferred["quote"]
+        reason = f"根据工作或项目经历识别「{name}」→ {category}"
+        if inferred.get("source") == "web_search":
+            reason += "（联网核验）"
+        if inferred.get("note"):
+            reason += f"，{inferred['note']}"
+        return finding(status, reason, text.index(inferred["quote"]), category, "llm")
+
+    # 兼容已有的语义评估器，保留原来源名且只提供工作和项目经历。
+    if judge is not None and llm_client is None and not resume_agent._has_llm_config():
+        sources = {key: "\n".join(line.quote for line in work if line.source == key) for key in resume.sources}
+        judged = _semantic(rule, replace(resume, sources=sources), judge)
+        if judged.status in {"PASS", "FAIL"}:
+            evidence = [line for line in work for item in judged.evidence
+                        if line.source == item.source and item.quote in line.quote]
+            if evidence:
+                return replace(judged, evidence=evidence)
+
+    for category in list_category_names():
+        if category in targets:
+            continue
+        other = brand_resolver.term_pattern(*expand_category_terms([category]))
+        for match in other.finditer(text):
+            if not _negated(text, match.start()) and not brand_resolver.category_hedged(text, *match.span()):
+                return finding("FAIL", f"经历中的「{match[0]}」属于非目标类目「{category}」", match.start(), category)
+    return unknown
+
+
+def _deterministic(rule: Criterion, resume: ResumeEvidence, judge: SemanticJudge | None = None,
+                   *, llm_client=None, web_search=None, cache_path=None) -> Finding:
+    if rule.field == "product_category":
+        return _evaluate_product_category(rule, resume, judge, llm_client=llm_client,
+                                          web_search=web_search, cache_path=cache_path)
     if rule.field == "education_mode":
         return _evaluate_education_mode(rule, resume)
     if rule.field == "resume_keywords":
@@ -687,15 +805,19 @@ def combine_status(operator: str, statuses: list[Status]) -> Status:
 
 def evaluate_condition(
     condition: Condition, resume: ResumeEvidence, judge: SemanticJudge | None = None,
-    *, model_findings=None,
+    *, model_findings=None, llm_client=None, web_search=None, cache_path=None,
 ) -> Finding:
     if isinstance(condition, ConditionGroup):
-        children = [evaluate_condition(child, resume, judge, model_findings=model_findings) for child in condition.conditions]
+        children = [evaluate_condition(child, resume, judge, model_findings=model_findings, llm_client=llm_client,
+                                       web_search=web_search, cache_path=cache_path) for child in condition.conditions]
         status = combine_status(condition.operator, [child.status for child in children]) if children else "UNKNOWN"
         evidence = list(dict.fromkeys(item for child in children for item in child.evidence))
         return Finding(condition.operator, None, status, "按子条件的三值结果求值", evidence, children)
     if is_sensitive(condition):
         return Finding(condition.field, None, "UNKNOWN", "不适当条件已排除")
+    if condition.field == "product_category":
+        return _deterministic(condition, resume, judge, llm_client=llm_client,
+                              web_search=web_search, cache_path=cache_path)
     if model_findings is not None:
         from boss_agent.resume_model import requirement_key
 
@@ -724,3 +846,13 @@ def evaluate_condition(
         return model_findings.get(requirement_key(condition)) or Finding(
             condition.field, condition.value, "UNKNOWN", "未取得可核验的 AI 判定", method="llm")
     return _semantic(condition, resume, judge) if condition.operator == "verify" else _deterministic(condition, resume)
+
+
+if __name__ == "__main__":
+    from unittest.mock import Mock
+
+    rule = Criterion("product_category", "has_any", ["美妆个护"], "筛选类目：美妆")
+    client = Mock(return_value={"items": []})
+    for text in ["负责彩妆", "项目经历：UNOVE运营", "了解护肤", "无护肤经验", "负责男装", "运营专员"]:
+        result = evaluate_condition(rule, extract_resume_evidence({"dom": text}), llm_client=client)
+        print(text, result.status, result.reason, [item.quote for item in result.evidence])

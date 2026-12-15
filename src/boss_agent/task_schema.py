@@ -36,7 +36,7 @@ type Condition = Criterion | ConditionGroup
 
 # Retain the field emitted by Phase 01 for previously saved task JSON.
 LEGACY_EXPERIENCE_FIELDS = {"人力资源": "hr_experience_months"}
-MULTI_VALUE_FIELDS = {"tools", "skills", "certificates", "industry_experience", "hands_on_tools"}
+MULTI_VALUE_FIELDS = {"tools", "skills", "certificates", "industry_experience", "hands_on_tools", "product_category"}
 def _graduation_years():
     """BOSS 的毕业年份选项随年份滚动，这里按当前年份生成。"""
     year = date.today().year % 100

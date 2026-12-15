@@ -94,6 +94,16 @@ def _verified_clause(source: Source, major_context: bool) -> list[tuple[str, Con
     def leaf(field, operator, value):
         return Criterion(field, operator, value, source.source_text)
 
+    if "类目" in text or "品类" in text:
+        # 复用本地解析的偏好和多选语义，引用仍指向未经规范化的原文。
+        local = parse_recruitment_task(text)
+        conditions = local.hard_filters + local.soft_preferences
+        if (len(conditions) == 1 and not local.ambiguous_fields and isinstance(conditions[0], Criterion)
+                and conditions[0].field == "product_category"):
+            if local.soft_preferences and re.search(r"必须|硬性", text):
+                return None
+            return [(soft if local.soft_preferences else hard, replace(conditions[0], source=source.source_text))]
+
     if re.fullmatch(r"(?:但\s*)?(?:非必须|不是必须)|(?:不要求|无需)\s*(?:有\s*)?(?:" + HR +
                     r"|(?:AI\s*)?Agent\s*(?:使用|实操|实践)?\s*(?:经验|经历))", text, re.I):
         return []
@@ -516,3 +526,9 @@ def execution_matches(result: ParseResult) -> bool:
 
     return (signature(result.task) == signature(result.legacy_task)
             and result.task.ambiguous_fields == result.legacy_task.ambiguous_fields)
+
+
+if __name__ == "__main__":
+    example = "有美妆类目经验，最好做过服饰或母婴类目"
+    for span in _spans(example):
+        print(span, _verified_clause(span, False))

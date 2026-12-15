@@ -287,6 +287,7 @@ class TaskSnapshots:
             "graduate_status": lambda: op == "equals" and value == "fresh_graduate",
             "skills": lambda: op in {"equals", "one_of", "has_any"} and all(isinstance(item, str) for item in values),
             "tools": lambda: op in {"equals", "one_of", "has_any"} and all(isinstance(item, str) for item in values),
+            "product_category": lambda: op in {"equals", "one_of", "has_any"} and all(isinstance(item, str) and item.strip() for item in values),
         }
         if field in {"experience_months", "hr_experience_months"}:
             return  # load_preview_task validates operators and non-negative values.

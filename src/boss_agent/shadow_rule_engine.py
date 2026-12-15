@@ -47,10 +47,12 @@ REASONS = {
     "EDUCATION_NOT_PROVIDED": "当前记录没有可靠的学历或学习形式证据",
     "EDUCATION_SOURCE_CONFLICT": "同一教育记录存在互斥的教育证据",
     "QUALIFICATION_EVIDENCE_MATCHED": "可追溯事实满足条件",
+    "QUALIFICATION_EVIDENCE_PARTIAL": "仅弱提及，缺少明确实操证据",
     "QUALIFICATION_EVIDENCE_EXCLUDES": "可追溯事实明确不满足条件",
     "QUALIFICATION_EVIDENCE_MISSING": "缺少支持该条件的确定性证据",
     "RULE_SCOPE_UNCLEAR": "当前没有对应的确定性规则或已确认范围",
     "GROUP_PASS": "条件组逻辑满足",
+    "GROUP_PARTIAL": "条件组部分满足",
     "GROUP_FAIL": "条件组逻辑不满足",
     "GROUP_UNKNOWN": "条件组证据不足",
     "GROUP_CONFLICT": "条件组存在未解决的实质性冲突",
@@ -67,6 +69,8 @@ def combine(operator, statuses):
         return decisive
     if all(status == neutral for status in statuses):
         return neutral
+    if "PARTIAL" in statuses and "CONFLICT" not in statuses and (operator == "OR" or "UNKNOWN" not in statuses):
+        return "PARTIAL"
     return "CONFLICT" if "CONFLICT" in statuses else "UNKNOWN"
 
 
@@ -431,7 +435,7 @@ def _evaluate(rule, path, context, facts):
     if rule.field == "hr_experience_months":
         return _hr(rule, path, context)
     if rule.operator == "verify" or rule.field.startswith("experience_months") or rule.field not in {
-        "hands_on_tools", "tools", "skills", "certificates", "graduate_status", "industry_experience",
+        "hands_on_tools", "tools", "skills", "certificates", "graduate_status", "industry_experience", "product_category",
     }:
         return _finding(rule, path, "UNKNOWN", "RULE_SCOPE_UNCLEAR")
     resume = context.candidate.get("structured_evidence")
@@ -443,8 +447,9 @@ def _evaluate(rule, path, context, facts):
         return _finding(rule, path, "UNKNOWN", "EVIDENCE_REFERENCE_INVALID")
     if finding.status == "UNKNOWN" or not ids:
         return _finding(rule, path, "UNKNOWN", "QUALIFICATION_EVIDENCE_MISSING", ids=ids)
-    return _finding(rule, path, finding.status, "QUALIFICATION_EVIDENCE_MATCHED" if finding.status == "PASS" else
-                    "QUALIFICATION_EVIDENCE_EXCLUDES", ids=ids,
+    code = {"PASS": "QUALIFICATION_EVIDENCE_MATCHED", "PARTIAL": "QUALIFICATION_EVIDENCE_PARTIAL",
+            "FAIL": "QUALIFICATION_EVIDENCE_EXCLUDES"}[finding.status]
+    return _finding(rule, path, finding.status, code, ids=ids,
                     observed=[item.value for item in finding.evidence if item.value is not None])
 
 
@@ -467,7 +472,7 @@ def evaluate_shadow(task, report, candidate, dimensions):
     group = ConditionGroup("AND", task.hard_filters)
     assessments = [(record, facts, _evaluate(group, "hard", context, facts))
                    for record, facts in (records.items() if records else [(None, [])])]
-    priority = {"FAIL": 0, "UNKNOWN": 1, "CONFLICT": 2, "PASS": 3}
+    priority = {"FAIL": 0, "UNKNOWN": 1, "CONFLICT": 2, "PARTIAL": 3, "PASS": 4}
     record, facts, hard = max(assessments, key=lambda assessment: priority[assessment[2]["status"]])
     status = hard["status"]
     codes = set(hard["reason_codes"])
@@ -493,3 +498,19 @@ def evaluate_shadow(task, report, candidate, dimensions):
                                         "criteria": finding["children"]} for item, _, finding in assessments if item != record],
             "score": round(sum(item["points"] for item in breakdown.values()), 2) if status == "PASS" else None,
             "evidence": {key: ref for key, ref in context.refs.items() if context.verified([key]) is not None}}
+
+
+if __name__ == "__main__":
+    from boss_agent.candidate_evidence import evidence_report
+    from boss_agent.rule_engine import extract_resume_evidence
+    from boss_agent.task_schema import Criterion, RecruitmentTask
+
+    rule = Criterion("product_category", "has_any", ["美妆个护"], "筛选类目：美妆")
+    task = RecruitmentTask("运营", [rule], [], None, None, "screen")
+    for text in ["项目经历：UNOVE运营", "工作经历：仅了解彩妆"]:
+        sources = {"dom": text}
+        candidate = dict(candidate_id="demo", capture_status="complete", capture_warnings=[], sources=sources,
+                         structured_evidence=extract_resume_evidence(sources))
+        report = evidence_report(candidate, "demo", date.today(), task=task)
+        result = evaluate_shadow(task, report, candidate, [])
+        print(text, result["status"], result["criteria"][0]["evidence_ids"])

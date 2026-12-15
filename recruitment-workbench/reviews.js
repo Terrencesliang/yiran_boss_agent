@@ -159,6 +159,10 @@ function screeningReasons(row) {
     reasons.push("筛选依据缺少可核对的简历原文");
   function addConditions(items) {
     for(const item of items) {
+      if(item.status==="PARTIAL") {
+        reasons.push(candidateRequirement(item)+"（部分符合）");
+        continue;
+      }
       if(item.status!==row.official_status || item.status==="PASS") continue;
       if(item.field==="AND" && item.children?.length) {
         addConditions(item.children);
@@ -168,7 +172,8 @@ function screeningReasons(row) {
         item.children.every(child=>["major","major_group"].includes(child.field));
       const toolGroup=item.field==="OR" && item.children?.length &&
         item.children.every(child=>child.field==="hands_on_tools");
-      const name=majorGroup?"专业":toolGroup?"实操工具":conditionNames[item.field] || fields[item.field] || "招聘条件";
+      const name=item.field==="product_category"?candidateRequirement(item):
+        majorGroup?"专业":toolGroup?"实操工具":conditionNames[item.field] || fields[item.field] || "招聘条件";
       if(item.status==="FAIL") reasons.push(name+"不符合要求");
       if(item.status==="UNKNOWN") reasons.push(
         item.field==="hr_experience_months" && row.hr_review_hint ? row.hr_review_hint :
@@ -247,7 +252,8 @@ function reviewPage(differences=false) {
     unknownCount?"其中 "+unknownCount+" 人未提供证据":""],["采集失败",data.summary.CAPTURE_FAILED,"",""],
     ["已复核",(data.reviewed_count ?? 0)+" / "+(data.checked ?? 0),"",""]];
   if(differences) stats.unshift(["新旧差异",data.different_count,"",""]);
-  const statusOptions=[["PASS","符合"],["FAIL","不符合"],["UNKNOWN","未提供证据"],["CAPTURE_FAILED","采集失败"]];
+  const statusOptions=[["PASS","符合"],["PARTIAL","部分符合"],["FAIL","不符合"],["UNKNOWN","未提供证据"],["CAPTURE_FAILED","采集失败"]];
+  if(data.summary.PARTIAL)stats.splice(1,0,["部分符合",data.summary.PARTIAL,"",""]);
   const filter=(field,label,options)=>'<label>'+label+' <select data-review-filter="'+field+'">'+
     reviewOptions([["","全部"],...options],reviewState.filters[field])+'</select></label>';
   const filters=differences?"":'<div class="review-filters">'+
@@ -511,7 +517,7 @@ function timelinePanel(data,evidence,fragments) {
 }
 const expectedLabels={full_time:"全日制",part_time:"非全日制",secondary:"中专",bachelor:"本科",associate:"大专",master:"硕士",doctorate:"博士"};
 const extraFieldNames={job_related_requirement:"岗位相关要求",job_related_preference:"加分项",
-  resume_keywords:"关键词",industry_experience:"行业经验",experience_months:"相关经验"};
+  resume_keywords:"关键词",industry_experience:"行业经验",experience_months:"相关经验",product_category:"筛选类目"};
 function cleanValue(value) {
   return String(value ?? "").replace(/^[:：]\s*/,"").replace(/\s+/g," ").trim();
 }
@@ -526,6 +532,7 @@ function candidateRequirement(item,rule) {
   const name=detail?baseName+"（"+detail+"）":baseName;
   const value=item.expected ?? rule?.value;
   const labels=Array.isArray(value)?value:[value];
+  if(base==="product_category")return name+"："+labels.map(cleanValue).join(" 或 ");
   const expected=labels.map(value=>expectedLabels[cleanValue(value)] || reviewDisplay(cleanValue(value)));
   if(base==="experience_months")return name+"："+expected.join("、")+" 个月";
   if(["job_related_requirement","job_related_preference","resume_keywords"].includes(base))
@@ -644,11 +651,12 @@ function shadowPanel(row) {
     }).join("")+'</ul></section>';
 }
 const reasonIcons={
+  PARTIAL:'<svg class="reason-svg" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M5.5 8h5"/></svg>',
   PASS:'<svg class="reason-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8"/></svg>',
   FAIL:'<svg class="reason-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>',
   UNKNOWN:'<svg class="reason-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.7 5.8a2.3 2.3 0 1 1 3.5 2c-.7.4-1.2.9-1.2 1.8v.4"/><circle cx="8" cy="12.3" r=".85" fill="currentColor" stroke="none"/></svg>',
 };
-const reasonOrder={PASS:0,FAIL:1,UNKNOWN:2};
+const reasonOrder={PASS:0,PARTIAL:1,FAIL:2,UNKNOWN:3};
 function reasonItemLabel(item) {
   return candidateRequirement(item).replace(/^(?:岗位相关要求|加分项)\s*[:：]\s*/,"");
 }
@@ -659,6 +667,7 @@ function mergeEducationReasonEntries(entries) {
   const levelItem=entries[levelIdx].item;
   const modeItem=entries[modeIdx].item;
   const statuses=[levelItem.status,modeItem.status];
+  if(statuses.includes("PARTIAL"))return entries;
   const mergedStatus=statuses.includes("FAIL")?"FAIL":statuses.includes("UNKNOWN")?"UNKNOWN":"PASS";
   const primary=mergedStatus==="FAIL"?(modeItem.status==="FAIL"?modeItem:levelItem):
     mergedStatus==="UNKNOWN"?(modeItem.status==="UNKNOWN"?modeItem:levelItem):levelItem;
@@ -689,24 +698,26 @@ function reasonLines(row) {
     ...(row.preference_criteria || []).map(item=>({item,bonus:true})),
   ]);
   if(!entries.length)return "";
-  // 按已满足、不符合、待核实排序，保持同状态内原有顺序便于快速扫读
+  // 保持同状态内原有顺序便于快速扫读
   const sorted=entries.map((entry,index)=>({...entry,index})).sort((a,b)=>
-    (reasonOrder[a.item.status] ?? 2)-(reasonOrder[b.item.status] ?? 2) || a.index-b.index);
-  const counts={PASS:0,FAIL:0,UNKNOWN:0};
+    (reasonOrder[a.item.status] ?? 3)-(reasonOrder[b.item.status] ?? 3) || a.index-b.index);
+  const counts={PASS:0,PARTIAL:0,FAIL:0,UNKNOWN:0};
   const lines=sorted.map(({item,bonus})=>{
-    const status=reasonIcons[item.status]?item.status:"UNKNOWN";
+    const status=Object.hasOwn(reasonIcons,item.status)?item.status:"UNKNOWN";
     counts[status]+=1;
     const label=item._combinedLabel || reasonItemLabel(item);
     const quoteEntry=(item.evidence_ids || [])
       .map(id=>row.evidence?.[id]?.quote?{id,ref:row.evidence[id]}:null).find(Boolean);
     let detail=String(item.reason || "").trim();
-    const generic=!detail || /三值|求值|子条件|按子条件/.test(detail);
-    if(generic)detail=status==="PASS"?"简历原文可支持该条件":"简历中未找到可核对的相关描述";
+    const generic=!detail || (item.field!=="product_category" && /三值|求值|子条件/.test(detail));
+    if(generic)detail=status==="PASS"?"简历原文可支持该条件":status==="PARTIAL"?"简历仅支持部分要求":"简历中未找到可核对的相关描述";
     const cleaned=detail.replace(/[，,。.;；]+$/,"");
     const hasEnding=status==="PASS"?/(满足要求|符合要求|符合条件)$/.test(cleaned):
       status==="FAIL"?/(不符合|未满足|不通过)$/.test(cleaned):/(待人工确认|待确认|待核实)$/.test(cleaned);
-    const tail=hasEnding?"。":status==="PASS"?"，满足要求。":status==="FAIL"?"，不符合。":"，待人工确认。";
-    const quoteHtml=status==="PASS" && quoteEntry?
+    const tail=status==="PARTIAL" || hasEnding?"。":status==="PASS"?"，满足要求。":status==="FAIL"?"，不符合。":"，待人工确认。";
+    const categoryChecks=reviewFlatten(item.children || []).filter(child=>child.field==="product_category").map(child=>
+      '<p class="reason-text">'+pill(child.status)+' '+escape(candidateRequirement(child))+'：'+escape(child.reason || "未记录核验原因")+'</p>').join("");
+    const quoteHtml=(status==="PASS" || status==="PARTIAL") && quoteEntry?
       '<p class="reason-quote"><button type="button" class="reason-quote-ref" data-review-ref="'+escape(quoteEntry.id)+
       '" data-source="'+escape(quoteEntry.ref.source_type || "")+'">原文</button><span>'+
       escape(String(quoteEntry.ref.quote).replace(/\s+/g," ").slice(0,160))+'</span></p>':"";
@@ -714,12 +725,14 @@ function reasonLines(row) {
       '<span class="reason-icon" aria-hidden="true">'+reasonIcons[status]+'</span>'+
       '<div class="reason-content"><p class="reason-text">'+
         (bonus?'<span class="reason-kind">加分</span>':'')+
+        (status==="PARTIAL"?pill(status):"")+
         '<strong class="reason-label">'+escape(label)+'：</strong>'+
-        '<span class="reason-detail">'+escape(cleaned+tail)+'</span></p>'+quoteHtml+
+        '<span class="reason-detail">'+escape(cleaned+tail)+'</span></p>'+categoryChecks+quoteHtml+
       '</div></li>';
   }).join("");
   const summaryChips=[
     counts.PASS?'<span class="reason-stat is-pass">已满足 '+counts.PASS+'</span>':"",
+    counts.PARTIAL?'<span class="reason-stat is-partial">部分符合 '+counts.PARTIAL+'</span>':"",
     counts.FAIL?'<span class="reason-stat is-fail">不符合 '+counts.FAIL+'</span>':"",
     counts.UNKNOWN?'<span class="reason-stat is-unknown">待核实 '+counts.UNKNOWN+'</span>':"",
   ].filter(Boolean).join("");
@@ -782,7 +795,7 @@ function renderReviewDetail() {
       '<section class="candidate-card candidate-match"><h3>岗位要求与匹配情况</h3>'+
       '<p class="muted candidate-rule">'+escape(policyText(row))+'</p>'+
       candidateChecks(row.official_criteria,task.hard_filters)+
-      (row.preference_criteria?.length?'<h4>加分项</h4>'+candidateChecks(row.preference_criteria):'')+'</section>':'')+
+      (row.preference_criteria?.length?'<h4>加分项</h4>'+candidateChecks(row.preference_criteria,task.soft_preferences):'')+'</section>':'')+
     '</div></div><div class="candidate-proof-grid"><section class="candidate-card candidate-experience">'+timelinePanel(raw,evidence,fragments)+
     '</section><section class="candidate-card" id="candidate-section-resume" tabindex="-1">'+resumePanel(row,fragments)+'</section></div>'+
     '<div class="candidate-proof-grid">'+

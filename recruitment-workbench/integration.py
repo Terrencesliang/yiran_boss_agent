@@ -15,6 +15,8 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from boss_agent.brand_resolver import delete_brand_entry, load_brand_cache, upsert_brand_entry
+from boss_agent.category_catalog import list_category_names, load_category_catalog, normalize_category_name
 from boss_agent.chrome_debug import (
     BOSS_JOB_STATE_PRIORITY,
     ChromeDebugClient,
@@ -71,6 +73,8 @@ def _epoch(value):
 
 
 class Workbench:
+    brand_cache_path = None
+
     def __init__(self, directory, agent_root, endpoint, mock_dir=None, *, shadow_preview=False, demo=False, model_only=False):
         self.model_only = model_only
         self.directory = directory
@@ -134,6 +138,7 @@ class Workbench:
             return {"jobs": [dict(job) for job in self.state["jobs"]],
                     "published_jobs": list(self.state["published_jobs"]),
                     "job_records": self.snapshots.jobs(),
+                    "category_catalog": load_category_catalog(),
                     "runs": [{k: v for k, v in run.items() if not k.startswith("_")}
                              for run in reversed(self.state["runs"][-60:])
                              if not run.get("_snapshot_execution") or run["_snapshot_execution"]["owner"] == owner],
@@ -148,6 +153,29 @@ class Workbench:
 
     def client(self):
         return ChromeDebugClient(self.endpoint, mock_dir=self.mock_dir)
+
+    def list_brand_categories(self):
+        cache = load_brand_cache(self.brand_cache_path)
+        brands = sorted(cache["brands"].values(), key=lambda item: item["brand"].casefold())
+        return {"version": cache["version"], "brands": brands, "categories": list_category_names()}
+
+    def save_brand_category(self, payload):
+        brand = (payload.get("brand") or "").strip()
+        category = normalize_category_name(payload.get("category") or "")
+        if not brand or not category:
+            raise ValueError("品牌和类目不能为空")
+        entry = upsert_brand_entry(
+            brand, category, sub_category=(payload.get("sub_category") or "").strip(),
+            note=(payload.get("note") or "").strip(), cache_path=self.brand_cache_path,
+        )
+        return {"entry": entry, "brands": self.list_brand_categories()["brands"]}
+
+    def remove_brand_category(self, payload):
+        brand = (payload.get("brand") or "").strip()
+        if not brand:
+            raise ValueError("品牌不能为空")
+        deleted = delete_brand_entry(brand, cache_path=self.brand_cache_path)
+        return {"deleted": deleted, "brands": self.list_brand_categories()["brands"]}
 
     def save_job_policy(self, payload):
         job_id = str(payload.get("job_id") or "").strip()
@@ -481,6 +509,91 @@ class Workbench:
                        hard_filters=[*task.hard_filters, *added_hard],
                        soft_preferences=[*task.soft_preferences, *added_soft],
                        reference_conditions=[*task.reference_conditions, *pending])
+
+    @staticmethod
+    def _product_category_selection(product_categories):
+        categories = (product_categories or {}).get("categories") or []
+        if not isinstance(categories, list) or not all(isinstance(name, str) for name in categories):
+            raise ValueError("筛选类目必须是名称列表")
+        names = [name.strip() for name in categories if name.strip()]
+        if not names:
+            return None
+        level = product_categories.get("level", "hard")
+        weight = product_categories.get("weight", 1)
+        must_pass = product_categories.get("must_pass", False)
+        if level not in ("hard", "soft"):
+            raise ValueError("筛选类目级别无效")
+        if type(weight) is not int or not 1 <= weight <= 10 or type(must_pass) is not bool:
+            raise ValueError("筛选类目权重或必须满足标记无效")
+        normalized = list(dict.fromkeys(map(normalize_category_name, names)))
+        prefix = "偏好类目：" if level == "soft" else "筛选类目："
+        return Criterion("product_category", "has_any", normalized, source=prefix + "、".join(names),
+                         weight=weight, must_pass=must_pass)
+
+    @staticmethod
+    def _matching_category(task, selection):
+        # 组合条件内的类目可能受“或”“非”约束，不能替代独立勾选的条件。
+        names = set(selection.value)
+        for group in ("hard_filters", "soft_preferences"):
+            for index, rule in enumerate(getattr(task, group)):
+                if (isinstance(rule, Criterion) and rule.field == "product_category" and rule.operator == "has_any"
+                        and set(map(normalize_category_name, rule.value)) == names):
+                    return group, index
+        return None
+
+    @classmethod
+    def category_request_text(cls, text, product_categories, task=None):
+        """只在原文没有等价独立条件时，给快照补上勾选原文。"""
+        selection = cls._product_category_selection(product_categories)
+        if not selection or selection.source in text.splitlines():
+            return text
+        if task and cls._matching_category(task, selection):
+            return text
+        return f"{text}\n{selection.source}" if text.strip() else selection.source
+
+    @staticmethod
+    def _anchor_product_category(metadata, category, rule, raw_text, *, existing):
+        entries = metadata.setdefault("criteria_sources", [])
+        entry = None
+        if existing:
+            entry = next((item for item in entries if item.get("field") == rule.field
+                          and item.get("category") == category and item.get("operator") == rule.operator
+                          and set(item["value"]) == set(rule.value)), None)
+            if entry and entry.get("sources"):
+                return
+        if entry is None:
+            entry = {"category": category, "field": rule.field, "operator": rule.operator,
+                     "value": rule.value, "sources": [], "explanation": "工作台勾选的筛选类目"}
+            entries.append(entry)
+        # 规则解析会把全角冒号转为半角，快照仍需引用原文。
+        start = raw_text.replace("：", ":").rfind(rule.source.replace("：", ":"))
+        if start >= 0:
+            end = start + len(rule.source)
+            entry["sources"] = [{"source_text": raw_text[start:end], "start": start, "end": end}]
+            entry["needs_clarification"] = False
+
+    @classmethod
+    def apply_product_categories(cls, task, product_categories, *, metadata=None, raw_text=""):
+        selection = cls._product_category_selection(product_categories)
+        if not selection:
+            return task
+        match = cls._matching_category(task, selection)
+        if match:
+            group, index = match
+            conditions = list(getattr(task, group))
+            rule = conditions[index]
+            conditions[index] = replace(rule, weight=selection.weight, must_pass=selection.must_pass)
+        else:
+            group = "soft_preferences" if product_categories.get("level") == "soft" else "hard_filters"
+            rule = selection
+            conditions = [*getattr(task, group), rule]
+
+        if metadata is not None:
+            category = "hard" if group == "hard_filters" else "preference"
+            if not match and rule.source not in raw_text:
+                raw_text = cls.category_request_text(raw_text, product_categories)
+            cls._anchor_product_category(metadata, category, rule, raw_text or rule.source, existing=bool(match))
+        return replace(task, **{group: conditions})
 
     def auto_greet_task(self, task, enabled):
         """工作台开关视为“联系符合者”的明确意图，补足发起联系所需的任务字段。"""

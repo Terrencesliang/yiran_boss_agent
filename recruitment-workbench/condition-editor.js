@@ -1,6 +1,6 @@
 const editorFields={
   education_level:"最低学历",major_group:"专业范围",major:"具体专业",hr_experience_months:"人力资源经验",
-  experience_months:"工作经验",job_related_requirement:"必备经历",job_related_preference:"优先经历",
+  experience_months:"工作经验",product_category:"筛选类目",job_related_requirement:"必备经历",job_related_preference:"优先经历",
 };
 const degreeOptions={secondary:"中专",associate:"大专",bachelor:"本科",master:"硕士",doctorate:"博士"};
 const listOptions=(entries,selected)=>entries.map(([value,label])=>'<option value="'+escape(value)+'"'+
@@ -42,6 +42,8 @@ function conditionEditor() {
     if(item.field==="education_level") {
       controls=select(path,"operator",[["gte","至少"],["equals","仅限"]],item.operator,"学历要求")+
         select(path,"value",Object.entries(degreeOptions),item.value,"学历");
+    } else if(item.field==="product_category") {
+      controls=input(path,"categories",item.value.join("、"),"类目（逗号或顿号分隔，满足任一项）");
     } else if(item.field==="major_group") {
       controls=select(path,"value",[["","选择专业类"],...[...new Set([...groups,item.value])].filter(Boolean).map(value=>[value,value])],item.value,"专业类");
     } else if(item.field==="major" && item.operator==="equals") {
@@ -82,7 +84,10 @@ function conditionEditor() {
     editorFooter(false)+'</form>';
 }
 function editorFooter(advanced) {
-  return '<label>修改理由<input name="reason" required maxlength="500" value="'+escape(state.editPlan.reason)+'" placeholder="例如：将最低学历调整为本科"></label>'+
+  const categories=!advanced && [...state.editPlan.hard,...state.editPlan.soft].some(item=>item.field==="product_category");
+  return (categories?'<div class="notice"><p>仅修改独立类目时，可将类目回填到任务并生成新快照。额外的类目条件将分行写入核心要求或加分项，重新解析不记录修改理由。</p>'+
+    '<button type="button" class="button is-primary" data-editor-categories'+(state.plan.changing?' disabled':'')+'>应用类目并重新解析</button></div>':"")+
+    '<label>修改理由<input name="reason" required maxlength="500" value="'+escape(state.editPlan.reason)+'" placeholder="例如：将最低学历调整为本科"></label>'+
     '<div class="controls"><button class="button is-primary" type="submit" '+(state.plan.changing?"disabled":"")+'>'+
     (state.plan.changing?"正在保存…":"保存条件修改")+'</button><button class="button" type="button" data-editor-cancel>取消</button>'+
     '<button class="button subtle" type="button" data-editor-advanced>'+(advanced?"返回表单":"高级编辑")+'</button></div>';
@@ -102,6 +107,9 @@ function syncEditor(event) {
     else if(!Array.isArray(item.value) && target.value==="between")item.value=[0,item.value];
     item.operator=target.value;
     if(event.type==="change" && !item.conditions)updatePlanResult();
+  } else if(property==="categories") {
+    item.operator="has_any";
+    item.value=categoryList(target.value);
   } else if(property==="number")item.value=target.value===""?null:Number(target.value);
   else if(property==="lower" || property==="upper")item.value[property==="lower"?0:1]=target.value===""?null:Number(target.value);
   else if(property==="must_pass") {
@@ -113,9 +121,55 @@ function syncEditor(event) {
     item.weight=Number.isFinite(val) && val>=1 ? Math.round(val) : 1;
   } else item.value=target.value;
 }
+// 快照修订接口暂不支持类目。只在其他条件未改动时，允许显式回填并重新解析。
+function applyEditorCategories(edit) {
+  const task=state.plan.task;
+  const other=items=>JSON.stringify(items.filter(item=>item.field!=="product_category"));
+  if(other(edit.hard)!==other(task.hard_filters) || other(edit.soft)!==other(task.soft_preferences) ||
+      state.plan.parsing_metadata?.mode==="human_override")
+    throw new Error("重新解析会丢失其他人工修改，请在任务表单中调整条件。");
+  const drafts=[];
+  for(const level of ["hard","soft"]) {
+    for(const item of edit[level].filter(item=>item.field==="product_category")) {
+      if(!item.value.length)throw new Error("请填写每条筛选类目的名称。");
+      drafts.push(categoryDraft({...item,level,categories:item.value,weight:item.weight ?? 1}));
+    }
+  }
+  ensureMatrixRows();
+  const normalize=text=>String(text || "").normalize("NFKC").trim();
+  const sources=[...task.hard_filters,...task.soft_preferences].filter(item=>item.field==="product_category")
+    .map(item=>normalize(item.source));
+  const keep=row=>{
+    const index=sources.indexOf(normalize(row.text));
+    if(index<0)return true;
+    sources.splice(index,1);
+    return false;
+  };
+  const core=state.matrixCore.filter(keep),bonus=state.matrixBonus.filter(keep);
+  if(sources.some(source=>source!==normalize(categorySource())))
+    throw new Error("类目包含在其他要求中，请在任务表单中修改对应原文。");
+  const [first,...extra]=drafts;
+  for(const draft of extra) {
+    const rows=draft.level==="hard"?core:bonus;
+    rows.push({text:categorySource(draft),weight:draft.weight,must_pass:draft.must_pass});
+  }
+  state.matrixCore=core.length?core:null;
+  state.matrixBonus=bonus.length?bonus:null;
+  syncMatrixToLines();
+  state.productCategories=first;
+  $("#requirements-slot").innerHTML=requirementsEditor(activePolicyMode());
+  categoryChanged();
+}
 function handleEditorClick(data) {
   const edit=state.editPlan;
   if(!edit || state.plan.changing)return;
+  if(Object.hasOwn(data,"editorCategories")) {
+    const invalid=$("#revise-plan [data-editor-path]:invalid");
+    if(invalid)return invalid.reportValidity();
+    try {applyEditorCategories(edit);}
+    catch(error) {state.plan.actionError=error.message;updatePlanResult();}
+    return;
+  }
   if(Object.hasOwn(data,"editorCancel"))state.editPlan=false;
   else if(Object.hasOwn(data,"editorAdvanced")) {
     edit.advanced=!edit.advanced;
@@ -124,6 +178,7 @@ function handleEditorClick(data) {
     const [source,index]=editorNode(data.editorMove);
     const [item]=source.splice(index,1);
     const target=data.editorMove.startsWith("hard.")?"soft":"hard";
+    if(item.field==="product_category" && target==="soft")item.must_pass=false;
     if(["job_related_requirement","job_related_preference"].includes(item.field))item.field=target==="hard"?"job_related_requirement":"job_related_preference";
     edit[target].push(item);
   } else if(data.editorGroup) {
@@ -131,7 +186,7 @@ function handleEditorClick(data) {
   } else if(data.editorAdd)edit.addTo=data.editorAdd;
   else if(Object.hasOwn(data,"editorInsert")) {
     const field=$("#editor-add-field").value;
-    const defaults={education_level:["gte","bachelor"],major_group:["equals",""],major:["equals",""],
+    const defaults={education_level:["gte","bachelor"],major_group:["equals",""],major:["equals",""],product_category:["has_any",[]],
       hr_experience_months:["between",[0,12]],experience_months:["between",[0,12]],job_related_requirement:["verify",""]};
     let [operator,value]=defaults[field];
     edit[edit.addTo].push({field:field==="job_related_requirement" && edit.addTo==="soft"?"job_related_preference":field,
@@ -150,6 +205,9 @@ function editedConditions(form) {
   function validate(item) {
     if(item?.conditions){item.conditions.forEach(validate);return;}
     if(!item || item.value==="" || item.value==null)throw new Error("请填写每条条件的取值。");
+    if(item.field==="product_category" && (item.operator!=="has_any" || !Array.isArray(item.value) ||
+        !item.value.length || item.value.some(name=>typeof name!=="string" || !name.trim())))
+      throw new Error("筛选类目需使用 has_any，且至少填写一个类目名称。");
     if(item.operator==="between" && (!Array.isArray(item.value) || item.value.length!==2 ||
         item.value.some(value=>!Number.isInteger(value) || value<0) || item.value[0]>item.value[1]))
       throw new Error("最少月数不能大于最多月数，且必须是非负整数。");

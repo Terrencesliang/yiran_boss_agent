@@ -21,6 +21,7 @@ AGENT_ROOT = ROOT / "boss-agent" if (ROOT / "boss-agent" / "src").is_dir() else 
 AGENT = AGENT_ROOT / "src"
 sys.path.insert(0, str(AGENT))
 
+from boss_agent.category_catalog import load_category_catalog
 from boss_agent.semantic_task_parser import execution_matches, parse_task_with_metadata
 from boss_agent.job_agent import load_local_llm_env
 from boss_agent.task_planner import plan_recruitment_task
@@ -175,13 +176,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/browser":
             self.reply(self.server.workbench.browser_status())
             return
-        if path == "/api/reports":
+        if path == "/api/categories":
+            self.reply(load_category_catalog())
+            return
+        if path in {"/api/reports", "/api/brand-categories"}:
             try:
                 self.review_owner()
+                if path == "/api/brand-categories":
+                    self.reply(self.server.workbench.list_brand_categories())
+                else:
+                    self.reply([] if getattr(self.server.workbench, "mock_dir", None) is not None else local_reports())
             except ReviewAccessError as error:
                 self.reply({"error": str(error)}, 403)
-                return
-            self.reply([] if getattr(self.server.workbench, "mock_dir", None) is not None else local_reports())
+            except (TypeError, ValueError, KeyError, AttributeError) as error:
+                self.reply({"error": str(error)}, 400)
             return
         if path == "/api/catalog":
             self.reply(json.loads((AGENT / "boss_agent" / "undergraduate_majors.json").read_text(encoding="utf-8")))
@@ -215,7 +223,12 @@ class Handler(BaseHTTPRequestHandler):
         plan_action = re.fullmatch(r"/api/plans/([a-f0-9]{32})/(confirm|revise|revoke|resize)", self.path)
         cancel_run = re.fullmatch(r"/api/runs/([A-Za-z0-9_-]{1,64})/cancel", self.path)
         run, study = RUN_REVIEW.fullmatch(self.path), STUDY_REVIEW.fullmatch(self.path)
-        if not (plan_action or cancel_run or run or study) and self.path not in {"/api/plan","/api/jobs","/api/runs","/api/scheduler","/api/disposition","/api/plans/invalidate","/api/browser/connect","/api/knowledge-faq","/api/job-policy","/api/job-requirements","/api/job-requirements/sync","/api/rewrite","/api/jd-import"}:
+        if not (plan_action or cancel_run or run or study) and self.path not in {
+            "/api/plan", "/api/jobs", "/api/runs", "/api/scheduler", "/api/disposition", "/api/plans/invalidate",
+            "/api/browser/connect", "/api/knowledge-faq", "/api/job-policy", "/api/job-requirements",
+            "/api/job-requirements/sync", "/api/rewrite", "/api/jd-import",
+            "/api/brand-categories", "/api/brand-categories/delete",
+        }:
             self.send_error(404)
             return
         origin = self.headers.get("Origin")
@@ -279,6 +292,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(workspace.connect_browser())
                     return
                 result = {
+                    "/api/brand-categories": lambda: workspace.save_brand_category(payload),
+                    "/api/brand-categories/delete": lambda: workspace.remove_brand_category(payload),
                     "/api/jobs": lambda: workspace.save_job(payload),
                     "/api/runs": lambda: workspace.enqueue(payload["action"], payload,
                                                           owner=owner if payload["action"] in {"preview", "greet"} else None),
@@ -287,7 +302,8 @@ class Handler(BaseHTTPRequestHandler):
                 }[self.path]()
                 self.reply(result)
                 return
-            text, job = payload["request"], payload.get("job", "")
+            text, job = payload.get("request") or "", payload.get("job", "")
+            product_categories = payload.get("product_categories")
             record = None
             if "job_id" in payload:
                 tab, generation = self.tab_revision(payload)
@@ -296,6 +312,8 @@ class Handler(BaseHTTPRequestHandler):
                 job = record["job_name"]
             elif job not in workspace.overview()["published_jobs"]:
                 raise ValueError("请选择已同步的 BOSS 岗位。")
+            if product_categories and not text.strip():
+                text = workspace.category_request_text(text, product_categories)
             model_only = getattr(self.server, "model_only", False)
             if model_only and payload.get("force_rule") is True:
                 parsed = parse_task_with_metadata(text, enabled=False)
@@ -338,6 +356,10 @@ class Handler(BaseHTTPRequestHandler):
             # 仅在智能矩阵权重模式下，将前端逐行配置的必须满足标记与 10 分制权重回写到解析条件
             if task.decision_mode == "matrix":
                 task = apply_matrix_weights(task, payload.get("core_weights"), payload.get("bonus_weights"))
+            # 勾选项独立于文本行，最后绑定以免矩阵按行号兜底时覆盖其权重。
+            if product_categories:
+                text = workspace.category_request_text(text, product_categories, task)
+                task = workspace.apply_product_categories(task, product_categories, metadata=parsed.metadata, raw_text=text)
             task = load_preview_task(task.to_dict())
             plan = plan_recruitment_task(task, preview_only=True)
             result = {"task": task.to_dict(), "plan": plan, "parsing_metadata": parsed.metadata}

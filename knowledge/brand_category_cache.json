@@ -1,0 +1,45 @@
+{
+  "version": "v1",
+  "brands": {
+    "unove": {
+      "brand": "UNOVE", "category": "美妆个护", "sub_category": "护发/个护",
+      "source": "seed", "confidence": "high", "note": "韩国护发个护品牌"
+    },
+    "卡诗": {
+      "brand": "卡诗", "category": "美妆个护", "sub_category": "洗护/护发",
+      "source": "seed", "confidence": "high", "note": "专业洗护发品牌"
+    },
+    "spes": {
+      "brand": "Spes", "category": "美妆个护", "sub_category": "洗护/个护",
+      "source": "seed", "confidence": "high", "note": "头皮护理品牌"
+    },
+    "珀莱雅": {
+      "brand": "珀莱雅", "category": "美妆个护", "sub_category": "护肤",
+      "source": "seed", "confidence": "high", "note": "国产护肤品牌"
+    },
+    "优衣库": {
+      "brand": "优衣库", "category": "服饰鞋包", "sub_category": "服装",
+      "source": "seed", "confidence": "high", "note": "休闲服装品牌"
+    },
+    "三只松鼠": {
+      "brand": "三只松鼠", "category": "食品饮料", "sub_category": "坚果/零食",
+      "source": "seed", "confidence": "high", "note": "休闲食品品牌"
+    },
+    "贝亲": {
+      "brand": "贝亲", "category": "母婴", "sub_category": "喂养用品",
+      "source": "seed", "confidence": "high", "note": "婴儿用品品牌"
+    },
+    "anker": {
+      "brand": "Anker", "category": "3C数码", "sub_category": "数码配件",
+      "source": "seed", "confidence": "high", "note": "充电设备及配件品牌"
+    },
+    "宜家": {
+      "brand": "宜家", "category": "家居百货", "sub_category": "家具/家居用品",
+      "source": "seed", "confidence": "high", "note": "家具及家居用品品牌"
+    },
+    "swisse": {
+      "brand": "Swisse", "category": "大健康", "sub_category": "营养保健",
+      "source": "seed", "confidence": "high", "note": "膳食补充剂品牌"
+    }
+  }
+}
