@@ -3115,7 +3115,7 @@ def test_dispatch_human_mouse_wheel_emits_moves_and_split_wheel_ticks(monkeypatc
     fake_ws.close.assert_called_once()
 
 
-def test_recommend_preview_human_delay_defaults_to_4_to_6_seconds(monkeypatch) -> None:
+def test_recommend_preview_human_delay_defaults_to_2_seconds(monkeypatch) -> None:
     from boss_agent.recommend_preview import _human_delay
 
     monkeypatch.delenv("BOSS_AGENT_CANDIDATE_DELAY_MIN", raising=False)
@@ -3123,7 +3123,65 @@ def test_recommend_preview_human_delay_defaults_to_4_to_6_seconds(monkeypatch) -
     client = ChromeDebugClient(endpoint="http://127.0.0.1:9222")
 
     samples = [_human_delay(client) for _ in range(20)]
-    assert all(4.0 <= value <= 6.0 for value in samples)
+    assert all(value == 2.0 for value in samples)
+
+
+def test_collect_current_view_closes_detail_before_waiting_for_unqualified_candidate(monkeypatch) -> None:
+    from boss_agent.recommend_preview import CaptureBatch, _collect_current_view
+
+    events: list[str] = []
+
+    class FakeClient:
+        mock_dir = None
+
+        def capture_recommend_candidates(self, max_count=60, url_contains="/web/chat/recommend"):
+            return {"candidates": [{"candidateId": "geek-1", "candidateName": "张三", "summary": "3年 本科"}]}
+
+        def close_recommend_detail(self, url_contains="/web/chat/recommend"):
+            events.append("close")
+            return {"closed": True, "verifiedClosed": True, "after": {"detailOpen": False}}
+
+        def open_recommend_candidate(self, candidate_id, url_contains="/web/chat/recommend", strict_identity=True):
+            events.append("open")
+            return {"opened": True, "candidateId": candidate_id}
+
+        def capture_candidate_resume(self, url_contains="/web/chat/recommend", expected_candidate_id=None):
+            events.append("capture")
+            return {
+                "detailOpen": True,
+                "captureStatus": "ready",
+                "detailCandidateId": expected_candidate_id,
+                "candidateName": "张三",
+                "education": "本科",
+                "yearsOfExperience": "3年",
+                "expectedTitle": "运营",
+                "fullDomText": "张三 本科 3年工作经历 期望职位 运营 2021-2024 某公司 运营专员 负责店铺日常运营与活动策划 2017-2021 某大学 工商管理 本科",
+            }
+
+    monkeypatch.setattr("boss_agent.recommend_preview.time.sleep", lambda seconds: events.append(f"sleep:{seconds}"))
+    monkeypatch.delenv("BOSS_AGENT_CANDIDATE_DELAY_MIN", raising=False)
+    monkeypatch.delenv("BOSS_AGENT_CANDIDATE_DELAY_MAX", raising=False)
+
+    batch = CaptureBatch()
+    _collect_current_view(
+        FakeClient(),
+        batch,
+        budget=1,
+        url_contains="/web/chat/recommend",
+        job_id="job-1",
+        delay=0,
+        on_candidate=lambda _batch, _candidate: events.append("evaluate_unqualified"),
+    )
+
+    assert events == ["close", "open", "capture", "evaluate_unqualified", "close", "sleep:2.0"]
+
+
+def test_close_recommend_detail_expression_excludes_greet_button_overlap() -> None:
+    from boss_agent.chrome_debug import build_close_recommend_detail_expression_v2
+
+    expr = build_close_recommend_detail_expression_v2(locate_only=True)
+    assert "isSafeCloseButton" in expr
+    assert "overlapsGreet" in expr
 
 
 def test_canvas_ready_and_detail_expressions_avoid_to_data_url_and_mojibake() -> None:

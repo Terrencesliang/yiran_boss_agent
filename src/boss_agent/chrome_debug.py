@@ -5810,7 +5810,7 @@ class ChromeDebugClient:
             # 点击关闭按钮前模拟短暂自然停顿
             time.sleep(random.uniform(0.2, 0.5))
             # 通过 CDP 拟人鼠标轨迹点击关闭按钮（isTrusted=true）
-            self._dispatch_human_mouse_click(
+            clicked_point = self._dispatch_human_mouse_click(
                 websocket_url,
                 float(point["x"]),
                 float(point["y"]),
@@ -5822,6 +5822,13 @@ class ChromeDebugClient:
                 time.sleep(random.uniform(0.32, 0.58))
                 after = self._evaluate_json(websocket_url, build_recommend_detail_open_state_expression_v2(), timeout=10)
                 if not after.get("detailOpen"):
+                    # 记录实际生效的关闭方式与点击坐标，便于排查弹窗关闭偏移
+                    print(
+                        f"[boss-agent] close_recommend_detail method=human_mouse_click "
+                        f"selector={located.get('selector')!r} point=({clicked_point['x']},{clicked_point['y']})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     return {
                         **located,
                         "closed": True,
@@ -5838,6 +5845,13 @@ class ChromeDebugClient:
             time.sleep(random.uniform(0.32, 0.58))
             after = self._evaluate_json(websocket_url, build_recommend_detail_open_state_expression_v2(), timeout=10)
             if not after.get("detailOpen"):
+                print(
+                    f"[boss-agent] close_recommend_detail method=escape_fallback "
+                    f"reason={located.get('reason')!r} selector={located.get('selector')!r} "
+                    f"button=({point.get('x')},{point.get('y')})",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 return {
                     **located,
                     "closed": True,
@@ -5846,6 +5860,13 @@ class ChromeDebugClient:
                     "before": before,
                     "after": after,
                 }
+        print(
+            f"[boss-agent] close_recommend_detail method=failed "
+            f"reason={located.get('reason')!r} selector={located.get('selector')!r} "
+            f"button=({point.get('x')},{point.get('y')})",
+            file=sys.stderr,
+            flush=True,
+        )
         return {**located, "closed": False, "verifiedClosed": False, "before": before, "after": after}
 
     def greet_candidate(
@@ -9198,10 +9219,25 @@ def build_close_recommend_detail_expression_v2(*, locate_only: bool = False) -> 
     '.dialog-resume-full .close',
     '.resume-common-dialog .close'
   ];
+  const greetButtons = Array.from(root.querySelectorAll('button.btn-greet, .btn-greet, .button-chat-wrap.button-chat, .resumeGreet, button, [role="button"]'))
+    .filter((el) => isVisible(el) && /(\u6253\u62db\u547c|\u7acb\u5373\u6c9f\u901a|\u7ee7\u7eed\u6c9f\u901a)/.test(text(el)));
+  const isSafeCloseButton = (el) => {
+    if (!isVisible(el)) return false;
+    if (/(\u6253\u62db\u547c|\u7acb\u5373\u6c9f\u901a|\u7ee7\u7eed\u6c9f\u901a)/.test(text(el))) return false;
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const overlapsGreet = greetButtons.some((btn) => {
+      if (btn === el || btn.contains?.(el) || el.contains?.(btn)) return true;
+      const br = btn.getBoundingClientRect();
+      return cx >= br.left - 4 && cx <= br.right + 4 && cy >= br.top - 4 && cy <= br.bottom + 4;
+    });
+    return !overlapsGreet;
+  };
   const nodes = selectors.flatMap((selector) => Array.from(root.querySelectorAll(selector)));
-  const button = nodes.find(isVisible)
+  const button = nodes.find(isSafeCloseButton)
     || Array.from(root.querySelectorAll('button, a, span, div'))
-      .find((el) => isVisible(el) && ['x', 'X', '\u00d7', '\u5173\u95ed'].includes(text(el)));
+      .find((el) => isSafeCloseButton(el) && ['x', 'X', '\u00d7', '\u5173\u95ed'].includes(text(el)));
   if (!button) {
     return JSON.stringify({ closed: false, reason: 'close_button_not_found' });
   }

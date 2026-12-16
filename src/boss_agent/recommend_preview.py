@@ -224,6 +224,10 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
             on_progress(batch, candidate_id)
         if batch.stop_reason:
             break
+        # 候选人判定完成后立即关闭简历弹窗，回到列表页再做间隔等待
+        if not _detail_closed(client, url_contains):
+            batch.stop_reason = "detail_cleanup_unverified"
+            break
         wait = delay if delay > 0 else _human_delay(client)
         if wait:
             time.sleep(wait)
@@ -512,14 +516,14 @@ def profile_fingerprint(data: dict) -> str:
 
 
 def _human_delay(client: ChromeDebugClient) -> float:
-    """真人节奏：默认每个候选人之间停 4–6 秒，可用环境变量调整。"""
+    """真人节奏：默认列表页候选人之间停 2 秒，可用环境变量调整。"""
     if client.mock_dir is not None:
         return 0
     try:
-        low = float(os.environ.get("BOSS_AGENT_CANDIDATE_DELAY_MIN", "4"))
-        high = float(os.environ.get("BOSS_AGENT_CANDIDATE_DELAY_MAX", "6"))
+        low = float(os.environ.get("BOSS_AGENT_CANDIDATE_DELAY_MIN", "2"))
+        high = float(os.environ.get("BOSS_AGENT_CANDIDATE_DELAY_MAX", "2"))
     except ValueError:
-        low, high = 4.0, 6.0
+        low, high = 2.0, 2.0
     if high < low:
         low, high = high, low
     return random.uniform(low, high) if high > 0 else 0
