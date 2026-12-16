@@ -3429,6 +3429,94 @@ def test_pure_python_png_crop_supports_all_filter_types() -> None:
         assert list(raw[last_row_start + 15 * 4 : last_row_start + 16 * 4]) == [25, 19, 42, 255]
 
 
+def test_ensure_chat_page_reuses_existing_zhipin_tab_via_navigate(monkeypatch) -> None:
+    import boss_agent.chrome_debug as chrome_debug_module
+
+    class DummyWs:
+        def close(self) -> None:
+            return None
+
+    cdp_calls: list[tuple[str, dict]] = []
+    urlopen_called = False
+
+    def fake_urlopen(*args, **kwargs):
+        nonlocal urlopen_called
+        urlopen_called = True
+        raise AssertionError("复用已有 zhipin 标签页时不应调用 /json/new")
+
+    monkeypatch.setattr(chrome_debug_module, "urlopen", fake_urlopen)
+    monkeypatch.setattr(chrome_debug_module.time, "sleep", lambda _: None)
+
+    client = ChromeDebugClient(endpoint="http://127.0.0.1:9445")
+    page_snapshots = [
+        [{"type": "page", "url": "https://www.zhipin.com/web/chat/recommend", "webSocketDebuggerUrl": "ws://tab1"}],
+        [{"type": "page", "url": "https://www.zhipin.com/web/chat/index", "webSocketDebuggerUrl": "ws://tab1"}],
+    ]
+    monkeypatch.setattr(client, "list_pages", lambda: page_snapshots.pop(0) if len(page_snapshots) > 1 else page_snapshots[0])
+    monkeypatch.setattr(client, "_connect_cdp", lambda ws_url, timeout=5: DummyWs())
+    monkeypatch.setattr(client, "_send_cdp_command", lambda ws, method, params: cdp_calls.append((method, params)) or {})
+    monkeypatch.setattr(client, "_chat_job_filter_state", lambda ws_url: {"trigger": True, "selected": "全部职位"})
+
+    assert client.ensure_chat_page(timeout=5) is True
+    assert urlopen_called is False
+    assert ("Page.navigate", {"url": "https://www.zhipin.com/web/chat/index"}) in cdp_calls
+
+
+def test_ensure_chat_page_fails_fast_on_auth_redirect(monkeypatch) -> None:
+    import pytest
+    import boss_agent.chrome_debug as chrome_debug_module
+
+    class DummyWs:
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(chrome_debug_module.time, "sleep", lambda _: None)
+    client = ChromeDebugClient(endpoint="http://127.0.0.1:9445")
+    page_snapshots = [
+        [{"type": "page", "url": "https://www.zhipin.com/web/chat/recommend", "webSocketDebuggerUrl": "ws://tab1"}],
+        [{"type": "page", "url": "https://www.zhipin.com/web/user/safe/verify-slider", "webSocketDebuggerUrl": "ws://tab1"}],
+    ]
+    monkeypatch.setattr(client, "list_pages", lambda: page_snapshots.pop(0) if len(page_snapshots) > 1 else page_snapshots[0])
+    monkeypatch.setattr(client, "_connect_cdp", lambda ws_url, timeout=5: DummyWs())
+    monkeypatch.setattr(client, "_send_cdp_command", lambda ws, method, params: {})
+
+    with pytest.raises(ValueError, match="登录或安全验证页"):
+        client.ensure_chat_page(timeout=15)
+
+
+def test_select_page_retries_transient_chat_url_drift(monkeypatch) -> None:
+    import boss_agent.chrome_debug as chrome_debug_module
+
+    monkeypatch.setattr(chrome_debug_module.time, "sleep", lambda _: None)
+    client = ChromeDebugClient(endpoint="http://127.0.0.1:9445")
+    monkeypatch.setattr(client, "_CHAT_PAGE_RETRY_SECONDS", 1.0)
+    monkeypatch.setattr(client, "_CHAT_PAGE_RETRY_INTERVAL", 0.01)
+
+    target_page = {"type": "page", "url": "https://www.zhipin.com/web/chat/index", "webSocketDebuggerUrl": "ws://chat"}
+    monkeypatch.setattr(client, "list_pages", lambda: [target_page])
+
+    initial_pages = [{"type": "page", "url": "https://www.zhipin.com/web/chat/recommend"}]
+    assert client._select_page(initial_pages, "/web/chat/index") == target_page
+
+
+def test_select_page_reports_current_paths_and_auth_redirect(monkeypatch) -> None:
+    import pytest
+    import boss_agent.chrome_debug as chrome_debug_module
+
+    monkeypatch.setattr(chrome_debug_module.time, "sleep", lambda _: None)
+    client = ChromeDebugClient(endpoint="http://127.0.0.1:9445")
+    monkeypatch.setattr(client, "_CHAT_PAGE_RETRY_SECONDS", 0.0)
+
+    recommend_pages = [{"type": "page", "url": "https://www.zhipin.com/web/chat/recommend"}]
+    with pytest.raises(ValueError, match=r"未找到 BOSS 沟通页（当前页面：/web/chat/recommend）"):
+        client._select_page(recommend_pages, "/web/chat/index")
+
+    login_pages = [{"type": "page", "url": "https://www.zhipin.com/web/user/?ka=header-login"}]
+    with pytest.raises(ValueError, match="登录或安全验证页"):
+        client._select_page(login_pages, "/web/chat/index")
+
+
+
 
 
 

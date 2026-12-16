@@ -153,29 +153,73 @@ class ChromeDebugClient:
             raise TypeError("Expected list payload from /json/list")
         return payload
 
-    def ensure_chat_page(self, timeout: float = 10) -> bool:
+    _CHAT_PAGE_RETRY_SECONDS = 3.0
+    _CHAT_PAGE_RETRY_INTERVAL = 0.3
+
+    @staticmethod
+    def _is_zhipin_page(page: dict[str, Any]) -> bool:
+        url = urlsplit(page.get("url", ""))
+        return (
+            page.get("type") == "page"
+            and url.scheme == "https"
+            and url.hostname in {"www.zhipin.com", "zhipin.com"}
+        )
+
+    @classmethod
+    def _zhipin_page_paths(cls, pages: list[dict[str, Any]]) -> list[str]:
+        return [
+            urlsplit(page.get("url", "")).path.rstrip("/") or "/"
+            for page in pages
+            if cls._is_zhipin_page(page)
+        ]
+
+    @staticmethod
+    def _is_zhipin_auth_or_verify_path(path: str) -> bool:
+        lowered = path.lower()
+        return lowered.startswith("/web/user") or "/login" in lowered or "/verify" in lowered
+
+    def ensure_chat_page(self, timeout: float = 15) -> bool:
         if self.mock_dir is not None:
             return True
         endpoint = urlsplit(self.endpoint)
         if endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("自动打开沟通页需要本机 Chrome 调试连接")
         path = "/web/chat/index"
+        target = "https://www.zhipin.com" + path
 
-        def chat_tabs():
-            return [page for page in self.list_pages()
-                    if page.get("type") == "page"
-                    and (url := urlsplit(page.get("url", ""))).scheme == "https"
-                    and url.hostname in {"www.zhipin.com", "zhipin.com"}
-                    and url.path.rstrip("/") == path]
+        def chat_tabs(current_pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [
+                page for page in current_pages
+                if self._is_zhipin_page(page)
+                and urlsplit(page.get("url", "")).path.rstrip("/") == path
+            ]
 
-        tabs = chat_tabs()
-        if not tabs:
-            target = quote("https://www.zhipin.com" + path, safe=":/")
-            with urlopen(Request(f"{self.endpoint}/json/new?{target}", method="PUT"), timeout=5):
-                pass
+        pages = self.list_pages()
+        tabs = chat_tabs(pages)
+        if tabs:
+            # 已有沟通页先切到前台，避免后台标签页被 Chrome 节流导致筛选器不可见
+            ws_url = tabs[0].get("webSocketDebuggerUrl")
+            if ws_url:
+                with closing(self._connect_cdp(ws_url, timeout=5)) as connection:
+                    self._send_cdp_command(connection, "Page.bringToFront", {})
+        else:
+            # 与推荐页保持一致：优先复用已有 zhipin 标签页原地跳转，无标签时再新开
+            existing = [
+                page for page in pages
+                if self._is_zhipin_page(page) and page.get("webSocketDebuggerUrl")
+            ]
+            if existing:
+                with closing(self._connect_cdp(existing[0]["webSocketDebuggerUrl"], timeout=10)) as connection:
+                    self._send_cdp_command(connection, "Page.bringToFront", {})
+                    self._send_cdp_command(connection, "Page.navigate", {"url": target})
+            else:
+                with urlopen(Request(f"{self.endpoint}/json/new?{quote(target, safe=':/')}", method="PUT"), timeout=5):
+                    pass
+
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            tabs = chat_tabs()
+            pages = self.list_pages()
+            tabs = chat_tabs(pages)
             if tabs:
                 page = tabs[0]
                 if page.get("webSocketDebuggerUrl"):
@@ -185,6 +229,11 @@ class ChromeDebugClient:
                         with closing(self._connect_cdp(websocket, timeout=5)) as connection:
                             self._send_cdp_command(connection, "Page.bringToFront", {})
                         return True
+            else:
+                # 若已被 BOSS 重定向到登录或安全验证页，立即中止等待并给出明确提示
+                boss_paths = self._zhipin_page_paths(pages)
+                if any(self._is_zhipin_auth_or_verify_path(item) for item in boss_paths):
+                    raise ValueError("BOSS 沟通页已跳转至登录或安全验证页，请在浏览器完成登录或验证后重试")
             time.sleep(0.3)
         return False
 
@@ -5853,13 +5902,36 @@ class ChromeDebugClient:
                     return page
             raise ValueError("pinned_recommendation_tab_unavailable")
         if url_contains == "/web/chat/index":
-            for page in pages:
-                url = urlsplit(page.get("url", ""))
-                if (page.get("type") == "page" and url.scheme == "https"
-                        and url.hostname in {"www.zhipin.com", "zhipin.com"}
-                        and url.path.rstrip("/") == url_contains):
-                    return page
-            raise ValueError("未找到 BOSS 沟通页")
+            def find_chat_page(current_pages: list[dict[str, Any]]) -> dict[str, Any] | None:
+                for page in current_pages:
+                    if (
+                        self._is_zhipin_page(page)
+                        and urlsplit(page.get("url", "")).path.rstrip("/") == url_contains
+                    ):
+                        return page
+                return None
+
+            matched = find_chat_page(pages)
+            if matched is not None:
+                return matched
+
+            current_pages = pages
+            if self.mock_dir is None and self._CHAT_PAGE_RETRY_SECONDS > 0:
+                # 吸收沟通页加载或 SPA 路由切换瞬间的 URL 抖动
+                deadline = time.monotonic() + self._CHAT_PAGE_RETRY_SECONDS
+                while time.monotonic() < deadline:
+                    time.sleep(self._CHAT_PAGE_RETRY_INTERVAL)
+                    current_pages = self.list_pages()
+                    matched = find_chat_page(current_pages)
+                    if matched is not None:
+                        return matched
+
+            boss_paths = self._zhipin_page_paths(current_pages)
+            if any(self._is_zhipin_auth_or_verify_path(item) for item in boss_paths):
+                raise ValueError("BOSS 沟通页已跳转至登录或安全验证页，请在浏览器完成登录或验证后重试")
+            if boss_paths:
+                raise ValueError(f"未找到 BOSS 沟通页（当前页面：{', '.join(boss_paths)}）")
+            raise ValueError("未找到 BOSS 沟通页（当前无已打开的 BOSS 标签页）")
         if url_contains:
             for page in pages:
                 if url_contains in page.get("url", ""):
