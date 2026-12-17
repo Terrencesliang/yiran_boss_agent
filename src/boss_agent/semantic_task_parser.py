@@ -454,7 +454,7 @@ def _confirmed_entries(response, reference):
     return [replace(reference[index], origin="ai") for index in sorted(ids)]
 
 
-def _metadata(mode, reason, entries, unresolved):
+def _metadata(mode, reason, entries, unresolved, requested_contacts):
     sources = []
     for index, entry in enumerate(entries):
         for child_index, leaf in enumerate(iter_criteria(entry.condition)):
@@ -463,7 +463,9 @@ def _metadata(mode, reason, entries, unresolved):
                             "sources": [asdict(source) for source in entry.sources], "origin": entry.origin,
                             "confidence": entry.confidence, "needs_clarification": not entry.sources,
                             "explanation": "原文与条件已校验" if entry.sources else "旧规则未提供可定位的原文片段"})
+    # 保留原始联系意图，调整批次时只联动工作台自动补齐的数量。
     return {"mode": mode, "fallback_reason": reason, "criteria_sources": sources,
+            "requested_contacts": requested_contacts,
             "warnings": ["AI 解析未通过校验，已使用本地规则"] if reason else [],
             "unresolved_requirements": unresolved, "offset_unit": "python_codepoint"}
 
@@ -478,7 +480,7 @@ def parse_task_with_metadata(raw: str, *, enabled: bool | None = None, client=No
                    for category, conditions in (("hard", legacy.hard_filters), ("preference", legacy.soft_preferences))
                    for condition in conditions]
         unresolved = [{"reason": item} for item in legacy.ambiguous_fields]
-        return ParseResult(legacy, legacy, _metadata("rule", None, entries, unresolved))
+        return ParseResult(legacy, legacy, _metadata("rule", None, entries, unresolved, legacy.target_success_count))
 
     reference, unresolved = _rule_reference(raw, spans)
     supplements = _supplement_candidates(raw, unresolved)
@@ -512,7 +514,7 @@ def parse_task_with_metadata(raw: str, *, enabled: bool | None = None, client=No
     task = load_preview_task(task.to_dict())
     metadata = _metadata(mode, reason, entries, [
         {**asdict(span), "reason": "无法从原文确认并安全表达此条件"} for span in unresolved
-    ])
+    ], legacy.target_success_count)
     if select:
         metadata["model_strategy"] = "verified_choices"
     return ParseResult(task, legacy, metadata)
@@ -529,6 +531,9 @@ def execution_matches(result: ParseResult) -> bool:
 
 
 if __name__ == "__main__":
+    for request in ("全日制本科及计算机相关专业或双一流院校无专业限制", "全日制大专，最多联系3人"):
+        parsed = parse_task_with_metadata(request, enabled=False)
+        print(request, parsed.task.hard_filters, parsed.metadata["requested_contacts"])
     example = "有美妆类目经验，最好做过服饰或母婴类目"
     for span in _spans(example):
         print(span, _verified_clause(span, False))

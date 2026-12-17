@@ -345,7 +345,7 @@ function educationRecordCards(row,history) {
           fact.major?.mapping_method?"目录匹配":null].filter(Boolean).join(" · ")).filter(Boolean))],
         reason:field?.reason && educationReasons[field.reason]};
     }
-    const key=[values.major?.value,values.education_start_year?.value,values.graduation_year?.value]
+    const key=[values.school?.value,values.education_level?.value,values.major?.value,values.education_start_year?.value,values.graduation_year?.value]
       .filter(Boolean).join("|") || record.record_id;
     if(!groups.has(key))groups.set(key,[]);
     groups.get(key).push({record,values,events,refs});
@@ -362,8 +362,16 @@ function educationRecordCards(row,history) {
         reason:items.map(item=>item.reason).find(Boolean),
         human:items.some(item=>item.human)};
     }
-    // 未显式提取学习形式但学制跨度达标时，仅在展示层补充按学制推断提示，不改写原始提取事实
-    if(!merged.education_mode && merged.education_level && !merged.education_level.conflict
+    // 新报告直接展示后端逐段复核结果。仅旧报告沿用本地学制提示。
+    const checks=group.map(item=>item.record.full_time_check).filter(Boolean);
+    if(!merged.education_mode && checks.length && checks.every(item=>item.status===checks[0].status)
+      && !["education_level","education_start_year","graduation_year"].some(key=>merged[key]?.human || merged[key]?.conflict)
+      && ["PASS","FAIL"].includes(checks[0].status)) {
+      const check=checks[0];
+      merged.education_mode={label:educationFields.education_mode,value:check.status==="PASS"?"全日制":"非全日制",
+        conflict:false,inferred:check.inferred,source:null,meta:[check.reason],human:false};
+    }
+    if(!checks.length && !merged.education_mode && merged.education_level && !merged.education_level.conflict
       && merged.education_start_year && !merged.education_start_year.conflict
       && merged.graduation_year && !merged.graduation_year.conflict) {
       const startYear=Number(merged.education_start_year.value);
@@ -515,7 +523,7 @@ function timelinePanel(data,evidence,fragments) {
       '<p class="muted">未取得工作经历正文。</p>');
 }
 const expectedLabels={full_time:"全日制",part_time:"非全日制",secondary:"中专",bachelor:"本科",associate:"大专",master:"硕士",doctorate:"博士"};
-const extraFieldNames={job_related_requirement:"岗位相关要求",job_related_preference:"加分项",
+const extraFieldNames={job_related_requirement:"岗位相关要求",job_related_preference:"加分项",school:"院校",
   resume_keywords:"关键词",industry_experience:"行业经验",experience_months:"相关经验",product_category:"筛选类目"};
 function cleanValue(value) {
   return String(value ?? "").replace(/^[:：]\s*/,"").replace(/\s+/g," ").trim();
@@ -523,7 +531,10 @@ function cleanValue(value) {
 function candidateRequirement(item,rule) {
   if(item.children?.length) {
     const joiner=item.field==="OR"?" 或 ":"，且 ";
-    return item.children.map((child,index)=>candidateRequirement(child,rule?.conditions?.[index])).join(joiner);
+    return item.children.map((child,index)=>{
+      const text=candidateRequirement(child,rule?.conditions?.[index]);
+      return child.field==="OR" && item.field==="AND"?"（"+text+"）":text;
+    }).join(joiner);
   }
   const rawField=String(item.field || "");
   const [base,detail]=rawField.split(":");

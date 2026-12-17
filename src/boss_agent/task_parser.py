@@ -263,7 +263,28 @@ def _category_filter(value: str, source: str) -> list[Condition]:
     return [Criterion("product_category", "has_any", list(dict.fromkeys(names)), source)]
 
 
+def education_requirement(text: str, source: str) -> ConditionGroup | None:
+    # 院校例外只豁免专业，学历和学制仍须在同一条教育经历中满足。
+    match = re.fullmatch(
+        r"(?:必须满足[:：]?)?(全日制|非全日制)(本科|大专)(及以上|以上)?(?:及|并且|且|和)"
+        r"([\u3400-\u9fff]+?)(?:类|相关|类相关)专业(?:(?:或者|或)双一流(?:院校|高校|大学)(无专业限制|专业不限|不限专业))?",
+        re.sub(r"\s+", "", text),
+    )
+    if not match or not known_major_group(match[4] + "类"):
+        return None
+    mode, level, above, group, exemption = match.groups()
+    major = Criterion("major_group", "equals", group + "类", source)
+    choice = ConditionGroup("OR", [major, Criterion("school", "verify", "双一流院校", source)]) if exemption else major
+    return ConditionGroup("AND", [
+        Criterion("education_mode", "equals", "full_time" if mode == "全日制" else "part_time", source),
+        Criterion("education_level", "gte" if above else "equals", DEGREES[level], source),
+        choice,
+    ])
+
+
 def _parse_condition(text: str, source: str, preference: bool) -> list[Condition]:
+    if education := education_requirement(text, source):
+        return [education]
     if COHORTS.fullmatch(text):
         return _parse_leaf(text, source, preference)
     if re.fullmatch(r"(?:有\s*)?[^:()]+\s*(?:实操|实践|实际使用)(?:经验|经历)", text):
@@ -387,5 +408,5 @@ def _parse_leaf(text: str, source: str, preference: bool) -> list[Condition]:
 
 
 if __name__ == "__main__":
-    for example in ["筛选类目：美妆、服饰", "最好做过美妆或母婴类目", "有宠物类目经验"]:
+    for example in ["全日制本科及计算机相关专业或双一流院校无专业限制", "筛选类目：美妆、服饰", "最好做过美妆或母婴类目", "有宠物类目经验"]:
         print(example, parse_recruitment_task(example).to_dict())

@@ -36,6 +36,74 @@ def test_default_contact_preview_never_touches_browser(tmp_path, monkeypatch):
     assert not (tmp_path / "state.json").exists()
 
 
+@pytest.mark.parametrize("checks,review,cap", [(20, 1, None), (20, 0, None), (30, 0, None), (20, 0, 3)])
+def test_auto_greeting_follows_screening_budget(tmp_path, monkeypatch, checks, review, cap):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "recruitment-workbench"))
+    from integration import Workbench
+    from boss_agent.semantic_task_parser import parse_task_with_metadata
+
+    workspace = Workbench(tmp_path / "data", tmp_path, "mock://test", mock_dir=tmp_path)
+    job, = workspace.snapshots.sync_jobs([{"jobId": "sample", "text": "开发助理"}])
+    raw = "全日制本科" + (f"，最多联系{cap}人" if cap else "")
+    parsed = parse_task_with_metadata(raw, enabled=False)
+    task = replace(parsed.task, job=job["job_name"])
+    assert workspace.auto_greet_task(task, False) == task
+    task = workspace.auto_greet_task(task, True)
+    draft = workspace.snapshots.draft("owner", "tab", 1, job, raw, task, parsed.metadata)
+    draft = workspace.snapshots.resize("owner", draft["plan_id"], draft["task_hash"], checks)
+    task = workspace.snapshots.validate(draft)
+    assert task.target_success_count == (cap or checks)
+    cards = [{"candidateId": f"mock-{i}"} for i in range(checks)]
+    write_mock_data(tmp_path, cards, {
+        row["candidateId"]: detail(row["candidateId"], f"样本{i}\n学历：" + ("本科" if review and i == 3 else "全日制本科"))
+        for i, row in enumerate(cards)
+    })
+    send = Mock(side_effect=lambda client, key, *args: ({"candidate_id": key, "greeted": True}, None))
+    result = run_recommend_preview(ChromeDebugClient("mock://test", tmp_path), task, default_max_checks=20,
+                                   greet_current=send)
+    assert result["stop_reason"] == "check_limit_reached"
+    assert result["summary"]["checked"] == checks
+    assert result["summary"]["needs_review"] == review
+    assert result["summary"]["actual_successful_contacts"] == send.call_count == (cap or checks - review)
+    if review:
+        assert "mock-3" not in [call.args[1] for call in send.call_args_list]
+
+
+@pytest.mark.parametrize("ocr_status,expected_sent", [("ok", 19), ("partial", 0)])
+def test_auto_greet_uses_same_education_result_as_report(tmp_path, monkeypatch, ocr_status, expected_sent):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "recruitment-workbench"))
+    from integration import Workbench
+
+    workspace = Workbench(tmp_path / "data", tmp_path, "mock://test", mock_dir=tmp_path)
+    task = parse_recruitment_task("岗位：开发助理，全日制本科及计算机相关专业或双一流院校无专业限制")
+    task = workspace.auto_greet_task(replace(task, decision_mode="strict_core"), True)
+    records = {}
+    for i in range(20):
+        key = f"sample-{i}"
+        mode = "非全日制" if i == 3 else ""
+        dom = f"{key}\n教育经历\n示例大学\n2022 - 2026\n计算机科学与技术 • {mode}本科"
+        records[key] = detail(key, dom, ocrStatus=ocr_status, ocrText=f"{key}\n22岁 | 本科 | 26年应届生")
+    write_mock_data(tmp_path, [{"candidateId": key} for key in records], records)
+
+    def model(payload):
+        quote = payload["resume"]["dom"].split("教育经历\n")[1]
+        school = {"source": "dom", "quote": quote, "fields": {
+            "school": "示例大学", "education_level": "本科", "major": "计算机科学与技术"}}
+        ref = {"source": "ocr", "quote": "███ | 本科 | 26年应届生"}
+        decisions = [{"id": item["id"], "status": "UNKNOWN", "evidence": [ref]} for item in payload["requirements"]]
+        return json.dumps({"education": [school], "work": [], "decisions": decisions})
+
+    send = Mock(side_effect=lambda client, key, *args: ({"candidate_id": key, "greeted": True}, None))
+    result = run_recommend_preview(ChromeDebugClient("mock://test", tmp_path), task, greet_current=send, resume_model=model)
+    assert result["summary"]["checked"] == 20
+    assert send.call_count == expected_sent
+    assert "sample-3" not in [call.args[1] for call in send.call_args_list]
+    rejected, = result["rejected_candidates"]
+    assert rejected["candidate_evidence"]["education_records"][0]["full_time_check"]["status"] == "FAIL"
+    rows = result["ranked_candidates"] or result["review_candidates"]
+    assert rows[0]["candidate_evidence"]["education_records"][0]["full_time_check"]["inferred"]
+
+
 @pytest.mark.parametrize("ids", [["unknown"], ["one", "one"], ["one", "two", "three"], []])
 def test_invalid_shortlist_precedes_browser_access(tmp_path, monkeypatch, ids):
     client, report = setup_preview(tmp_path)

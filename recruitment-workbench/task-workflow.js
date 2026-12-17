@@ -55,7 +55,7 @@ function greetPanel(run) {
   const shortlist=run.result?.shortlist || [];
   const summary=run.result?.summary || {};
   const qualified=summary.qualified ?? 0;
-  const target=summary.target_contact_count ?? state.plan?.task?.target_success_count ?? null;
+  const target=summary.target_contact_count ?? null;
   const greetRuns=workspace.runs.filter(item=>item.action==="greet" && item.preview_id===run.id);
   const inline=run.result?.inline_greetings;
   const latest=Array.isArray(inline)?{status:"completed",result:{
@@ -67,7 +67,7 @@ function greetPanel(run) {
   const head='<div class="greet-head"><h3>向符合要求的候选人打招呼</h3>'+
     (Array.isArray(inline)?'<span class="pill">边筛边发</span>':'')+
     '<span class="pill PASS">符合要求 '+escape(qualified)+' 人</span>'+
-    (target!=null?'<span class="pill">目标 '+escape(target)+' 人</span>':'')+'</div>';
+    (target!=null && !Array.isArray(inline)?'<span class="pill">目标 '+escape(target)+' 人</span>':'')+'</div>';
   if(run.result?.task_action && run.result.task_action!=="greet") {
     return qualified?'<div class="greet-block">'+head+'<p class="subtitle">本次招聘要求没有包含「打招呼」，因此不会联系候选人。若要在筛选后联系符合者，请在招聘要求里写明人数，例如「筛选后向符合条件的 3 人打招呼」。</p></div>':"";
   }
@@ -257,8 +257,8 @@ async function startTaskPreview() {
   updatePlanResult();
   try {
     const autoGreet=task.action==="greet" && state.autoGreet!==false && workspace.mode==="live";
-    const confirmation=autoGreet?"筛选「"+task.job+"」时，每遇到符合条件且证据完整的候选人就发送招呼，最多成功发送 "+
-      task.target_success_count+" 人。":"将按已确认的条件预览「"+task.job+"」，计划检查 "+(task.max_checks ?? 20)+" 位候选人。";
+    const confirmation=autoGreet?"筛选「"+task.job+"」。"+greetingPlanText(task):
+      "将按已确认的条件预览「"+task.job+"」，计划检查 "+(task.max_checks ?? 20)+" 位候选人。";
     if(!await confirmAction(confirmation,autoGreet?"开始筛选并打招呼":"开始预览"))return;
     if(!valid())throw new Error("筛选条件已变化，请重新确认。");
     const run=await post("/api/runs",{action:"preview",plan_id:snapshot.plan_id,job_id:state.job,...(autoGreet?{auto_greet:true}:{})});

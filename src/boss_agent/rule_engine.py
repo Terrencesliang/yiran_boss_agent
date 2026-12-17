@@ -19,7 +19,7 @@ from boss_agent.resume_structure import (
     ResumeObservation, extract_resume_observations, split_resume_sources,
 )
 from boss_agent.major_catalog import CATALOG_VERSION, find_major, normalize_major_name
-from boss_agent.task_parser import DEGREES, FIELDS, NUMBER, _number
+from boss_agent.task_parser import DEGREES, FIELDS, NUMBER, _number, education_requirement
 from boss_agent.task_schema import LEGACY_EXPERIENCE_FIELDS, MULTI_VALUE_FIELDS, Condition, ConditionGroup, Criterion, iter_criteria
 from boss_agent.task_validator import is_sensitive
 from boss_agent.work_timeline import HR_DURATION_POLICY, WorkRecord, extract_work_records, measure_hr_days, measure_work_months
@@ -349,11 +349,11 @@ def _evaluate_single_education_mode(
             if level == "associate" and span >= 3:
                 matched = _matches(rule, "full_time")
                 return Finding(rule.field, rule.value, "PASS" if matched else "FAIL",
-                               f"大专学历且就读起止满{span}年，默认判定为全日制", evidence)
+                               f"大专学历且就读起止满{span}年，默认判定为全日制", evidence, method="study_duration")
             if level == "bachelor" and span >= 4:
                 matched = _matches(rule, "full_time")
                 return Finding(rule.field, rule.value, "PASS" if matched else "FAIL",
-                               f"本科学历且就读起止满{span}年，默认判定为全日制", evidence)
+                               f"本科学历且就读起止满{span}年，默认判定为全日制", evidence, method="study_duration")
 
     return Finding(rule.field, rule.value, "UNKNOWN", "缺少可核实的明确观测值", [])
 
@@ -376,20 +376,27 @@ def _group_education_record_ids(resume: ResumeEvidence) -> list[set[str]]:
     return [record_groups[key] for key in sorted(record_groups)]
 
 
-def _evaluate_education_mode(rule: Criterion, resume: ResumeEvidence) -> Finding:
+def education_modes_by_record(resume: ResumeEvidence, rule: Criterion) -> dict[str, Finding]:
+    # 列表展示和筛选共用逐段判定，推断结果与简历原始字段分开存放。
     groups = _group_education_record_ids(resume)
-    if len(groups) <= 1:
-        return _evaluate_single_education_mode(rule, resume.facts)
+    if not groups:
+        finding = _evaluate_single_education_mode(rule, resume.facts)
+        return {item.record_id: finding for item in resume.observations if item.record_id and item.field in EDUCATION_FIELDS}
+    results = {}
+    for group in groups:
+        facts = {name: [fact for fact in resume.facts.get(name, []) if fact.evidence.record_id in group]
+                 for name in EDUCATION_FIELDS}
+        finding = _evaluate_single_education_mode(rule, facts)
+        results.update(dict.fromkeys(group, finding))
+    return results
 
-    # 多段教育经历逐段判定，避免不同学历段的非全日制标注与年份跨度互相覆盖
-    segment_findings = [
-        _evaluate_single_education_mode(
-            rule,
-            {name: [fact for fact in resume.facts.get(name, []) if fact.evidence.record_id in group_ids]
-             for name in EDUCATION_FIELDS},
-        )
-        for group_ids in groups
-    ]
+
+def _evaluate_education_mode(rule: Criterion, resume: ResumeEvidence) -> Finding:
+    segment_findings = list(education_modes_by_record(resume, rule).values())
+    if not segment_findings:
+        return _evaluate_single_education_mode(rule, resume.facts)
+    if len(segment_findings) == 1:
+        return segment_findings[0]
     for finding in segment_findings:
         if finding.status == "PASS":
             return finding
@@ -576,35 +583,27 @@ def _deterministic(rule: Criterion, resume: ResumeEvidence, judge: SemanticJudge
     return Finding(rule.field, rule.value, "UNKNOWN", "缺少可核实的明确观测值", evidence)
 
 
-def scope_education_evidence(resume: ResumeEvidence, conditions: list[Condition]) -> ResumeEvidence:
+def scope_education_evidence(resume: ResumeEvidence, conditions: list[Condition], *, model_findings=None) -> ResumeEvidence:
     """When there are multiple records, select a single record for the education conjunction."""
+    fields = EDUCATION_FIELDS | {"school"}
     relevant = [condition for condition in conditions
-                if all(rule.field in EDUCATION_FIELDS for rule in iter_criteria(condition))]
-    if not relevant:
+                if all(rule.field in fields for rule in iter_criteria(condition))]
+    if not relevant or (model_findings is not None and not any(
+            rule.field == "education_mode" for condition in relevant for rule in iter_criteria(condition))):
         return resume
-    records_by_source = {}
-    for name in EDUCATION_FIELDS:
-        for fact in resume.facts.get(name, []):
-            if fact.evidence.record_id:
-                records_by_source.setdefault(fact.evidence.source, {})[fact.evidence.record_id] = fact.evidence.record_school
-    schools = {school for records in records_by_source.values() for school in records.values() if school}
-    if len(schools) <= 1 and not any(len(records) > 1 for records in records_by_source.values()):
+    groups = _group_education_record_ids(resume)
+    if not groups:
         return resume
-    record_groups = {}
-    for records in records_by_source.values():
-        for record, school in records.items():
-            key = school if school and all(list(group.values()).count(school) <= 1
-                                           for group in records_by_source.values()) else record
-            record_groups.setdefault(key, set()).add(record)
     projections = [
         replace(resume, facts={
-            name: [fact for fact in facts if fact.evidence.record_id in record_groups[key]]
-            if name in EDUCATION_FIELDS else facts
+            name: [fact for fact in facts if fact.evidence.record_id in group]
+            if name in fields else facts
             for name, facts in resume.facts.items()
-        }) for key in sorted(record_groups)
+        }, observations=tuple(item for item in resume.observations if item.field not in fields or item.record_id in group))
+        for group in groups
     ]
     def priority(projected):
-        statuses = [evaluate_condition(condition, projected).status for condition in relevant]
+        statuses = [evaluate_condition(condition, projected, model_findings=model_findings).status for condition in relevant]
         overall = combine_status("AND", statuses)
         return {"FAIL": 0, "UNKNOWN": 1, "PASS": 2}[overall], statuses.count("PASS")
 
@@ -808,6 +807,8 @@ def evaluate_condition(
     *, model_findings=None, llm_client=None, web_search=None, cache_path=None,
 ) -> Finding:
     if isinstance(condition, ConditionGroup):
+        if condition.operator == "AND":
+            resume = scope_education_evidence(resume, [condition], model_findings=model_findings)
         children = [evaluate_condition(child, resume, judge, model_findings=model_findings, llm_client=llm_client,
                                        web_search=web_search, cache_path=cache_path) for child in condition.conditions]
         status = combine_status(condition.operator, [child.status for child in children]) if children else "UNKNOWN"
@@ -815,12 +816,19 @@ def evaluate_condition(
         return Finding(condition.operator, None, status, "按子条件的三值结果求值", evidence, children)
     if is_sensitive(condition):
         return Finding(condition.field, None, "UNKNOWN", "不适当条件已排除")
+    # 兼容已经保存为整句语义核验的历史任务。
+    if condition.field in {"job_related_requirement", "job_related_preference"} and condition.operator == "verify":
+        if group := education_requirement(condition.value, condition.source):
+            return evaluate_condition(group, resume, judge, model_findings=model_findings)
     if condition.field == "product_category":
         return _deterministic(condition, resume, judge, llm_client=llm_client,
                               web_search=web_search, cache_path=cache_path)
     if model_findings is not None:
         from boss_agent.resume_model import requirement_key
 
+        # 某字段只存在于其他学段时，不得复用模型针对整份简历给出的通过结论。
+        if condition.field in EDUCATION_FIELDS - {"education_mode"} and resume.facts.get(condition.field) == []:
+            return Finding(condition.field, condition.value, "UNKNOWN", "当前教育经历缺少该字段的原文依据")
         if condition.field == "major_group" and condition.operator in {"equals", "one_of", "has_any"}:
             catalog_facts = [
                 fact for fact in resume.facts.get("major_group", [])
@@ -837,12 +845,26 @@ def evaluate_condition(
                 reason = result.reason if result.status == "UNKNOWN" else f"简历专业经本科专业目录归入{groups}"
                 return replace(result, reason=reason, method="major_catalog")
         if condition.field == "education_mode" and condition.operator == "equals":
-            model_finding = model_findings.get(requirement_key(condition))
-            # AI 未给出明确结论时，按各段教育经历的显式标注或大专3年/本科4年学制规则兜底
-            if model_finding is None or model_finding.status == "UNKNOWN":
-                fallback = _evaluate_education_mode(condition, resume)
-                if fallback.status != "UNKNOWN":
-                    return fallback
+            # 模型判定须由同段事实支持，冲突时以明确标注和可复算的学制为准。
+            checked = _evaluate_education_mode(condition, resume)
+            proposed = model_findings.get(requirement_key(condition))
+            if (proposed and proposed.status == checked.status and checked.status in ("PASS", "FAIL")
+                    and any(a.source == b.source and a.start < b.end and b.start < a.end
+                            for a in proposed.evidence for b in checked.evidence)):
+                return replace(checked, method="llm_verified")
+            return checked
+        if (condition.field == "education_level" and resume.facts.get("education_level")
+                and not _group_education_record_ids(resume)):
+            return _deterministic(condition, resume)
+        if condition.field == "school" and condition.operator == "verify":
+            finding = model_findings.get(requirement_key(condition))
+            schools = resume.facts.get("school", [])
+            if not finding or not any(
+                fact.evidence.source == ref.source and fact.value in ref.quote
+                and fact.evidence.start <= ref.start < ref.end <= fact.evidence.end
+                for fact in schools for ref in finding.evidence
+            ):
+                return Finding(condition.field, condition.value, "UNKNOWN", "缺少同一段教育经历的院校依据")
         return model_findings.get(requirement_key(condition)) or Finding(
             condition.field, condition.value, "UNKNOWN", "未取得可核验的 AI 判定", method="llm")
     return _semantic(condition, resume, judge) if condition.operator == "verify" else _deterministic(condition, resume)
@@ -850,6 +872,11 @@ def evaluate_condition(
 
 if __name__ == "__main__":
     from unittest.mock import Mock
+
+    degree = education_requirement("全日制本科及计算机相关专业或双一流院校无专业限制", "示例要求")
+    for line in ("软件工程 本科 2022-2026", "软件工程 非全日制本科 2022-2026"):
+        sample = extract_resume_evidence({"dom": "教育经历\n示例大学 " + line})
+        print(line, evaluate_condition(degree, sample, model_findings={}).status)
 
     rule = Criterion("product_category", "has_any", ["美妆个护"], "筛选类目：美妆")
     client = Mock(return_value={"items": []})

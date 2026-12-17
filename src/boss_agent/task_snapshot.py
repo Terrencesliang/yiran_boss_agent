@@ -232,9 +232,11 @@ class TaskSnapshots:
                 raise ValueError("本轮筛选已提交，请从再筛一轮调整人数")
             if (row["task"]["max_checks"] or 20) == max_checks:
                 return row
-            # 计划检查人数下调时，自动联系目标不能超过它，否则会被阻断
+            # 仅工作台自动补齐的联系数随批次调整。原文明确指定的上限不能随扩容增加。
             target = row["task"].get("target_success_count")
-            if isinstance(target, int) and target > max_checks:
+            if row["task"].get("contact_limit_only"):
+                target = row["metadata"].get("requested_contacts", target) or max_checks
+            elif isinstance(target, int) and target > max_checks:
                 target = max_checks
             task = load_preview_task({**row["task"], "max_checks": max_checks, "target_success_count": target})
             self.validate({**row, "task": task.to_dict()})
@@ -279,6 +281,7 @@ class TaskSnapshots:
         allowed = {
             "education_level": lambda: op in {"equals", "gte"} and value in DEGREES.values(),
             "education_mode": lambda: op == "equals" and value in {"full_time", "part_time"},
+            "school": lambda: op == "verify" and value == "双一流院校",
             "major": lambda: op in {"equals", "one_of"} and all(isinstance(item, str) and find_major(item) for item in values),
             "major_group": lambda: op == "equals" and isinstance(value, str) and known_major_group(value),
             "hands_on_tools": lambda: op == "has_any" and all(isinstance(item, str) for item in values),
@@ -358,3 +361,19 @@ def human_condition(condition, depth=0):
 def public_snapshot(row):
     return {key: row[key] for key in ("plan_id", "status", "task_hash", "snapshot_revision",
                                     "parser_version", "schema_version", "expires_at", "confirmed_at")}
+
+
+if __name__ == "__main__":
+    from dataclasses import replace
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from boss_agent.semantic_task_parser import parse_task_with_metadata
+
+    with TemporaryDirectory() as directory:
+        store = TaskSnapshots(Path(directory) / "plans.db")
+        job, = store.sync_jobs([{"jobId": "sample", "text": "测试"}])
+        parsed = parse_task_with_metadata("全日制本科", enabled=False)
+        task = replace(parsed.task, job="测试", action="greet", target_success_count=20, max_checks=20, contact_limit_only=True)
+        draft = store.draft("owner", "tab", 1, job, "全日制本科", task, parsed.metadata)
+        resized = store.resize("owner", draft["plan_id"], draft["task_hash"], 30)
+        print(task.target_success_count, resized["task"]["target_success_count"])

@@ -5,7 +5,7 @@ import json
 import re
 
 from boss_agent.education_pipeline import validate_value
-from boss_agent.resume_structure import EDUCATION_FIELDS, NON_FULL_TIME_PATTERN, ResumeObservation
+from boss_agent.resume_structure import EDUCATION_FIELDS, EDUCATION_RANGE, NON_FULL_TIME_PATTERN, ResumeObservation
 from boss_agent.work_timeline import PERIOD, WorkRecord
 
 
@@ -25,7 +25,7 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
     prompt_sources = {key: re.sub(r"(?<!\d)\d{1,3}\s*岁", lambda match: "█"*len(match[0]), value[:16000])
                       for key, value in sources.items()}
     try:
-        payload = {"resume": prompt_sources,
+        payload = {"resume": dict(prompt_sources),
                    "requirements": [{"id": index, **asdict(rule)} for index, rule in enumerate(requirements)]}
         # 仅在智能矩阵权重模式下允许大模型返回 PARTIAL 部分满足状态
         if allow_partial:
@@ -39,6 +39,17 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
 
     from boss_agent.rule_engine import Finding, _read_model_finding, locate_quote_in_text
 
+    def source_fragments(source, start, end):
+        # 等长掩码不改变偏移。只保留能逐字回查的连续片段，避免把隐藏的年龄写回证据。
+        text = prompt_sources[source][start:end]
+        if text == sources[source][start:end] and re.search(r"\w", text):
+            yield text, start
+            return
+        for part in re.finditer(r"[^█]+", text):
+            offset = start + part.start()
+            if re.search(r"\w", part[0]) and sources[source][offset:start + part.end()] == part[0]:
+                yield part[0], offset
+
     def quote_anchor(item):
         if not isinstance(item, dict):
             return None
@@ -50,10 +61,16 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
         if located is None:
             return None
         start, end = located
-        matched_quote = text[start:end]
-        if len(matched_quote) > 900 or sources[source][start:end] != matched_quote:
+        if end - start > 900:
             return None
-        return source, matched_quote, start
+        # 同一条经历只接受连续引文，不能把掩码两侧的不同经历拼成一条。
+        fragments = list(source_fragments(source, start, end))
+        if len(fragments) > 1 and isinstance(item.get("fields"), dict):
+            fragments = [(part, offset) for part, offset in fragments
+                         if any(isinstance(raw, str) and raw in part for raw in item["fields"].values())]
+        if len(fragments) != 1:
+            return None
+        return source, *fragments[0]
 
     observations, records = [], []
     for item in education:
@@ -65,6 +82,14 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
                   if isinstance(raw, str) and raw in quote and (validate_value(field, raw) or
                      field == "major" and re.fullmatch(r"[\w（）()· -]{2,40}", raw))
                   and not (field == "education_mode" and raw == "全日制" and NON_FULL_TIME_PATTERN.search(quote))}
+        # 单段引文中已有明确学制时，防止模型漏填年份或将两个学段的起止年拼在一起。
+        ranges = list(EDUCATION_RANGE.finditer(quote))
+        if len(ranges) > 1:
+            continue
+        if ranges and "education_level" in values:
+            values.update(education_start_year=ranges[0][0][:4], graduation_year=ranges[0][1])
+        if "专升本" in quote and values.get("education_level") == "本科":
+            values["education_level"] = "专升本"
         for field, value in values.items():
             observations.append(ResumeObservation(field, value, source, quote, start, start+len(quote),
                                                  "ai_verified_text", record_id=f"{source}:{start}",
@@ -96,9 +121,14 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
             continue
         item = entries[0]
         try:
-            status, evidence = _read_model_finding(json.dumps({"status": item.get("status"), "evidence": item.get("evidence")}), provided)
-            if any(sources[ref.source][ref.start:ref.end] != ref.quote for ref in evidence):
-                raise ValueError("unverifiable_model_evidence")
+            status, refs = _read_model_finding(json.dumps({"status": item.get("status"), "evidence": item.get("evidence")}), provided)
+            evidence = []
+            for ref in refs:
+                fragments = list(source_fragments(ref.source, ref.start, ref.end))
+                if not fragments:
+                    raise ValueError("unverifiable_model_evidence")
+                evidence.extend(replace(ref, quote=quote, start=start, end=start + len(quote))
+                                for quote, start in fragments)
         except (ValueError, TypeError, KeyError) as error:
             reason = {
                 "unknown_model_evidence_source": "模型返回的证据来源与本次简历来源不一致",
@@ -145,7 +175,7 @@ def _dedupe_requirements(requirements):
 def with_recognized_resume_for_task(resume, candidate_id, request_model, task, extra_requirements=()):
     """按任务模式执行 AI 简历识别；matrix 模式下先评核心项，核心确定熔断时跳过加分项调用。"""
     from boss_agent.recommendation import _condition_must_pass, _condition_weight, _status_score
-    from boss_agent.rule_engine import evaluate_condition
+    from boss_agent.rule_engine import evaluate_condition, scope_education_evidence
     from boss_agent.task_schema import iter_criteria
 
     core_reqs = _dedupe_requirements(rule for condition in task.hard_filters for rule in iter_criteria(condition))
@@ -172,7 +202,8 @@ def with_recognized_resume_for_task(resume, candidate_id, request_model, task, e
         return updated_resume, core_findings, core_status
 
     # 先校验必选红线是否失败，再按非必选核心权重计算最大可能满足率，确定熔断时跳过加分项调用
-    evaluated_core = [evaluate_condition(rule, updated_resume, model_findings=core_findings) for rule in task.hard_filters]
+    scoped = scope_education_evidence(updated_resume, task.hard_filters, model_findings=core_findings)
+    evaluated_core = [evaluate_condition(rule, scoped, model_findings=core_findings) for rule in task.hard_filters]
     must_failed = any(
         finding.status in ("FAIL", "PARTIAL")
         for rule, finding in zip(task.hard_filters, evaluated_core)
@@ -201,3 +232,17 @@ def with_recognized_resume_for_task(resume, candidate_id, request_model, task, e
     if bonus_status != "completed":
         return updated_resume, core_findings, bonus_status
     return updated_resume, {**core_findings, **bonus_findings}, "completed"
+
+
+if __name__ == "__main__":
+    from unittest.mock import Mock
+    from boss_agent.rule_engine import evaluate_condition, extract_resume_evidence
+    from boss_agent.task_parser import parse_recruitment_task
+
+    task = parse_recruitment_task("岗位：测试，全日制本科")
+    sample = extract_resume_evidence({"ocr": "22岁 | 示例大学 本科 2022-2026"})
+    ref = {"source": "ocr", "quote": "███ | 示例大学 本科 2022-2026"}
+    model = Mock(return_value=json.dumps({"education": [{**ref, "fields": {"education_level": "本科"}}],
+                                         "work": [], "decisions": [{"id": 0, "status": "PASS", "evidence": [ref]}]}))
+    resume, results, status = with_recognized_resume_for_task(sample, "sample", model, task)
+    print(status, model.call_args.args[0]["resume"], evaluate_condition(task.hard_filters[0], resume, model_findings=results))

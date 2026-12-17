@@ -574,8 +574,7 @@ def rank_recruitment_preview(
         else:
             resume = replace(resume, as_of=as_of)
         model_findings = candidate.get("model_findings")
-        if model_findings is None:
-            resume = scope_education_evidence(resume, task.hard_filters)
+        resume = scope_education_evidence(resume, task.hard_filters, model_findings=model_findings)
         findings = [evaluate_condition(rule, resume, judge, model_findings=model_findings) for rule in task.hard_filters]
         status = combine_status("AND", [finding.status for finding in findings])
         mode = getattr(task, "decision_mode", "strict_all")
@@ -727,3 +726,11 @@ def rank_recruitment_preview(
         "contact_preview": [row["candidate_id"] for row in qualified if row["contact_evidence_verified"]][:task.target_success_count]
         if task.action == "greet" else [],
     }
+
+
+if __name__ == "__main__":
+    from boss_agent.task_parser import parse_recruitment_task
+
+    task = parse_recruitment_task("岗位：测试，全日制本科及计算机相关专业或双一流院校无专业限制")
+    sample = {"candidate_id": "sample", "sources": {"dom": "教育经历\n示例大学 软件工程 本科 2022-2026"}}
+    print(sample, rank_recruitment_preview(task, [sample])["summary"])

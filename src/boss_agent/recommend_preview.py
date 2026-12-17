@@ -15,7 +15,7 @@ from boss_agent.candidate_evidence import VERSION as EVIDENCE_VERSION, evidence_
 from boss_agent.chrome_debug import ChromeDebugClient
 from boss_agent.job_profile import JobProfile, load_condition
 from boss_agent.recommendation import _scoring_dimensions, prepare_recruitment_preview, rank_recruitment_preview
-from boss_agent.rule_engine import SemanticJudge
+from boss_agent.rule_engine import SemanticJudge, education_modes_by_record
 from boss_agent.resume_model import with_recognized_resume, with_recognized_resume_for_task
 from boss_agent.task_parser import DEGREES
 from boss_agent.task_planner import plan_recruitment_task
@@ -404,6 +404,10 @@ def run_recommend_preview(
                                 progress(phase="ranking", checked=current_batch.checked, budget=budget)
                             if resume_model is not None:
                                 apply_model(candidate)
+                            # 仅设联系上限时，用完额度仍继续筛选，后续候选人不再发起联系。
+                            sent = sum(item["greeted"] for item in current_batch.greetings)
+                            if sent >= planned_task.target_success_count:
+                                return
                             preview = rank_recruitment_preview(requested, [candidate], profile=profile,
                                                                template=template, judge=judge, as_of=started_on)
                             if not preview["contact_preview"]:
@@ -417,9 +421,10 @@ def run_recommend_preview(
                                 reason = "send_state_unverified"
                                 event = {"candidate_id": candidate_id, "greeted": False, "reason": reason}
                             current_batch.greetings.append(event)
-                            sent = sum(item["greeted"] for item in current_batch.greetings)
-                            current_batch.stop_reason = reason or (
-                                "contact_target_reached" if sent >= planned_task.target_success_count else None)
+                            current_batch.stop_reason = reason
+                            if (not reason and not planned_task.contact_limit_only
+                                    and sent + event["greeted"] >= planned_task.target_success_count):
+                                current_batch.stop_reason = "contact_target_reached"
 
                         batch = _collect(client, budget, url_contains, planned_task.job, job_id,
                                          operation_delay, max_scrolls, no_new_limit, on_progress=on_progress,
@@ -455,6 +460,13 @@ def run_recommend_preview(
                 candidate = observed[row["candidate_id"]]
                 row["candidate_evidence"] = evidence_report(candidate, capture_batch_id, started_on, task=planned_task,
                                                              education_model=education_model)
+                modes = education_modes_by_record(candidate["structured_evidence"],
+                                                  Criterion("education_mode", "equals", "full_time", "全日制"))
+                for record in row["candidate_evidence"]["education_records"]:
+                    mode = modes.get(record["record_id"])
+                    if mode:
+                        record["full_time_check"] = {"status": mode.status, "reason": mode.reason,
+                                                     "inferred": mode.method == "study_duration"}
                 if include_candidate_profile:
                     row["candidate_profile"] = {
                         "name": candidate["candidate_name"] or None,
@@ -527,3 +539,23 @@ def _human_delay(client: ChromeDebugClient) -> float:
     if high < low:
         low, high = high, low
     return random.uniform(low, high) if high > 0 else 0
+
+
+if __name__ == "__main__":
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from unittest.mock import Mock
+    from boss_agent.task_parser import parse_recruitment_task
+
+    with TemporaryDirectory() as directory:
+        fixtures = Path(directory)
+        cards = [{"candidateId": str(i)} for i in range(12)]
+        records = {str(i): {"detailCandidateId": str(i), "detailOpen": True, "captureStatus": "ready",
+                            "fullDomText": f"样本{i}\n教育经历\n示例大学 本科 2022-2026"} for i in range(12)}
+        (fixtures / "recommend_candidates.json").write_text(json.dumps({"candidates": cards}), encoding="utf-8")
+        (fixtures / "candidate_resumes.json").write_text(json.dumps(records), encoding="utf-8")
+        client = ChromeDebugClient("mock://test", fixtures)
+        task = parse_recruitment_task("岗位：测试，全日制本科，检查12份简历，最多联系12人")
+        send = Mock(side_effect=lambda client, key, *args: ({"candidate_id": key, "greeted": True}, None))
+        result = run_recommend_preview(client, task, greet_current=send)
+        print(result["summary"], result["stop_reason"], send.call_count)

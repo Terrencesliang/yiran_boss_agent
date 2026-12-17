@@ -634,10 +634,11 @@ class Workbench:
 
     def auto_greet_task(self, task, enabled):
         """工作台开关视为“联系符合者”的明确意图，补足发起联系所需的任务字段。"""
-        if not enabled or self.demo or task.action == "greet":
+        if not enabled or self.demo or task.target_success_count is not None:
             return task
-        limit = task.target_success_count or min(task.max_checks or 20, 10)
-        return replace(task, action="greet", target_success_count=limit)
+        # 工作台自动联系全部符合者，沿用已确认的检查人数作为本批次最大发送量。
+        checks = task.max_checks or 20
+        return replace(task, action="greet", max_checks=checks, target_success_count=checks, contact_limit_only=True)
 
     def enqueue(self, action, payload, *, owner=None):
         if self.demo and action not in {"sync", "preview"}:
@@ -1014,16 +1015,18 @@ class Workbench:
             '若简历体现相近领域、辅助参与或年限/深度略低于要求，且允许 PARTIAL 时应判定为 PARTIAL；'
             '仅当简历明确不符（如明确低学历、明确完全无关行业）才判 FAIL；简历确实未提及才判 UNKNOWN。'
             '同一教育要求的学历和专业应对应同一段经历；工作时长根据相关任职起止日期，重叠时间不能重复计算。'
-            '当条件 field 为 education_mode（学习形式=全日制/非全日制）时，按以下口径判定：'
+            '所有涉及学习形式的条件，包括 education_mode 和复合岗位要求，均按以下口径判定，有显式以显式为准。'
+            'education 中只提取原文字段，未明示学习形式时省略 education_mode，保留学历、学校、专业和起止年份，推断只写入 decisions。'
             '（1）简历有多段教育经历时，须先对每一段教育经历各自独立判定其学历层级与学习形式：'
-            '该段逐字标注“全日制”判全日制；标注“非全日制”“专升本”“自考”“成人”“网络教育”“函授”“继续教育”等判非全日制；'
-            '该段未逐字标注学习形式时，按该段起止年份跨度推断：大专跨度满 3 年、本科跨度满 4 年可推断为全日制；'
-            '大专不满 3 年或本科不满 4 年（如 2 年专升本、3 年）推断为非全日制；无起止年份无法判断时该段学习形式为未知；'
+            '明确标注全日制就认定为全日制，明确非全日制、自考、成人教育、网络教育、函授、开放大学（如湖南某某开放大学）等优先于年限。'
+            '专升本按专科处理。未明示学习形式时，大专学历起止满 3 年或本科学历起止满 4 年，按学制推断为全日制，引用同一段的学历和起止年份。'
+            '年限不足、日期缺失或标注冲突时返回 UNKNOWN，不得仅凭短学制断定非全日制。'
             '（2）若同时存在 education_level 要求（如全日制大专及以上），必须按同一段教育经历联合核验：'
             '只要存在任意一段教育经历同时满足“学历达到要求且学习形式为全日制”，education_mode 与 education_level 均判 PASS'
             '（例如“2017-2020 大专 + 2023-2026 非全日制本科”满足“全日制大专及以上”，不可仅因最高学历为非全日制本科而判 FAIL）；'
             '反之，若没有任何一段同时满足且所有达标学历段均为非全日制，则 education_mode 判 FAIL；'
             '（3）仅要求全日制本科/统招全日制本科时，必须由同一段本科及以上经历满足全日制（不得用全日制大专与非全日制本科拼凑通过）。'
+            '双一流院校免专业限制时只豁免专业，仍须核验同段学历和学习形式，院校判定须引用学校名称。'
             + status_rule +
             '先完成全部 decisions，再输出提取字段。source 必须逐字复制 resume 对象里的实际键名，包括下划线。'
             'evidence.quote 优先直接摘取简历中简短连续的单行原句，不要自行改写数字或学历。'
@@ -1525,6 +1528,15 @@ class Workbench:
 
 
 if __name__ == "__main__":
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    with TemporaryDirectory() as directory:
+        desk = Workbench(Path(directory), Path(directory), "mock://test", mock_dir=Path(directory))
+        print(desk.auto_greet_task(parse_recruitment_task("全日制本科，检查30份简历"), True))
+        with patch.dict(os.environ, BOSS_AGENT_LLM_MODEL="mock"), patch("__main__._request_json_completion") as request:
+            desk.recognize_resume({"resume": {"dom": "示例大学 本科 2022-2026"}})
+            print("复合要求启用学制复核", "复合岗位要求" in request.call_args.args[0])
     for failure in ("dropdown_open_failed", "dropdown_loading_timeout", "trigger_obstructed", "job_switch_unverified"):
         demo = ChatFilterError({"reason": "job_filter_not_switched",
                                 "switchJobFilter": {"reason": failure, "attempts": 3, "options": ["模拟岗位"]}})

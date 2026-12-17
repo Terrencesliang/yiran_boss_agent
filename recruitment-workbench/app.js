@@ -72,7 +72,7 @@ function condition(item) {
   const valueLabels={secondary:"中专",associate:"大专",bachelor:"本科",master:"硕士",
     doctorate:"博士",full_time:"全日制",part_time:"非全日制",fresh_graduate:"应届毕业生"};
   const operators={gt:"超过",lte:"不超过",gte:"至少",equals:"为",one_of:"为以下任一项",has_any:"至少一项",between:"为"};
-  const extraFields={job_related_preference:"岗位偏好",job_related_requirement:"岗位要求",
+  const extraFields={job_related_preference:"岗位偏好",job_related_requirement:"岗位要求",school:"院校",
     tools:"工具",skills:"技能",certificates:"证书",industry_experience:"行业经验",experience_months:"工作经验（月）"};
   const field=item.field.startsWith("experience_months:")?
     item.field.slice("experience_months:".length)+"经验（月）":fields[item.field] || extraFields[item.field] || item.field;
@@ -80,6 +80,13 @@ function condition(item) {
   const value=Array.isArray(item.value)?item.value.join(item.operator==="between"?"–":"、"):
     Object.hasOwn(valueLabels,item.value)?valueLabels[item.value]:item.value;
   return field+" "+(operators[item.operator] || item.operator)+" "+value;
+}
+function greetingPlanText(task) {
+  const count=task.max_checks ?? 20;
+  const target=task.target_success_count;
+  const text="本轮最多检查 "+count+" 人，遇到符合条件且证据完整的候选人就自动打招呼";
+  if(target>=count)return text+"，本轮不另设打招呼人数上限。";
+  return text+(task.contact_limit_only?"，最多联系 "+target+" 人，之后继续筛选。":"，成功联系 "+target+" 人后停止筛选。");
 }
 function planResult() {
   const output=state.plan;
@@ -135,8 +142,8 @@ function planResult() {
   const earlierEvidence=[...new Set((metadata?.previous_criteria_sources || []).flatMap(item=>item.sources.map(source=>source.source_text)))];
   const busy=output.changing?" disabled":"";
   const canRun=snapshot && !expired && !pendingList.length && !state.editPlan && !state.previewRun;
-  const autoNote=state.autoGreet!==false && typeof workspace!=="undefined" && workspace.mode!=="mock"?
-    "筛选完成后会自动向符合要求的人打招呼（最多 "+escape(t.target_success_count ?? 10)+" 人）":"";
+  const autoNote=state.autoGreet!==false && t.action==="greet" && typeof workspace!=="undefined" && workspace.mode!=="mock"?
+    escape(greetingPlanText(t)):"";
   const actionBar=canRun?
     '<div class="plan-actions">'+
       '<label class="plan-count">计划检查人数 <input data-plan-count-input type="number" min="1" max="500" step="1" value="'+escape(count)+'"'+(output.changing||state.previewSubmitting?' disabled':'')+'></label>'+
@@ -607,7 +614,7 @@ function tasks() {
           '<h2 class="task-side-title">执行设置</h2>'+
           (typeof workspace!=="undefined" && workspace.mode!=="mock"
             ?'<div class="task-greet-setting"><label class="task-switch-row" for="auto-greet">'+
-               '<span>筛选后自动打招呼</span>'+
+               '<span>筛选时自动打招呼</span>'+
                '<span class="task-switch"><input type="checkbox" id="auto-greet" '+(greetOn?'checked':'')+'>'+
                '<span class="task-switch-track" aria-hidden="true"></span></span></label>'+
                '<p id="auto-greet-note" class="task-side-note">'+(greetOn?'符合条件且证据完整时自动发送招呼':'关闭后仅筛选并查看结果，不进入打招呼步骤')+'</p></div>'+

@@ -1,7 +1,9 @@
 """学历学习形式（是否全日制）与专升本归类判定规则测试。"""
 
+from dataclasses import replace
 from datetime import date
 import json
+from pathlib import Path
 
 import pytest
 
@@ -12,7 +14,9 @@ from boss_agent.resume_model import requirement_key, with_recognized_resume
 from boss_agent.rule_engine import evaluate_condition, extract_resume_evidence
 from boss_agent.shadow_rule_engine import evaluate_shadow
 from boss_agent.task_parser import parse_recruitment_task
-from boss_agent.task_schema import Criterion
+from boss_agent.semantic_task_parser import parse_task_with_metadata
+from boss_agent.task_schema import Criterion, iter_criteria
+from boss_agent.task_snapshot import anchors_complete
 from test_browser_recruitment_preview import detail
 
 
@@ -197,6 +201,7 @@ def test_model_findings_unknown_falls_back_on_single_education_record():
 
 
 def test_workbench_recognize_resume_prompt_includes_new_education_rules(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "recruitment-workbench"))
     import integration
 
     captured = {}
@@ -215,3 +220,101 @@ def test_workbench_recognize_resume_prompt_includes_new_education_rules(tmp_path
     assert "湖南某某开放大学" in prompt
     assert "专升本按专科处理" in prompt
     assert "有显式以显式为准" in prompt
+    assert "复合岗位要求" in prompt
+
+
+COMPOUND = "全日制本科及计算机相关专业或双一流院校无专业限制"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_compound_degree_keeps_one_core_condition_and_uses_verified_years(enabled):
+    parsed = parse_task_with_metadata(COMPOUND, enabled=enabled, select=True,
+                                      client=lambda *args, **kwargs: '{"accepted_ids":[0]}')
+    task = replace(parsed.task, job="测试岗位", decision_mode="strict_core")
+    assert len(task.hard_filters) == 1 and anchors_complete(task, parsed.metadata)
+    rules = list(iter_criteria(task.hard_filters[0]))
+    assert [rule.field for rule in rules] == ["education_mode", "education_level", "major_group", "school"]
+    dom = "示例大学\n2022 - 2026\n\n计算机科学与技术 • 本科"
+    sources = {"dom": dom, "ocr": "22岁 | 本科 | 26年应届生"}
+    response = {"education": [{"source": "dom", "quote": dom, "fields": {
+        "school": "示例大学", "education_level": "本科", "major": "计算机科学与技术",
+    }}], "work": [], "decisions": [{"id": i, "status": "UNKNOWN", "evidence": []} for i in range(4)]}
+    resume, findings, _ = with_recognized_resume(extract_resume_evidence(sources), "s",
+                                                lambda _: json.dumps(response), rules)
+    report = rank_recruitment_preview(task, [{"candidate_id": "s", "sources": sources, "capture_status": "complete",
+                                              "structured_evidence": resume, "model_findings": findings}])
+    row = report["ranked_candidates"][0]
+    assert row["contact_evidence_verified"]
+    assert "满4年" in row["hard_filters"][0]["children"][0]["reason"]
+    legacy = Criterion("job_related_requirement", "verify", COMPOUND, COMPOUND)
+    assert evaluate_condition(legacy, resume, model_findings={}).status == "PASS"
+
+
+@pytest.mark.parametrize("level,period,mode,proposal,expected", [
+    ("本科", "", "全日制", "FAIL", "PASS"),
+    ("本科", "2022-2026", "", "UNKNOWN", "PASS"),
+    ("大专", "2023-2026", "", "FAIL", "PASS"),
+    ("本科", "2022-2026", "非全日制", "PASS", "FAIL"),
+    ("本科", "2022-2026", "函授", "PASS", "FAIL"),
+    ("本科", "2023-2026", "", "PASS", "UNKNOWN"),
+    ("大专", "", "", "PASS", "UNKNOWN"),
+])
+def test_verified_record_checks_model_mode_and_masked_ocr(level, period, mode, proposal, expected):
+    text = f"22岁 | 示例大学 {mode}{level} {period}"
+    sources = {"ocr": text}
+
+    def model(payload):
+        quote = payload["resume"]["ocr"]
+        assert "22岁" not in quote
+        ref = {"source": "ocr", "quote": quote}
+        return json.dumps({"education": [{**ref, "fields": {"education_level": level, "school": "示例大学"}}],
+                           "work": [], "decisions": [{"id": 0, "status": proposal, "evidence": [ref]}]})
+
+    resume, findings, _ = with_recognized_resume(extract_resume_evidence(sources), "s", model, [FULL_TIME_RULE])
+    original = findings[requirement_key(FULL_TIME_RULE)]
+    assert original.status == proposal and original.evidence
+    checked = evaluate_condition(FULL_TIME_RULE, resume, model_findings=findings)
+    assert checked.status == expected
+    for ref in [*original.evidence, *checked.evidence, *resume.observations]:
+        assert text[ref.start:ref.end] == ref.quote and "22岁" not in ref.quote
+
+
+def test_degree_and_study_mode_cannot_come_from_different_records():
+    task = parse_recruitment_task("岗位：开发，全日制本科")
+    records = [("甲职业学院", "大专", "2019-2022"), ("乙大学", "本科", "非全日制 2022-2026")]
+    sources = {"dom": "\n".join(" ".join(record) for record in records)}
+    response = {"education": [{"source": "dom", "quote": " ".join(row),
+                               "fields": {"school": row[0], "education_level": row[1]}} for row in records],
+                "work": [], "decisions": [{"id": i, "status": "PASS", "evidence": [
+                    {"source": "dom", "quote": " ".join(records[i])}]} for i in range(2)]}
+    resume, findings, _ = with_recognized_resume(extract_resume_evidence(sources), "s",
+                                                lambda _: json.dumps(response), task.hard_filters)
+    report = rank_recruitment_preview(task, [{"candidate_id": "s", "sources": sources, "capture_status": "complete",
+                                              "structured_evidence": resume, "model_findings": findings}])
+    assert report["summary"]["unqualified"] == 1
+
+
+@pytest.mark.parametrize("quote", ["███", "不存在的硕士学位"])
+def test_mask_only_or_fabricated_references_are_not_evidence(quote):
+    response = {"education": [], "work": [], "decisions": [{"id": 0, "status": "PASS",
+                 "evidence": [{"source": "ocr", "quote": quote}]}]}
+    _, findings, _ = with_recognized_resume(extract_resume_evidence({"ocr": "22岁 | 本科"}), "s",
+                                           lambda _: json.dumps(response), [FULL_TIME_RULE])
+    assert findings[requirement_key(FULL_TIME_RULE)].status == "UNKNOWN"
+
+
+@pytest.mark.parametrize("level,mode,expected", [
+    ("本科", "全日制", "PASS"),
+    ("本科", "非全日制", "FAIL"),
+    ("大专", "全日制", "FAIL"),
+])
+def test_school_exception_only_waives_major(level, mode, expected):
+    condition = parse_recruitment_task(COMPOUND).hard_filters[0]
+    rules = list(iter_criteria(condition))
+    fields = {"school": "示例大学", "education_level": level, "education_mode": mode, "major": "会计学"}
+    quote = " ".join(fields.values())
+    response = {"education": [{"source": "dom", "quote": quote, "fields": fields}], "work": [],
+                "decisions": [{"id": 3, "status": "PASS", "evidence": [{"source": "dom", "quote": "示例大学"}]}]}
+    resume, findings, _ = with_recognized_resume(extract_resume_evidence({"dom": quote}), "s",
+                                                lambda _: json.dumps(response), rules)
+    assert evaluate_condition(condition, resume, model_findings=findings).status == expected
