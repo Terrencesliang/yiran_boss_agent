@@ -3653,3 +3653,76 @@ def test_workbench_reports_job_filter_failure_without_retry(tmp_path, monkeypatc
         client.capture_unread_inbox_scrolled.assert_not_called()
     finally:
         desk.executor.shutdown()
+
+
+def test_chat_job_menu_waits_for_stable_unobstructed_trigger(monkeypatch):
+    from unittest.mock import Mock
+    import boss_agent.chrome_debug as chrome
+
+    client = ChromeDebugClient("http://localhost")
+    now = [0.0]
+    monkeypatch.setattr(chrome.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(chrome.time, "sleep", lambda duration: now.__setitem__(0, now[0] + duration))
+    monkeypatch.setattr(client, "_check_chat_tab", Mock())
+    click = Mock()
+    monkeypatch.setattr(client, "_dispatch_mouse_click", click)
+    closed = dict(opened=False, selected="全部职位", options=[], trigger=None)
+    moving = {**closed, "trigger": {"x": 30, "y": 40}}
+    stable = {**closed, "trigger": {"x": 31, "y": 40}}
+    opened = {**closed, "opened": True, "options": [{"text": "岗位"}]}
+    probe = Mock(side_effect=[moving, stable, {**closed, "trigger_found": True}, stable, stable, opened])
+    monkeypatch.setattr(client, "_chat_job_filter_state", probe)
+    result = client._open_chat_job_menu("ws://test", "岗位")
+    assert result["attempts"] == 1 and result["option_count"] == 1
+    click.assert_called_once_with("ws://test", 31, 40)
+
+    click.reset_mock()
+    for reason, changes in [
+        ("trigger_not_found", {}),
+        ("trigger_obstructed", {"trigger_found": True}),
+        ("trigger_unstable", {"trigger": {"x": 1, "y": 2}}),
+        ("dropdown_loading_timeout", {"opened": True}),
+        ("dropdown_loading_timeout", {"loading": True, "trigger": stable["trigger"]}),
+        ("option_not_found", {"opened": True, "options": [{"text": "其他岗位"}]}),
+    ]:
+        def observe(ws):
+            if reason == "trigger_unstable":
+                return {**closed, "trigger": {"x": now[0], "y": 2}}
+            return {**closed, **changes}
+
+        monkeypatch.setattr(client, "_chat_job_filter_state", observe)
+        result = client._open_chat_job_menu("ws://test", "岗位")
+        assert result["reason"] == reason
+        assert result["elapsed_ms"] == 6000
+        assert result["attempts"] == 0
+        click.assert_not_called()
+
+
+def test_workbench_persists_only_job_filter_diagnostics(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.syspath_prepend(str(FIXTURES.parents[1] / "recruitment-workbench"))
+    from integration import Workbench
+
+    desk = Workbench(tmp_path, FIXTURES.parents[1], "http://example.invalid")
+    diagnostic = {"reason": "dropdown_open_failed", "attempts": 3, "elapsed_ms": 5400,
+                  "trigger_found": True, "dropdown_opened": False, "option_count": 0, "selected": "全部职位"}
+    client = Mock()
+    client.switch_conversation_status_tab.return_value = {"switched": True}
+    client.switch_job_filter.return_value = {**diagnostic, "switched": False, "options": ["其他岗位"],
+                                             "candidate": "不应写入的候选人信息"}
+    monkeypatch.setattr(desk, "client", lambda: client)
+    monkeypatch.setattr(desk, "prepare_chat_page", lambda _: None)
+    monkeypatch.setattr("boss_agent.cli._sleep_operation_delay", lambda _: None)
+    run = {"id": "test", "action": "new-greeting-preview"}
+    desk.state["runs"].append(run)
+    try:
+        desk.perform(run, {"job": "岗位", "message": "", "count": 1, "criteria": ""})
+        saved = json.loads(desk.file.read_text(encoding="utf-8"))["runs"][-1]
+        assert saved["status"] == "failed" and "3 次" in saved["error"]
+        assert saved["job_filter_diagnostics"] == diagnostic
+        client.switch_job_filter.assert_called_once()
+        client.switch_message_filter.assert_not_called()
+        client.capture_unread_inbox_scrolled.assert_not_called()
+    finally:
+        desk.executor.shutdown()

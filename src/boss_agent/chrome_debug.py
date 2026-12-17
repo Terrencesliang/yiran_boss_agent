@@ -1183,11 +1183,7 @@ class ChromeDebugClient:
             raise ValueError("Selected page does not have webSocketDebuggerUrl")
 
         state = self._open_chat_job_menu(websocket_url)
-        return {
-            "selected": state.get("selected", ""),
-            "opened": state.get("opened", False),
-            "options": [option["text"] for option in state["options"]],
-        }
+        return {**state, "options": [option["text"] for option in state["options"]]}
 
     def _check_chat_tab(self, websocket_url: str) -> None:
         # 等待期间标签页可能被关闭或重定向，不能继续点击失效的页面。
@@ -1198,24 +1194,53 @@ class ChromeDebugClient:
             raise ValueError("当前任务使用的 BOSS 沟通标签页已关闭或不可用")
 
     def _open_chat_job_menu(self, websocket_url: str, target: str = "") -> dict[str, Any]:
-        # 只点击一次触发器，等待异步选项加载，避免反复点击将下拉框关闭。
-        clicked = False
-        deadline = time.monotonic() + 3
+        """只对确认关闭且坐标稳定的下拉框重试，展开与加载共用时间预算。"""
+        started = time.monotonic()
+        deadline = started + 6
+        waits = (1.0, 1.5, 2.0)
+        retry_at = started
+        attempts = 0
+        previous = None
         while True:
             state = self._chat_job_filter_state(websocket_url)
-            if state["opened"]:
-                if any(not target or option["text"] == target for option in state["options"]):
-                    return state
+            now = time.monotonic()
+            trigger = state.get("trigger")
+            options = state["options"]
+            ready = state["opened"] and not state.get("loading")
+            reason = None
+            if ready and any(not target or item["text"] == target for item in options):
+                break
+            if state["opened"] or state.get("loading"):
+                # 展开动画和空列表加载期间再次点击会把菜单收起。
+                reason = "option_not_found" if ready and options else "dropdown_loading_timeout"
+                previous = None
             elif target == "全部职位" and state["selected"] == target:
-                return state
-            elif not clicked and state.get("trigger"):
-                trigger = state["trigger"]
-                self._dispatch_mouse_click(websocket_url, trigger["x"], trigger["y"])
-                clicked = True
-            if time.monotonic() >= deadline:
-                return state
-            time.sleep(0.15)
+                break
+            elif not trigger:
+                reason = "trigger_obstructed" if state.get("trigger_found") else "trigger_not_found"
+                previous = None
+            else:
+                stable = previous == trigger
+                previous = trigger
+                reason = "dropdown_open_failed" if stable and attempts else "trigger_unstable"
+                if stable and now >= retry_at:
+                    if attempts == len(waits) or now >= deadline:
+                        break
+                    self._dispatch_mouse_click(websocket_url, trigger["x"], trigger["y"])
+                    retry_at = time.monotonic() + waits[attempts]
+                    attempts += 1
+                    previous = None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.15, remaining))
             self._check_chat_tab(websocket_url)
+        return {
+            "selected": state["selected"], "opened": state["opened"], "options": options,
+            "attempts": attempts, "elapsed_ms": round((time.monotonic() - started) * 1000),
+            "trigger_found": bool(state.get("trigger_found", trigger)), "dropdown_opened": state["opened"],
+            "option_count": len(options), **({"reason": reason} if reason else {}),
+        }
 
     def switch_job_filter(self, job_text: str, url_contains: str | None = None) -> dict[str, Any]:
         if self.mock_dir is not None:
@@ -1236,16 +1261,15 @@ class ChromeDebugClient:
             return {"switched": False, "jobText": job_text, "reason": "option_not_found"}
         state = self._open_chat_job_menu(websocket_url, target)
         options = [item["text"] for item in state["options"]]
-        result = {"switched": False, "jobText": job_text, "selected": state["selected"],
-                  "opened": state["opened"], "options": options}
+        result = {**state, "switched": False, "jobText": job_text, "options": options}
+        if state.get("reason"):
+            return result
         if options.count(target) > 1:
             return {**result, "reason": "option_ambiguous"}
         if target == "全部职位" and state["selected"] == target and not state["opened"]:
             return {**result, "switched": True, "alreadySelected": True}
-        if not state["opened"]:
-            return {**result, "reason": "trigger_not_found"}
-        if target not in options:
-            return {**result, "reason": "option_not_found"}
+        if not state["selected"]:
+            return {**result, "reason": "job_selection_unknown"}
         if state["selected"] == target:
             result["alreadySelected"] = True
 
@@ -1270,7 +1294,7 @@ class ChromeDebugClient:
         while True:
             verified = self._chat_job_filter_state(websocket_url)
             result.update(selected=verified["selected"], opened=verified["opened"])
-            if verified["selected"] == target and not verified["opened"]:
+            if verified["selected"] == target and not verified["opened"] and not verified.get("loading"):
                 return {**result, "switched": True}
             if time.monotonic() >= deadline:
                 return {**result, "reason": "job_switch_unverified"}
@@ -4053,21 +4077,34 @@ class ChromeDebugClient:
   const trigger = label?.closest('.ui-dropmenu-label') || Array.from(document.querySelectorAll(
     '.job-select .ui-dropmenu-label, .chat-job .ui-dropmenu-label'
   )).find(visible);
-  const selected = norm((trigger?.querySelector('.dropmenu-label.chat-select-job') || trigger)?.innerText);
+  const labelText = norm((trigger?.querySelector('.dropmenu-label.chat-select-job') || trigger)?.innerText);
   const root = trigger?.closest('.job-select, .chat-job') || trigger?.closest('.ui-dropmenu');
   let lists = Array.from(root?.querySelectorAll('.ui-dropmenu-list') || []).filter(visible);
   // 浮层可能挂在 body 下，仅在能明确归属时使用。
-  if (!lists.length && trigger && (trigger.closest('.ui-dropmenu-visible') ||
-      trigger.getAttribute('aria-expanded') === 'true')) {
-    lists = Array.from(document.querySelectorAll('.ui-dropmenu-visible .ui-dropmenu-list')).filter(visible);
+  if (!lists.length && trigger && !root?.querySelector('.ui-dropmenu-list')) {
+    const controlled = document.getElementById(trigger.getAttribute('aria-controls') || '');
+    if (controlled) {
+      lists = controlled.matches('.ui-dropmenu-list') ? [controlled].filter(visible)
+        : Array.from(controlled.querySelectorAll('.ui-dropmenu-list')).filter(visible);
+    } else if (trigger.closest('.ui-dropmenu-visible') || trigger.getAttribute('aria-expanded') === 'true') {
+      lists = Array.from(document.querySelectorAll('.ui-dropmenu-visible .ui-dropmenu-list')).filter(visible);
+    }
   }
   const menu = lists.length === 1 ? lists[0] : null;
   const nodes = Array.from(menu?.querySelectorAll('li') || []).filter(visible);
   const text = el => norm(el.innerText || el.textContent);
   if (!target) {
     const point = trigger && center(trigger);
-    return {selected, opened:Boolean(menu),
-      trigger:point && trigger.contains(document.elementFromPoint(point.x, point.y)) ? point : null,
+    // BOSS 展开岗位搜索框时会隐藏标签文字，只使用当前菜单内唯一的选中项。
+    const active = nodes.filter(el => el.matches('.active,[aria-selected="true"]'));
+    const selected = labelText || (active.length === 1 ? text(active[0]) : '');
+    const expanding = trigger?.closest('.ui-dropmenu-visible,[aria-expanded="true"]');
+    const busy = root?.querySelector('[aria-busy="true"]') || root?.matches('[aria-busy="true"]');
+    const loading = Boolean(busy || lists.length > 1 || (!menu && expanding));
+    const clickable = point && !trigger.matches('[disabled],[aria-disabled="true"]')
+      && trigger.contains(document.elementFromPoint(point.x, point.y));
+    return {selected, opened:Boolean(menu), loading, trigger_found:Boolean(trigger),
+      trigger:clickable ? point : null,
       options:nodes.map(el => ({text:text(el)})).filter(option => option.text)};
   }
   const matches = nodes.filter(el => text(el) === target);
@@ -9398,3 +9435,11 @@ if __name__ == "__main__":
     demo._dispatch_mouse_click = Mock()
     print(demo.switch_job_filter("客服", "/web/chat/index"))
     print("绑定标签页", demo._chat_page_id, "点击次数", demo._dispatch_mouse_click.call_count)
+
+    # 第一次点击未展开，第二次展开后触发器文字消失，由列表选中项提供岗位名称。
+    closed_menu = {"opened": False, "selected": "全部职位", "trigger": {"x": 180, "y": 40}, "options": []}
+    open_menu = {"opened": True, "selected": "全部职位", "options": [{"text": "客服"}]}
+    demo._chat_job_filter_state.side_effect = lambda ws: (
+        open_menu if demo._dispatch_mouse_click.call_count == 2 else closed_menu
+    )
+    print("展开重试", demo.capture_job_filter_options("/web/chat/index"))

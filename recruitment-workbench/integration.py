@@ -60,9 +60,17 @@ DEMO_REQUEST = "本科及以上，计算机类专业，人力资源经验不超�
 def chat_filter_error(result):
     """将沟通页底层失败原因翻译为工作台提示，保留原有流程状态码。"""
     if result["reason"] == "job_filter_not_switched":
-        reason = (result.get("switchJobFilter") or {}).get("reason")
+        switch = result.get("switchJobFilter") or {}
+        reason = switch.get("reason")
+        if reason == "dropdown_open_failed":
+            attempts = switch.get("attempts")
+            return f"岗位下拉框尝试展开 {attempts} 次后仍未打开" if attempts else "岗位下拉框展开失败"
         return {
-            "trigger_not_found": "沟通页岗位筛选器未就绪，请等待页面加载后重试",
+            "trigger_not_found": "未找到沟通页岗位筛选器，请等待页面加载后重试",
+            "trigger_unstable": "岗位筛选器位置尚未稳定，请等待页面加载后重试",
+            "trigger_obstructed": "岗位筛选器被遮挡或不可用，请检查页面后重试",
+            "dropdown_loading_timeout": "岗位下拉框已展开，但列表加载超时",
+            "job_selection_unknown": "无法确认当前选中的岗位，本次任务已停止",
             "option_not_found": "沟通页中未找到所选岗位，请确认岗位名称",
             "option_ambiguous": "沟通页存在多个同名岗位，无法确认目标岗位",
             "option_not_visible": "目标岗位未能滚动到可见区域，请调整浏览器窗口后重试",
@@ -72,6 +80,18 @@ def chat_filter_error(result):
         "status_tab_not_switched": "未能切换到新招呼",
         "unread_filter_not_switched": "沟通页无法切换到未读，本次任务已停止",
     }.get(result["reason"], "沟通任务未能完成")
+
+
+class ChatFilterError(ValueError):
+    """只向运行记录传递筛选诊断，避免保存会话及候选人数据。"""
+
+    def __init__(self, result):
+        super().__init__(chat_filter_error(result))
+        switch = result.get("switchJobFilter") or {}
+        fields = ("reason", "attempts", "elapsed_ms", "trigger_found", "dropdown_opened", "option_count", "selected")
+        self.diagnostics = {}
+        if result["reason"] == "job_filter_not_switched":
+            self.diagnostics = {key: switch[key] for key in fields if key in switch}
 
 
 def stamp():
@@ -718,6 +738,8 @@ class Workbench:
                 if run.get("_abandoned"):
                     return
                 run.update(status="failed", error=str(error), finished=stamp())
+                if isinstance(error, ChatFilterError) and error.diagnostics:
+                    run["job_filter_diagnostics"] = error.diagnostics
                 run.pop("progress", None)
                 self.persist()
             return
@@ -917,8 +939,9 @@ class Workbench:
     def set_general_inbox_filters(self, client, label):
         if not client.switch_conversation_status_tab("全部", CHAT).get("switched"):
             raise ValueError("无法切换到 BOSS 的全部会话分类")
-        if not client.switch_job_filter("全部职位", CHAT).get("switched"):
-            raise ValueError("无法清除 BOSS 沟通页的岗位筛选")
+        switch = client.switch_job_filter("全部职位", CHAT)
+        if not switch.get("switched"):
+            raise ChatFilterError({"reason": "job_filter_not_switched", "switchJobFilter": switch})
         if not client.switch_message_filter(label, CHAT).get("switched"):
             raise ValueError("无法切换 BOSS 会话筛选项")
 
@@ -1382,7 +1405,7 @@ class Workbench:
                 mismatch_message=payload.get("mismatch_message", "").strip(),
             )
             if result["reason"]:
-                raise ValueError(chat_filter_error(result))
+                raise ChatFilterError(result)
             # 提取精简简历抓取诊断字段，便于在高级运行详情与 state.json 中回溯未读到简历原因
             def _capture_diagnostics(row):
                 resume = row.get("resume") or {}
@@ -1425,7 +1448,7 @@ class Workbench:
                 knowledge_data=self.load_workbench_knowledge(),
             )
             if result["reason"]:
-                raise ValueError(chat_filter_error(result))
+                raise ChatFilterError(result)
             return {
                 **{key: result[key] for key in ("dryRun", "snapshotCount", "successCount", "previewMode")},
                 "results": [{"candidate": row["target"].get("candidateName"),
@@ -1502,5 +1525,7 @@ class Workbench:
 
 
 if __name__ == "__main__":
-    for failure in ("option_ambiguous", "option_obstructed", "job_switch_unverified"):
-        print(failure, chat_filter_error({"reason": "job_filter_not_switched", "switchJobFilter": {"reason": failure}}))
+    for failure in ("dropdown_open_failed", "dropdown_loading_timeout", "trigger_obstructed", "job_switch_unverified"):
+        demo = ChatFilterError({"reason": "job_filter_not_switched",
+                                "switchJobFilter": {"reason": failure, "attempts": 3, "options": ["模拟岗位"]}})
+        print(demo, demo.diagnostics)

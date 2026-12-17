@@ -124,3 +124,55 @@ def test_job_filter_stops_on_unsafe_or_unverified_click(browser, setup, reason):
     assert not result["switched"] and result["reason"] == reason
     clicks = client._evaluate_json(ws, "({clicks:document.body.dataset.clicks})")["clicks"]
     assert clicks == ("1" if reason == "job_switch_unverified" else "0")
+
+
+@pytest.mark.parametrize("misses", [0, 1, 2, 3])
+def test_dropdown_retries_missed_clicks(browser, misses):
+    client, ws = browser
+    render_menu(client, ws, setup="""
+      button.dataset.attempts = '0';
+      button.onclick = () => {
+        if (++button.dataset.attempts > MISSES) menu.hidden = false;
+      };
+    """.replace("MISSES", str(misses)))
+    result = client.switch_job_filter("岗位 15", "chat-fixture.html")
+    attempts = client._evaluate_json(ws, "({n:+document.querySelector('button').dataset.attempts})")["n"]
+    assert attempts == min(misses + 1, 3)
+    assert result["attempts"] == attempts
+    assert result["switched"] is (misses < 3)
+    if misses == 3:
+        assert result["reason"] == "dropdown_open_failed"
+        assert result["trigger_found"] and not result["dropdown_opened"]
+        assert result["option_count"] == 0
+        assert result["selected"] == "全部职位"
+
+
+def test_dropdown_waits_for_opening_and_reads_active_option(browser):
+    client, ws = browser
+    render_menu(client, ws, setup="""
+      button.dataset.attempts = '0';
+      button.onclick = () => {
+        button.dataset.attempts++;
+        button.setAttribute('aria-expanded', 'true');
+        button.textContent = '';
+        menu.children[5].classList.add('active');
+        setTimeout(() => {menu.hidden = false;}, 1450);
+      };
+    """)
+    result = client.capture_job_filter_options("chat-fixture.html")
+    assert result["opened"] and result["selected"] == "岗位 6"
+    assert client._evaluate_json(ws, "({n:+document.querySelector('button').dataset.attempts})")["n"] == 1
+    assert client.capture_job_filter_options("chat-fixture.html")["attempts"] == 0
+
+
+def test_dropdown_does_not_guess_current_job(browser):
+    client, ws = browser
+    render_menu(client, ws, setup="""
+      button.innerText = '';
+      menu.hidden = false;
+      menu.children[1].classList.add('active');
+      menu.children[2].classList.add('active');
+    """)
+    result = client.switch_job_filter("岗位 15", "chat-fixture.html")
+    assert result["reason"] == "job_selection_unknown" and result["attempts"] == 0
+    assert client._evaluate_json(ws, "({clicks:document.body.dataset.clicks})")["clicks"] == "0"
