@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 import re
 
-from boss_agent.resume_structure import ResumeObservation, section_lines
+from boss_agent.resume_structure import HEADINGS, ResumeObservation, section_lines
 
 
 ENDPOINT = r"(?:19|20)\d{2}(?:[-./年](?:0?[1-9]|1[0-2])(?:[-./月](?:0?[1-9]|[12]\d|3[01])日?)?月?(?!\d)|年)?"
@@ -34,6 +34,123 @@ class WorkRecord:
     scopes: tuple[tuple[str, str], ...]
     kind: str
     hr_work: bool | None = None
+    duty_evidence: tuple[ResumeObservation, ...] = ()
+    employer: str = ""
+
+
+@dataclass(frozen=True)
+class WorkPeriod:
+    source: str
+    start: int
+    end: int
+    left: int
+    right: int
+
+
+def is_duration_field(field: str) -> bool:
+    return isinstance(field, str) and (
+        field in {"experience_months", "hr_experience_months"} or field.startswith("experience_months:")
+    )
+
+
+EMPLOYER = re.compile(r"[\w（）()·]{1,40}?(?:公司|事务所|工作室|集团)")
+NON_DUTY = re.compile(r"(?:未曾?|没有|并非|不曾?|从未)(?:实际|直接|独立)?(?:参与|从事|负责|涉及|接触|担任|做过|管理)"
+                      r"|仅(?:了解|学习|接触)|求职意向|期望(?:岗位|职位)|希望从事|意向岗位|暂无.{0,12}经验")
+
+
+def index_work_periods(sources: dict[str, str]) -> list[WorkPeriod]:
+    """按原文任职日期分段，供模型引用编号。教育、技能和项目日期不能充当任职日期。"""
+    headings = {**HEADINGS, "实习经历": "work", "兼职经历": "work", "正式工作经历": "work",
+                "任职经历": "work", "职业经历": "work", "求职意向": "intent", "期望职位": "intent",
+                "个人优势": "basic", "自我评价": "basic", "专业技能": "skills", "实习经验": "work"}
+    result = []
+    for source, text in sources.items():
+        section = "other"
+        starts = []
+        previous = None
+        for line in re.finditer(r"[^\r\n]+", text):
+            heading = headings.get(line[0].strip().strip("#：:").strip().casefold())
+            if heading:
+                starts.append((line.start(), None))
+                section, previous = heading, None
+                continue
+            periods = list(PERIOD.finditer(line[0]))
+            if periods:
+                left = line.start()
+                # 公司和职位可能独占日期上方一行，不能被算入上一家公司的职责。
+                if (previous and len(previous[0]) <= 80 and not PERIOD.search(previous[0])
+                        and not re.search(r"负责|参与|管理公司|为公司|协助|[。；]", previous[0])
+                        and (EMPLOYER.match(previous[0].strip())
+                             or (not starts or starts[-1][1] is None) and re.match(r"\s*(?:岗位|职位)[:：]", previous[0]))):
+                    left = previous.start()
+                # 教育行业也有任职记录，按学历标记和章节排除就读区间。
+                valid = (len(periods) == 1 and section in {"work", "other", "basic"}
+                         and not re.match(r"[./年-]\d", line[0][periods[0].end():])
+                         and not re.search(r"教育经历|教育背景|就读|学位|学历|毕业|学士|硕士|博士|本科|大专|中专|"
+                                           r"bachelor|degree|求职意向|项目经历|期望岗位", line[0], re.I))
+                starts.append((left, (line.start() + periods[0].start(), line.start() + periods[0].end()) if valid else None))
+            elif re.match(r"\s*(?:曾担任|另曾|任职于|求职意向[:：]|期望岗位[:：]|教育经历[:：]|项目经历[:：])", line[0]):
+                starts.append((line.start(), None))
+            previous = line
+        starts.append((len(text), None))
+        for (left, span), (right, _) in zip(starts, starts[1:]):
+            if span:
+                result.append(WorkPeriod(source, *span, left, right))
+    return result
+
+
+def verify_work_periods(sources: dict[str, str], periods: list[WorkPeriod], matches: object) -> list[WorkRecord]:
+    """每项要求独立核验。漏答、重复编号及跨段引文只能作为待核实经历。"""
+    by_id = {}
+    for row in matches if isinstance(matches, list) else ():
+        if isinstance(row, dict) and type(row.get("period_id")) is int:
+            by_id.setdefault(row["period_id"], []).append(row)
+    records = []
+    for index, span in enumerate(periods):
+        text = sources[span.source]
+        date_text = text[span.start:span.end]
+        period = PERIOD.fullmatch(date_text)
+        if not period:
+            continue
+        begin, end = period[1], (period[2] or period[4]).lower()
+        rows = by_id.get(index, [])
+        row = rows[0] if len(rows) == 1 else {}
+        quotes = row.get("quotes")
+        duties = []
+        if isinstance(quotes, list) and 1 <= len(quotes) <= 5:
+            for quote in quotes:
+                if not isinstance(quote, str) or not 2 <= len(quote.strip()) <= 300 or not re.search(r"[^\W\d_]", quote):
+                    break
+                offset = text.find(quote, span.left, span.right)
+                if (offset < 0 or offset < span.end and offset + len(quote) > span.start
+                        or "█" in quote or EMPLOYER.fullmatch(quote.strip())):
+                    break
+                # 防止截掉“未负责”等限定语后，把否定描述或求职意向当作职责。
+                prefix = re.split(r"[，,。；;\r\n]", text[max(span.left, offset - 32):offset])[-1]
+                if row.get("related") == "yes" and NON_DUTY.search(prefix + quote):
+                    break
+                duties.append(ResumeObservation("work_duty", quote, span.source, quote, offset, offset + len(quote),
+                                                "ai_verified_text"))
+            if len(duties) != len(quotes):
+                duties = []
+        if duties and row.get("related") == "no":
+            continue
+        if row.get("related") != "yes":
+            duties = []
+        date_ref = ResumeObservation("work_period", date_text, span.source, date_text, span.start, span.end,
+                                     "ai_verified_text", date_precision=f"{_date_precision(begin)}/{_date_precision(end)}")
+        header = text[span.left:span.start] + text[span.end:span.right].split("\n", 1)[0]
+        employer = EMPLOYER.search(header)
+        records.append(WorkRecord(date_ref, begin, end, (), "work_unspecified", duty_evidence=tuple(duties),
+                                  employer=employer[0] if employer else ""))
+    return records
+
+
+@dataclass(frozen=True)
+class MonthSegment:
+    record: WorkRecord
+    months: int
+    counted: int
 
 
 @dataclass(frozen=True)
@@ -43,6 +160,7 @@ class MonthBounds:
     evidence: tuple[ResumeObservation, ...]
     uncertain: bool
     conflict: bool = False
+    segments: tuple[MonthSegment, ...] = ()
 
 
 def extract_work_records(sources: dict[str, str]) -> list[WorkRecord]:
@@ -241,7 +359,7 @@ def _scope_match(record: WorkRecord, category: str | None, term: str | None) -> 
 
 
 def measure_work_months(records: list[WorkRecord], as_of: date, *,
-                        category: str | None = None, term: str | None = None) -> MonthBounds | None:
+                        category: str | None = None, term: str | None = None, verified=False) -> MonthBounds | None:
     """Union calendar-month buckets, including end/current months; never sum overlapping periods."""
     minimum, maximum = set(), set()
     evidence = []
@@ -249,19 +367,28 @@ def measure_work_months(records: list[WorkRecord], as_of: date, *,
     unbounded = False
     confirmed = False
     periods = {}
+    segments = []
     current = as_of.year * 12 + as_of.month - 1
     for record in records:
-        matched = _scope_match(record, category, term)
+        if verified:
+            matched = True if record.duty_evidence else None
+        else:
+            matched = _scope_match(record, category, term)
         if matched is False:
             continue
         evidence.append(record.evidence)
         confirmed |= matched is True
         key = PERIOD.sub("", record.evidence.quote).strip().casefold()
+        if verified:
+            key = record.employer or "".join(item.quote.strip().casefold() for item in record.duty_evidence)
         if key and record.start and record.end:
             periods.setdefault(key, {}).setdefault(record.evidence.source, set()).add(
                 (_month_range(record.start, as_of), _month_range(record.end, as_of))
             )
         if not record.start or not record.end:
+            uncertain = unbounded = True
+            continue
+        if verified and report_day_windows(record.start, record.end, as_of)["status"] != "BOUNDED":
             uncertain = unbounded = True
             continue
         first, latest_start = _month_range(record.start, as_of)
@@ -273,7 +400,10 @@ def measure_work_months(records: list[WorkRecord], as_of: date, *,
         earliest_end = min(earliest_end, current)
         maximum.update(range(first, last + 1))
         if matched is True:
+            before = len(minimum)
             minimum.update(range(latest_start, earliest_end + 1))
+            if verified and latest_start <= earliest_end:
+                segments.append(MonthSegment(record, earliest_end - latest_start + 1, len(minimum) - before))
         uncertain |= matched is None or first != latest_start or earliest_end != last
     if not evidence:
         return None
@@ -283,4 +413,14 @@ def measure_work_months(records: list[WorkRecord], as_of: date, *,
     if conflict:
         return MonthBounds(0, None, tuple(dict.fromkeys(evidence)), True, True)
     return MonthBounds(len(minimum), len(maximum) if not unbounded and confirmed else None,
-                       tuple(dict.fromkeys(evidence)), uncertain or not confirmed)
+                       tuple(dict.fromkeys(evidence)), uncertain or not confirmed, segments=tuple(segments))
+
+
+if __name__ == "__main__":
+    sources = {"dom": "工作经历\n甲公司 客服 2022.01-2023.12\n乙公司 客服 2023.07-2024.12"}
+    spans = index_work_periods(sources)
+    rows = [{"period_id": i, "related": "yes", "quotes": ["客服"]} for i in range(len(spans))]
+    records = verify_work_periods(sources, spans, rows)
+    bounds = measure_work_months(records, date(2025, 1, 1), verified=True)
+    print(is_duration_field("experience_months:客服"), spans, bounds.minimum,
+          [(part.months, part.counted) for part in bounds.segments])

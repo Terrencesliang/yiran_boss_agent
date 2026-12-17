@@ -6,7 +6,7 @@ import re
 
 from boss_agent.education_pipeline import validate_value
 from boss_agent.resume_structure import EDUCATION_FIELDS, EDUCATION_RANGE, NON_FULL_TIME_PATTERN, ResumeObservation
-from boss_agent.work_timeline import PERIOD, WorkRecord
+from boss_agent.work_timeline import PERIOD, WorkRecord, index_work_periods, is_duration_field, verify_work_periods
 
 
 def requirement_key(rule):
@@ -21,12 +21,22 @@ def _strip_json_fence(raw: str) -> str:
     return cleaned.strip()
 
 
-def recognize_resume(sources, request_model, requirements=(), *, allow_partial: bool = False):
+def recognize_resume(sources, request_model, requirements=(), *, allow_partial: bool = False, resume=None):
     prompt_sources = {key: re.sub(r"(?<!\d)\d{1,3}\s*岁", lambda match: "█"*len(match[0]), value[:16000])
                       for key, value in sources.items()}
+    requirements = list(requirements)
+    need_duration = any(is_duration_field(rule.field) for rule in requirements)
+    work_periods = index_work_periods(prompt_sources) if need_duration else []
     try:
         payload = {"resume": dict(prompt_sources),
                    "requirements": [{"id": index, **asdict(rule)} for index, rule in enumerate(requirements)]}
+        if need_duration:
+            # 日期和来源由本地编号，模型只返回相关性与对应职责的原文。
+            payload["work_periods"] = [
+                {"period_id": index, "source": span.source, "date": prompt_sources[span.source][span.start:span.end],
+                 "header": prompt_sources[span.source][span.left:min(span.right, span.left + 120)]}
+                for index, span in enumerate(work_periods)
+            ]
         # 仅在智能矩阵权重模式下允许大模型返回 PARTIAL 部分满足状态
         if allow_partial:
             payload["allow_partial"] = True
@@ -37,7 +47,9 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
     except (OSError, ValueError, TypeError, RuntimeError, KeyError):
         return [], [], {}, "failed"
 
-    from boss_agent.rule_engine import Finding, _read_model_finding, locate_quote_in_text
+    from boss_agent.rule_engine import (
+        Finding, _read_model_finding, extract_resume_evidence, locate_quote_in_text, verified_work_duration,
+    )
 
     def source_fragments(source, start, end):
         # 等长掩码不改变偏移。只保留能逐字回查的连续片段，避免把隐藏的年龄写回证据。
@@ -120,6 +132,16 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
             decisions[requirement_key(rule)] = Finding(rule.field, rule.value, "UNKNOWN", reason, method="llm")
             continue
         item = entries[0]
+        if is_duration_field(rule.field):
+            # 年限独立于模型汇总结论，即使汇总引文定位失败也可用逐段证据复算。
+            if resume is None:
+                resume = extract_resume_evidence(sources)
+            matched = verify_work_periods(prompt_sources, work_periods, item.get("periods"))
+            # 未标日期的任职可能补足年限，只能用已核实月份证明下限。
+            incomplete = (any(len(text) > 16000 for text in sources.values())
+                          or any(not record.start or not record.end for record in [*resume.work_records, *records]))
+            decisions[requirement_key(rule)] = verified_work_duration(rule, resume, matched, incomplete=incomplete)
+            continue
         try:
             status, refs = _read_model_finding(json.dumps({"status": item.get("status"), "evidence": item.get("evidence")}), provided)
             evidence = []
@@ -148,7 +170,7 @@ def with_recognized_resume(resume, candidate_id, request_model, requirements=(),
     from boss_agent.rule_engine import extract_resume_evidence
 
     observations, work, decisions, status = recognize_resume(
-        resume.sources, request_model, requirements, allow_partial=allow_partial
+        resume.sources, request_model, requirements, allow_partial=allow_partial, resume=resume
     )
     # Reuse the existing source-bound fact conversion and discard heuristic education and HR claims.
     converted = extract_resume_evidence(resume.sources, as_of=resume.as_of, candidate_id=candidate_id,
@@ -227,7 +249,7 @@ def with_recognized_resume_for_task(resume, candidate_id, request_model, task, e
 
     # 阶段 2：核心未熔断，再请求大模型评估加分项并合并判定结果
     _, _, bonus_findings, bonus_status = recognize_resume(
-        updated_resume.sources, request_model, bonus_reqs, allow_partial=True
+        updated_resume.sources, request_model, bonus_reqs, allow_partial=True, resume=updated_resume
     )
     if bonus_status != "completed":
         return updated_resume, core_findings, bonus_status
@@ -246,3 +268,11 @@ if __name__ == "__main__":
                                          "work": [], "decisions": [{"id": 0, "status": "PASS", "evidence": [ref]}]}))
     resume, results, status = with_recognized_resume_for_task(sample, "sample", model, task)
     print(status, model.call_args.args[0]["resume"], evaluate_condition(task.hard_filters[0], resume, model_findings=results))
+
+    task = parse_recruitment_task("岗位：客服，3年以上客服经验")
+    sample = extract_resume_evidence({"dom": "工作经历\n甲公司 客服专员 2021.01-2023.12"})
+    model.return_value = json.dumps({"education": [], "work": [], "decisions": [
+        {"id": 0, "periods": [{"period_id": 0, "related": "yes", "quotes": ["客服专员"]}]}
+    ]})
+    resume, results, status = with_recognized_resume_for_task(sample, "sample", model, task)
+    print(status, model.call_args.args[0]["work_periods"], results)

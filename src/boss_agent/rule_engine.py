@@ -62,9 +62,12 @@ class Finding:
     evidence: list[Evidence] = field(default_factory=list)
     children: list[Finding] = field(default_factory=list)
     method: str = "rule"
+    duration: dict | None = None
 
     def to_dict(self) -> dict:
         result = asdict(self)
+        if self.duration is None:
+            result.pop("duration")
         result["missing_evidence_reason"] = self.reason if self.status == "UNKNOWN" else None
         result["fields_used"] = sorted({item.field for item in self.evidence if item.field})
         result["children"] = [child.to_dict() for child in self.children]
@@ -200,9 +203,16 @@ def _matches(rule: Criterion, value: str | int) -> bool | None:
     return None
 
 
-def _work_duration(rule: Criterion, resume: ResumeEvidence) -> Finding | None:
+def verified_work_duration(rule: Criterion, resume: ResumeEvidence, records: list[WorkRecord], *, incomplete: bool) -> Finding:
+    # 每条条件使用自己的职责证据，不能把同一候选人的其他岗位月份带入。
+    scoped = replace(resume, work_records=records)
+    result = _work_duration(rule, scoped, verified=True, incomplete=incomplete)
+    return result or Finding(rule.field, rule.value, "UNKNOWN", "未找到可同时核验任职日期和职责的经历", method="timeline")
+
+
+def _work_duration(rule: Criterion, resume: ResumeEvidence, *, verified=False, incomplete=False) -> Finding | None:
     field = rule.field
-    if field == "hr_experience_months":
+    if field == "hr_experience_months" and not verified:
         return _hr_duration(rule, resume)
     legacy_scopes = {alias: scope for scope, alias in LEGACY_EXPERIENCE_FIELDS.items()}
     if field != "experience_months" and not field.startswith("experience_months:") and field not in legacy_scopes:
@@ -211,11 +221,18 @@ def _work_duration(rule: Criterion, resume: ResumeEvidence) -> Finding | None:
     prefix, separator, value = scope.partition(":")
     category = prefix if separator and prefix in {"role", "industry", "duty", "kind"} else None
     term = value if category else scope or None
-    bounds = measure_work_months(resume.work_records, resume.as_of, category=category, term=term)
+    bounds = measure_work_months(resume.work_records, resume.as_of, category=category, term=term, verified=verified)
     if bounds is None:
         # Unclassified history cannot prove a scoped summary false.
         return None
-    evidence = _work_evidence(resume, field, bounds.evidence, bounds.conflict)
+    if verified and not bounds.segments and not bounds.conflict:
+        return None
+    if incomplete:
+        bounds = replace(bounds, maximum=None, uncertain=True)
+    observations = bounds.evidence
+    if verified and not bounds.conflict:
+        observations = tuple(part.record.evidence for part in bounds.segments)
+    evidence = _work_evidence(resume, field, observations, bounds.conflict)
     stated = resume.facts.get(field, [])
     if bounds.conflict:
         return Finding(field, rule.value, "UNKNOWN", "不同来源的同一工作记录日期冲突", evidence, method="timeline")
@@ -246,17 +263,32 @@ def _work_duration(rule: Criterion, resume: ResumeEvidence) -> Finding | None:
             elif lo >= floor and (ceiling is None or (hi is not None and hi <= ceiling)):
                 status = "PASS"
     reason = f"可确认工作月数范围：{lo} 至 {hi if hi is not None else '上限未知'}"
+    if verified:
+        reason = f"按任职起止月份去重，已确认相关经验 {lo} 个月"
+        if bounds.uncertain:
+            reason += "，部分经历的日期或职责待核实"
+        # 每段证据依次为日期、职责，审核页按这一顺序关联原文。
+        duration = {"months": lo, "maximum": hi, "operator": rule.operator, "segments": [
+            {"start": part.record.start, "end": part.record.end, "months": part.months, "counted": part.counted,
+             "evidence_count": 1 + len(part.record.duty_evidence)}
+            for part in bounds.segments
+        ]}
+        return Finding(field, rule.value, status, reason, evidence, method="timeline", duration=duration)
     return Finding(field, rule.value, status, reason, evidence, method="timeline")
 
 
 def _work_evidence(resume, field, observations, conflict):
     records = {record.evidence: record for record in resume.work_records}
-    return [
-        Evidence(item.source, item.quote, item.start, item.end, resume.anonymous_candidate_id, field,
-                 f"{records[item].start or '?'} / {records[item].end or '?'}",
-                 item.date_precision, conflict, resume.capture_status)
-        for item in observations
-    ]
+    evidence = []
+    for item in observations:
+        record = records[item]
+        evidence.append(Evidence(item.source, item.quote, item.start, item.end, resume.anonymous_candidate_id, field,
+                                 f"{record.start or '?'} / {record.end or '?'}",
+                                 item.date_precision, conflict, resume.capture_status))
+        for ref in record.duty_evidence:
+            evidence.append(Evidence(ref.source, ref.quote, ref.start, ref.end, resume.anonymous_candidate_id, field,
+                                     conflict=conflict, capture_status=resume.capture_status))
+    return evidence
 
 
 def _hr_duration(rule: Criterion, resume: ResumeEvidence) -> Finding | None:
@@ -872,6 +904,13 @@ def evaluate_condition(
 
 if __name__ == "__main__":
     from unittest.mock import Mock
+    from boss_agent.work_timeline import index_work_periods, verify_work_periods
+
+    sample = extract_resume_evidence({"dom": "甲公司 客服 2021.01-2023.12"})
+    rows = [{"period_id": 0, "related": "yes", "quotes": ["客服"]}]
+    records = verify_work_periods(sample.sources, index_work_periods(sample.sources), rows)
+    rule = Criterion("experience_months:客服", "gte", 36, "客服经验至少三年")
+    print(rule.source, verified_work_duration(rule, sample, records, incomplete=False).to_dict())
 
     degree = education_requirement("全日制本科及计算机相关专业或双一流院校无专业限制", "示例要求")
     for line in ("软件工程 本科 2022-2026", "软件工程 非全日制本科 2022-2026"):

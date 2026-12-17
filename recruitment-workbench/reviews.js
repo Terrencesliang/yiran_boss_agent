@@ -537,14 +537,20 @@ function candidateRequirement(item,rule) {
     }).join(joiner);
   }
   const rawField=String(item.field || "");
-  const [base,detail]=rawField.split(":");
+  const [base,...parts]=rawField.split(":");
+  const detail=base==="experience_months"?parts.at(-1):parts[0];
   const baseName=extraFieldNames[base] || fields[base] || conditionNames[base] || base;
   const name=detail?baseName+"（"+detail+"）":baseName;
   const value=item.expected ?? rule?.value;
   const labels=Array.isArray(value)?value:[value];
   if(base==="product_category")return name+"："+labels.map(cleanValue).join(" 或 ");
   const expected=labels.map(value=>expectedLabels[cleanValue(value)] || reviewDisplay(cleanValue(value)));
-  if(base==="experience_months")return name+"："+expected.join("、")+" 个月";
+  if(base==="experience_months" || item.duration) {
+    const op=item.duration?.operator || rule?.operator;
+    const prefix={gt:"超过 ",gte:"至少 ",lte:"最多 ",equals:"恰好 "}[op] || "";
+    if(op==="between" && value?.[0]===0)return name+"：最多 "+expected[1]+" 个月";
+    return name+"："+prefix+expected.join(op==="between"?" 至 ":"、")+" 个月";
+  }
   if(["job_related_requirement","job_related_preference","resume_keywords"].includes(base))
     return name+"："+expected.join("、");
   if(rule?.operator==="between" && item.field==="hr_experience_months" && value?.[0]===0)
@@ -702,6 +708,27 @@ function mergeEducationReasonEntries(entries) {
     return acc;
   },[]);
 }
+function durationDetails(item,evidence) {
+  return reviewFlatten([item]).filter(child=>child.duration?.segments?.length).map(child=>{
+    let offset=0;
+    const segments=child.duration.segments.map(part=>{
+      const refs=(child.evidence_ids || []).slice(offset,offset+part.evidence_count);
+      offset+=part.evidence_count;
+      const overlap=part.months-part.counted;
+      const label=part.start+" — "+part.end+" · 计入 "+part.counted+" 个月"+
+        (overlap>0?"（扣除重叠 "+overlap+" 个月）":"");
+      const quotes=refs.map((id,index)=>{
+        const ref=evidence?.[id];
+        if(!ref?.quote)return "";
+        return '<p class="reason-quote"><button type="button" class="reason-quote-ref" data-review-ref="'+escape(id)+
+          '" data-source="'+escape(ref.source_type || "")+'">'+(index?"职责":"日期")+'</button><span>'+
+          escape(ref.quote)+'</span></p>';
+      }).join("");
+      return '<details class="proof-disclosure"><summary>'+escape(label)+'</summary>'+quotes+'</details>';
+    }).join("");
+    return (child===item?"":'<p class="reason-text">'+escape(candidateRequirement(child)+"，已确认 "+child.duration.months+" 个月")+'</p>')+segments;
+  }).join("");
+}
 function reasonLines(row) {
   const entries=mergeEducationReasonEntries([
     ...(row.official_criteria || []).map(item=>({item,bonus:false})),
@@ -737,7 +764,7 @@ function reasonLines(row) {
         (bonus?'<span class="reason-kind">加分</span>':'')+
         (status==="PARTIAL"?pill(status):"")+
         '<strong class="reason-label">'+escape(label)+'：</strong>'+
-        '<span class="reason-detail">'+escape(cleaned+tail)+'</span></p>'+categoryChecks+quoteHtml+
+        '<span class="reason-detail">'+escape(cleaned+tail)+'</span></p>'+categoryChecks+(durationDetails(item,row.evidence) || quoteHtml)+
       '</div></li>';
   }).join("");
   const summaryChips=[
