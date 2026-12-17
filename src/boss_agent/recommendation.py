@@ -509,16 +509,10 @@ def decide_verdict(mode: str, core_pass: int, core_unknown: int, core_total: int
             return "PASS" if bonus_pass >= min_bonus else ("UNKNOWN" if bonus_unknown else "FAIL")
         if core_pass == core_total:
             return "PASS"
-        # 核心未全满但满足底线（至少中 1 条且 ≥50%）时，允许充足加分项按 2:1 折抵且加分命中率 ≥60% 弥补
-        core_miss = core_total - core_pass
-        core_floor_met = core_pass >= 1 and core_pass * 2 >= core_total
-        if core_floor_met and bonus_total > 0:
-            if bonus_pass >= core_miss * 2 and bonus_pass * 100 >= bonus_total * 60:
-                return "PASS"
-            max_bonus = bonus_pass + bonus_unknown
-            if bonus_unknown and max_bonus >= core_miss * 2 and max_bonus * 100 >= bonus_total * 60:
-                return "UNKNOWN"
-        return "UNKNOWN" if core_unknown else "FAIL"
+        # 存在明确不符合的核心项直接淘汰，仅其余核心已满足且有待核实项时进入待核实
+        if core_pass + core_unknown == core_total and core_unknown > 0:
+            return "UNKNOWN"
+        return "FAIL"
     if mode == "weighted":
         enough_core = core_total == 0 or core_pass * 100 >= min_core * core_total
         enough_bonus = bonus_pass >= min_bonus
@@ -630,19 +624,10 @@ def rank_recruitment_preview(
         match_percent = matrix_result["match_percent"] if matrix_result is not None else (
             round(100 * matched / total) if total else 100
         )
-        # 允许部分核心未满的模式仅校验已命中核心项（strict_core 靠加分弥补时同步校验已命中加分项）具备原文证据
+        # 允许部分核心未满的模式仅校验已命中核心项具备原文证据
         if mode in ("matrix", "weighted"):
             positive_core = [item for item in findings if item.status in ("PASS", "PARTIAL")]
             supported = bool(positive_core) and all(_finding_has_source_support(item, sources) for item in positive_core)
-        elif mode == "strict_core" and core_pass < core_total:
-            positive_core = [item for item in findings if item.status in ("PASS", "PARTIAL")]
-            positive_bonus = [item for item in preferences if item.status == "PASS"]
-            supported = (
-                bool(positive_core)
-                and bool(positive_bonus)
-                and all(_finding_has_source_support(item, sources) for item in positive_core)
-                and all(_finding_has_source_support(item, sources) for item in positive_bonus)
-            )
         else:
             supported = bool(findings) and all(_finding_has_source_support(item, sources) for item in findings)
         unsupported_pass = verdict == "PASS" and bool(findings) and not supported

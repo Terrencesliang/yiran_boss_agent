@@ -490,7 +490,7 @@ function requirementsEditor(mode) {
 function policyLabel(policy) {
   const mode=policy?.decision_mode || "strict_core";
   if(mode==="matrix")return "智能矩阵权重（核心最低 "+(policy.min_core_percent ?? 70)+"%，加分补足 "+(policy.min_bonus_percent ?? 40)+"%）";
-  if(mode==="strict_core")return "核心全满直接符合；加分项充足可适当弥补核心项";
+  if(mode==="strict_core")return "核心要求全部满足即符合（不以加分项弥补）";
   if(mode==="weighted")return "核心满足 "+(policy.min_core_percent ?? 60)+"%、加分项 "+(policy.min_bonus_count ?? 1)+" 项即可";
   return "所有条件都满足才判为符合";
 }
@@ -498,7 +498,7 @@ function policyLabel(policy) {
 const decisionModeLabels={strict_core:"核心要求全部满足",strict_all:"所有条件都满足（最严）",
   weighted:"核心差一点，加分项补足",matrix:"智能矩阵权重"};
 const decisionModeDesc={
-  strict_core:"核心全满即通过，加分项充足可适当弥补核心",
+  strict_core:"核心要求全部满足即通过，加分项仅用于排序",
   matrix:"自定义权重与达标阈值",
   weighted:"核心达标后用加分项补足",
   strict_all:"核心与加分项全部满足才通过",
@@ -510,7 +510,7 @@ function decisionModeOptions(mode) {
 }
 function policyHint(mode) {
   if(mode==="matrix")return "核心全满足直接符合；核心达标但未全满时，加分项达标也可符合；勾选“必须满足”的项若不符则直接淘汰。";
-  if(mode==="strict_core")return "核心要求全部满足直接通过（不管加分项）；若核心部分未满但加分项满足足够多，也可适当弥补通过。";
+  if(mode==="strict_core")return "所有核心要求必须全部满足才能通过；加分项仅作参考与排序，不能弥补未满足的核心要求。";
   if(mode==="weighted")return "核心要求可以差一点，用加分项补：达到下面的门槛就通过。";
   return "核心和加分项都要满足，最严格。";
 }

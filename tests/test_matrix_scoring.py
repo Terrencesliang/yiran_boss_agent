@@ -529,7 +529,7 @@ class TestMatrixScoring(unittest.TestCase):
         self.assertFalse(weighted.hard_filters[2].must_pass)
         self.assertEqual(weighted.hard_filters[2].weight, 4)
 
-    def test_strict_core_passes_full_core_and_allows_strong_bonus_compensation(self) -> None:
+    def test_strict_core_requires_all_core_without_bonus_compensation(self) -> None:
         from pathlib import Path
         from boss_agent.recommend_contact import run_recruitment_contacts
 
@@ -557,45 +557,50 @@ class TestMatrixScoring(unittest.TestCase):
                 "sources": {"ocr_text": "学历：本科\n工作经历：负责电商AI自动化流程搭建"},
             },
             {
-                "candidate_id": "c_bonus_compensates",
+                "candidate_id": "c_high_bonus_missing_core",
                 "capture_status": "complete",
                 "sources": {
-                    "ocr_text": "学历：大专\n工作经历：负责电商AI自动化、天猫店铺运营、直播间操盘以及Prompt工作流沉淀"
+                    "ocr_text": "学历：大专\n工作经历：负责电商AI自动化、天猫店铺运营、直播间操盘以及Prompt工作流沉淀和跨团队协作"
                 },
             },
             {
-                "candidate_id": "c_bonus_not_enough",
+                "candidate_id": "c_core_fail_and_unknown",
                 "capture_status": "complete",
-                "sources": {"ocr_text": "学历：大专\n工作经历：负责电商AI自动化、天猫店铺运营与直播间操盘"},
-            },
-            {
-                "candidate_id": "c_zero_core_all_bonus",
-                "capture_status": "complete",
-                "sources": {"ocr_text": "学历：大专\n工作经历：负责天猫运营、直播间操盘、Prompt沉淀和跨团队协作"},
+                "sources": {
+                    "ocr_text": "学历：大专\n工作经历：负责天猫店铺运营、直播间操盘、Prompt沉淀和跨团队协作"
+                },
             },
         ]
         preview = rank_recruitment_preview(task, candidates)
         self.assertEqual(
             {row["candidate_id"] for row in preview["ranked_candidates"]},
-            {"c_full_core_zero_bonus", "c_bonus_compensates"},
+            {"c_full_core_zero_bonus"},
         )
         self.assertEqual(
             {row["candidate_id"] for row in preview["rejected_candidates"]},
-            {"c_bonus_not_enough", "c_zero_core_all_bonus"},
+            {"c_high_bonus_missing_core", "c_core_fail_and_unknown"},
         )
         self.assertEqual(
             set(preview["contact_preview"]),
-            {"c_full_core_zero_bonus", "c_bonus_compensates"},
+            {"c_full_core_zero_bonus"},
         )
-        # 验证加分项弥补通过的候选人也可通过打招呼白名单校验
+        # 验证核心全满候选人可通过白名单校验，而加分再多但核心未满的候选人会被拒绝
         dry = run_recruitment_contacts(
             client=None,
             report=preview,
-            candidate_ids=["c_full_core_zero_bonus", "c_bonus_compensates"],
+            candidate_ids=["c_full_core_zero_bonus"],
             send=False,
             state_path=Path("/tmp/test_strict_core_contacts_state.json"),
         )
-        self.assertEqual(dry["candidate_ids"], ["c_full_core_zero_bonus", "c_bonus_compensates"])
+        self.assertEqual(dry["candidate_ids"], ["c_full_core_zero_bonus"])
+        with self.assertRaisesRegex(ValueError, "shortlist_not_qualified_in_preview"):
+            run_recruitment_contacts(
+                client=None,
+                report=preview,
+                candidate_ids=["c_high_bonus_missing_core"],
+                send=False,
+                state_path=Path("/tmp/test_strict_core_contacts_state.json"),
+            )
 
 
 if __name__ == "__main__":
