@@ -514,6 +514,25 @@ def test_action_process_unread_switches_filter_and_processes_conversations() -> 
     assert payload["processed"][0]["send"]["sent"] is True
 
 
+def test_send_unread_message_stops_before_inbox_when_filters_fail() -> None:
+    from unittest.mock import Mock
+    from boss_agent.cli import _send_unread_message
+
+    for job_ok, reason in [(False, "job_filter_not_switched"), (True, "unread_filter_not_switched")]:
+        for dry_run in (False, True):
+            client = Mock()
+            client.switch_job_filter.return_value = {"switched": job_ok}
+            client.switch_message_filter.return_value = {"switched": False}
+            result = _send_unread_message(client, "/web/chat/index", "目标岗位", "消息", 5, 1, 0, dry_run)
+            assert result["reason"] == reason and result["sentCount"] == 0
+            assert result["snapshotCount"] == 0 and result["results"] == []
+            assert client.switch_message_filter.call_count == int(job_ok)
+            client.capture_unread_inbox_scrolled.assert_not_called()
+            client.open_conversation.assert_not_called()
+            client.fill_chat_input.assert_not_called()
+            client.send_current_message.assert_not_called()
+
+
 def test_action_send_unread_message_switches_job_and_sends_custom_message() -> None:
     result = run_cli(
         "action",

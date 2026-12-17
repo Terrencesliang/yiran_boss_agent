@@ -2101,12 +2101,6 @@ def _request_resume_new_greetings(
     _sleep_operation_delay(operation_delay_seconds)
 
     switch_job = client.switch_job_filter(job_text=job_text, url_contains=url_contains)
-    if use_custom_reply:
-        for _ in range(3):
-            if switch_job.get("switched"):
-                break
-            time.sleep(1)
-            switch_job = client.switch_job_filter(job_text=job_text, url_contains=url_contains)
     if not switch_job.get("switched"):
         return _request_resume_new_greetings_stopped(
             job_text, message, criteria, dry_run, inbox_scrolls, wait_after_unread, operation_delay_seconds,
@@ -2115,7 +2109,7 @@ def _request_resume_new_greetings(
     _sleep_operation_delay(operation_delay_seconds)
 
     switch_unread = client.switch_message_filter(label="\u672a\u8bfb", url_contains=url_contains)
-    if use_custom_reply and not switch_unread.get("switched"):
+    if not switch_unread.get("switched"):
         return _request_resume_new_greetings_stopped(
             job_text, message, criteria, dry_run, inbox_scrolls, wait_after_unread, operation_delay_seconds,
             switch_status, switch_job, switch_unread, None, "unread_filter_not_switched",
@@ -2839,7 +2833,7 @@ def _reply_unread_with_knowledge(
     _sleep_operation_delay(operation_delay_seconds)
 
     switch_unread = client.switch_message_filter(label="\u672a\u8bfb", url_contains=url_contains)
-    if strict and not switch_unread.get("switched"):
+    if not switch_unread.get("switched"):
         return _reply_unread_with_knowledge_payload(
             job_text, knowledge_file, knowledge_dir, dry_run, inbox_scrolls, operation_delay_seconds,
             switch_job, switch_unread, None, [], [], reason="unread_filter_not_switched",
@@ -3344,7 +3338,17 @@ def _send_unread_message(
     dry_run: bool,
 ) -> dict[str, Any]:
     switch_job = client.switch_job_filter(job_text=job_text, url_contains=url_contains)
-    switch_unread = client.switch_message_filter(label="\u672a\u8bfb", url_contains=url_contains)
+    # 岗位或未读筛选未确认时，禁止读取上一批会话及发送消息。
+    switch_unread = None
+    if switch_job.get("switched"):
+        switch_unread = client.switch_message_filter(label="未读", url_contains=url_contains)
+    if not switch_unread or not switch_unread.get("switched"):
+        return {
+            "jobText": job_text, "message": message, "dryRun": dry_run, "inboxScrolls": inbox_scrolls,
+            "switchJobFilter": switch_job, "switchUnreadFilter": switch_unread, "switchOpenFilter": None,
+            "inbox": None, "snapshotCount": 0, "sentCount": 0, "failedCount": 0, "results": [],
+            "reason": "unread_filter_not_switched" if switch_job.get("switched") else "job_filter_not_switched",
+        }
     inbox = client.capture_unread_inbox_scrolled(
         url_contains=url_contains,
         max_items=max_count,

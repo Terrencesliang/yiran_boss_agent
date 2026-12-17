@@ -1,0 +1,126 @@
+"""使用临时 Chromium 和离线页面验证真实鼠标点击，不连接工作台的调试端口。"""
+
+from contextlib import closing
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+
+import pytest
+
+from boss_agent.chrome_debug import ChromeDebugClient
+
+
+@pytest.fixture(scope="module")
+def browser(tmp_path_factory):
+    candidates = [
+        os.environ.get("PHASE6_CHROMIUM"), shutil.which("google-chrome"), shutil.which("chromium"),
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    ]
+    binary = next((path for path in candidates if path and Path(path).is_file()), None)
+    if not binary:
+        pytest.skip("需设置 PHASE6_CHROMIUM 或安装 Chrome")
+    profile = tmp_path_factory.mktemp("chat-filter")
+    fixture = profile / "chat-fixture.html"
+    fixture.write_text("<!doctype html><body></body>", encoding="utf-8")
+    process = subprocess.Popen([
+        binary, "--headless=new", "--no-first-run", "--disable-background-networking", "--disable-sync",
+        "--disable-extensions", "--disable-default-apps", "--no-default-browser-check",
+        "--remote-debugging-port=0", f"--user-data-dir={profile}", "--window-size=800,520", fixture.as_uri(),
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        active = profile / "DevToolsActivePort"
+        deadline = time.monotonic() + 15
+        while not active.exists() or not active.read_text().strip():
+            assert time.monotonic() < deadline and process.poll() is None, "Chrome 启动失败"
+            time.sleep(0.1)
+        client = ChromeDebugClient("http://127.0.0.1:" + active.read_text().splitlines()[0])
+        while True:
+            page = next((p for p in client.list_pages() if p["url"] == fixture.as_uri()), None)
+            if page:
+                state = client._evaluate_json(page["webSocketDebuggerUrl"], "({ready:document.readyState})")
+                if state["ready"] == "complete":
+                    break
+            assert time.monotonic() < deadline, "离线页面加载失败"
+            time.sleep(0.1)
+        yield client, page["webSocketDebuggerUrl"]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def render_menu(client, ws, count=20, setup=""):
+    client._evaluate_json(ws, """(() => {
+      document.body.innerHTML = `
+        <style>
+          * { margin:0; padding:0 }
+          .ui-dropmenu-list { height:120px; width:240px; overflow:auto; scroll-behavior:smooth }
+          li,button { width:220px; line-height:40px; display:block }
+        </style>
+        <div class="job-select"><div class="ui-dropmenu">
+          <button class="ui-dropmenu-label">全部职位</button>
+          <ul class="ui-dropmenu-list" hidden></ul>
+        </div></div>
+        <div class="ui-dropmenu-visible"><ul class="ui-dropmenu-list"><li>岗位 2</li></ul></div>`;
+      const menu = document.querySelector('.job-select ul');
+      const button = document.querySelector('button');
+      menu.innerHTML = Array.from({length:COUNT}, (_, i) => '<li><span>岗位 '+(i+1)+'</span></li>').join('');
+      button.onclick = () => { menu.hidden = !menu.hidden; };
+      document.body.dataset.clicks = '0';
+      menu.onclick = event => {
+        document.body.dataset.clicks++;
+        button.textContent = event.target.closest('li').innerText;
+        menu.hidden = true;
+      };
+      SETUP
+      return {};
+    })()""".replace("COUNT", str(count)).replace("SETUP", setup))
+
+
+@pytest.mark.parametrize("count,index", [(5, 1), (20, 6), (50, 50)])
+def test_scroll_and_verify_job_filter(browser, count, index):
+    client, ws = browser
+    render_menu(client, ws, count)
+    options = client.capture_job_filter_options("chat-fixture.html")
+    assert len(options["options"]) == count
+    target = f"岗位 {index}"
+    result = client.switch_job_filter(target, "chat-fixture.html")
+    assert result["switched"] and result["selected"] == target
+    assert client._evaluate_json(ws, "({clicks:document.body.dataset.clicks})")["clicks"] == "1"
+
+
+def test_job_filter_small_viewport_high_dpi(browser):
+    client, ws = browser
+    with closing(client._connect_cdp(ws)) as connection:
+        client._send_cdp_command(connection, "Emulation.setDeviceMetricsOverride", {
+            "width": 360, "height": 260, "deviceScaleFactor": 2, "mobile": False,
+        })
+        try:
+            render_menu(client, ws, count=50)
+            assert client._evaluate_json(ws, "({height:innerHeight,dpr:devicePixelRatio})") == {"height": 260, "dpr": 2}
+            result = client.switch_job_filter("岗位 25", "chat-fixture.html")
+            assert result["switched"] and result["selected"] == "岗位 25"
+        finally:
+            client._send_cdp_command(connection, "Emulation.clearDeviceMetricsOverride", {})
+
+
+@pytest.mark.parametrize("setup,reason", [
+    ("menu.lastChild.innerText = '岗位 2'", "option_ambiguous"),
+    ("button.innerText = menu.lastChild.innerText = '岗位 2'", "option_ambiguous"),
+    ("menu.style.overflow = 'clip'", "option_not_visible"),
+    ("menu.lastChild.remove()", "option_not_found"),
+    ("""const cover = document.createElement('div');
+        cover.style.cssText = 'position:fixed;top:41px;bottom:0;left:0;right:0;z-index:9';
+        document.body.append(cover);""", "option_obstructed"),
+    ("menu.onclick = () => { document.body.dataset.clicks++; }", "job_switch_unverified"),
+])
+def test_job_filter_stops_on_unsafe_or_unverified_click(browser, setup, reason):
+    client, ws = browser
+    render_menu(client, ws, setup=setup)
+    target = "岗位 2" if reason == "option_ambiguous" else "岗位 20"
+    result = client.switch_job_filter(target, "chat-fixture.html")
+    assert not result["switched"] and result["reason"] == reason
+    clicks = client._evaluate_json(ws, "({clicks:document.body.dataset.clicks})")["clicks"]
+    assert clicks == ("1" if reason == "job_switch_unverified" else "0")

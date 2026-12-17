@@ -1,7 +1,7 @@
 const $ = selector => document.querySelector(selector);
 const content = $("#content");
 const labels = {overview:"工作总览", tasks:"招聘任务", candidates:"已导入的报告", catalog:"专业目录"};
-const statusText = {PASS:"符合", PARTIAL:"部分符合", FAIL:"不符合", UNKNOWN:"不符合", CAPTURE_FAILED:"采集失败"};
+const statusText = {PASS:"符合", PARTIAL:"部分符合", FAIL:"不符合", UNKNOWN:"待核实", CAPTURE_FAILED:"采集失败"};
 const fields = {education_level:"学历", education_mode:"学习形式", graduation_year:"毕业届别",
   graduate_status:"应届身份", major:"专业", major_group:"专业类", hr_experience_months:"人力经历（月）",
   hands_on_tools:"实操工具", product_category:"筛选类目", OR:"满足任一专业条件", AND:"全部满足"};
@@ -26,7 +26,7 @@ async function api(url, options) {
 }
 function activeReport() { return state.reports[state.report]?.data; }
 function candidates() { return activeReport()?.rows || activeReport()?.anonymous_rows || []; }
-function pill(status) {return '<span class="pill '+ escape(status) +'">'+escape(statusText[status] || status || "—")+'</span>';}
+function pill(status) {return '<span class="pill screening-status '+ escape(status) +'">'+escape(statusText[status] || status || "—")+'</span>';}
 function title(name, description) {
   return '<div class="page-title"><h1>'+escape(name)+'</h1><p class="subtitle">'+escape(description)+'</p></div>';
 }
@@ -46,7 +46,7 @@ function overview() {
   const data=activeReport();
   const counts=data?.counts || {};
   const stats=[["已检查",data?.checked ?? data?.checked_records ?? "—",""],["符合",counts.PASS ?? "—","pass"],
-    ["证据不足",counts.UNKNOWN ?? "—","unknown"],["不符合",counts.FAIL ?? "—",""],["采集失败",counts.CAPTURE_FAILED ?? "—",""]];
+    [statusText.UNKNOWN,counts.UNKNOWN ?? "—","unknown"],["不符合",counts.FAIL ?? "—",""],["采集失败",counts.CAPTURE_FAILED ?? "—",""]];
   return '<section class="hero"><div><span class="eyebrow">岗位筛选</span><h1>'+escape(data?.job || "招聘工作台")+
     '</h1><p>'+escape(data ? "筛选记录 · "+(data.as_of || state.reports[state.report].stamp) : "导入一份筛选报告后查看候选人和证据。")+
     '</p></div><button class="button is-primary" data-go="tasks">新建解析</button></section><div class="stats">'+

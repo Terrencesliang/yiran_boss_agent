@@ -304,7 +304,6 @@ function greetingProgress(run) {
     '<progress aria-label="新招呼运行进度" '+(total?'value="'+checked+'" max="'+total+'"':'')+'></progress></div>';
 }
 function newGreetingResults(rows, reasons, dryRun) {
-  const findingStatus={PASS:"符合",PARTIAL:"部分符合",FAIL:"不符合",UNKNOWN:"证据不足"};
   const html=rows.map((row,index)=>{
     const decision=row.decision;
     const total=decision ? decision.core_total+decision.bonus_total : 0;
@@ -322,7 +321,7 @@ function newGreetingResults(rows, reasons, dryRun) {
     const detailId="greeting-evidence-"+index;
     const details=conditions.map(item=>'<article class="greeting-condition"><div class="greeting-condition-head"><strong>'+
       escape(item.requirement)+'</strong><span class="greeting-state" data-tone="'+
-      (item.status==="PASS"?"pass":item.status==="FAIL"?"fail":"notice")+'">'+escape(findingStatus[item.status]||"待核实")+
+      (item.status==="PASS"?"pass":item.status==="FAIL"?"fail":"notice")+'">'+escape(statusText[item.status]||statusText.UNKNOWN)+
       '</span></div><small>'+(item.kind==="core"?"核心要求":"加分项")+'</small>'+
       (item.reason?'<p>'+escape(item.reason)+'</p>':'')+
       (item.evidence||[]).map(quote=>'<blockquote>'+escape(quote)+'</blockquote>').join("")+'</article>').join("");

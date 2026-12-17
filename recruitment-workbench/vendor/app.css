@@ -48,3 +48,5 @@
 #review-body .reason-line.is-partial .reason-icon{color:#346fae}
 #review-body .reason-text .pill.PARTIAL{margin-right:6px;vertical-align:middle}
 #review-body .reason-content{overflow-wrap:anywhere}
+.pill.screening-status.UNKNOWN{background-color:rgb(253 246 228/var(--tw-bg-opacity,1));color:rgb(133 84 5/var(--tw-text-opacity,1));box-shadow:inset 0 0 0 1px rgba(194,129,15,.18)}
+#review-body .candidate-result[data-official-status=UNKNOWN]{border-left-color:#c2810f}

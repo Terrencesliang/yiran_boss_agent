@@ -3574,9 +3574,82 @@ def test_select_page_reports_current_paths_and_auth_redirect(monkeypatch) -> Non
         client._select_page(login_pages, "/web/chat/index")
 
 
+def test_chat_page_ignores_unrelated_login_and_keeps_target(monkeypatch):
+    from unittest.mock import Mock
+    import pytest
+
+    client = ChromeDebugClient("http://127.0.0.1:9445")
+    original = {"id": "a", "type": "page", "url": "https://www.zhipin.com/web/chat/recommend",
+                "webSocketDebuggerUrl": "ws://a"}
+    login = {**original, "id": "b", "url": "https://www.zhipin.com/web/user/login", "webSocketDebuggerUrl": "ws://b"}
+    chat = {**original, "url": "https://www.zhipin.com/web/chat/index"}
+    other = {**login, "url": chat["url"]}
+    snapshots = [[login, original], [login, original], [other, chat]]
+    monkeypatch.setattr(client, "list_pages", Mock(side_effect=snapshots))
+    monkeypatch.setattr(client, "_connect_cdp", Mock())
+    monkeypatch.setattr(client, "_send_cdp_command", Mock())
+    probe = Mock(return_value={"trigger": True})
+    monkeypatch.setattr(client, "_chat_job_filter_state", probe)
+    assert client.ensure_chat_page()
+    probe.assert_called_once_with("ws://a")
+    assert client._select_page([other, chat], "/web/chat/index") == chat
+    with pytest.raises(ValueError, match="登录或安全验证页"):
+        client._select_page([other, {**chat, "url": login["url"]}], "/web/chat/index")
+    with pytest.raises(ValueError, match="已关闭"):
+        client._select_page([other], "/web/chat/index")
 
 
+def test_chat_page_binds_new_tab_from_creation_response(monkeypatch):
+    from io import BytesIO
+    from unittest.mock import Mock
+    import boss_agent.chrome_debug as chrome_debug
+
+    client = ChromeDebugClient("http://127.0.0.1:9445")
+    tab = {"id": "new", "type": "page", "url": "https://www.zhipin.com/web/chat/index",
+           "webSocketDebuggerUrl": "ws://new"}
+    other = {**tab, "id": "old", "webSocketDebuggerUrl": "ws://old"}
+    monkeypatch.setattr(chrome_debug, "urlopen", lambda *a, **kw: BytesIO(b'{"id":"new"}'))
+    monkeypatch.setattr(client, "_connect_cdp", Mock())
+    monkeypatch.setattr(client, "_send_cdp_command", Mock())
+    monkeypatch.setattr(client, "list_pages", Mock(side_effect=[[], [other, tab]]))
+    probe = Mock(return_value={"selected": "全部职位"})
+    monkeypatch.setattr(client, "_chat_job_filter_state", probe)
+    assert client.ensure_chat_page()
+    probe.assert_called_once_with("ws://new")
 
 
+def test_chat_workflows_stop_on_unread_filter_failure():
+    from unittest.mock import Mock
+
+    client = Mock()
+    client.switch_conversation_status_tab.return_value = {"switched": True}
+    client.switch_job_filter.return_value = {"switched": True, "selected": "岗位"}
+    client.switch_message_filter.return_value = {"switched": False}
+    greeting = _request_resume_new_greetings(client, "/web/chat/index", "岗位", "消息", 1, 0, 0, 0, False)
+    reply = _reply_unread_with_knowledge(client, "/web/chat/index", "岗位", 1, 0, 0, True)
+    assert greeting["reason"] == reply["reason"] == "unread_filter_not_switched"
+    client.capture_unread_inbox_scrolled.assert_not_called()
 
 
+def test_workbench_reports_job_filter_failure_without_retry(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import pytest
+
+    monkeypatch.syspath_prepend(str(FIXTURES.parents[1] / "recruitment-workbench"))
+    from integration import Workbench
+
+    desk = Workbench(tmp_path, FIXTURES.parents[1], "http://example.invalid")
+    client = Mock()
+    client.switch_conversation_status_tab.return_value = {"switched": True}
+    client.switch_job_filter.return_value = {"switched": False, "reason": "option_ambiguous"}
+    monkeypatch.setattr(desk, "client", lambda: client)
+    monkeypatch.setattr(desk, "prepare_chat_page", lambda _: None)
+    monkeypatch.setattr("boss_agent.cli._sleep_operation_delay", lambda _: None)
+    try:
+        with pytest.raises(ValueError, match="同名岗位"):
+            desk.operation("test", "new-greeting-preview",
+                           {"job": "岗位", "message": "消息", "count": 1, "criteria": ""})
+        client.switch_job_filter.assert_called_once()
+        client.capture_unread_inbox_scrolled.assert_not_called()
+    finally:
+        desk.executor.shutdown()

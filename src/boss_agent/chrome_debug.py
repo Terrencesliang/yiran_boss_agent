@@ -132,6 +132,7 @@ class ChromeDebugClient:
         self.mock_dir = mock_dir
         self._message_id = 0
         self._mock_current_candidate_id = ""
+        self._chat_page_id: str | None = None
         self._recommend_page_id: str | None = None
         self._mock_recommend_viewport = 0
         self._recommend_binding_token: str | None = None
@@ -178,6 +179,15 @@ class ChromeDebugClient:
         lowered = path.lower()
         return lowered.startswith("/web/user") or "/login" in lowered or "/verify" in lowered
 
+    def _chat_pages(self, pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        # 同一任务始终操作同一个标签页，关闭后不能接管其他会话。
+        if self._chat_page_id is None:
+            return [page for page in pages if self._is_zhipin_page(page)]
+        for page in pages:
+            if (page.get("id") or page.get("webSocketDebuggerUrl")) == self._chat_page_id:
+                return [page]
+        return []
+
     def ensure_chat_page(self, timeout: float = 15) -> bool:
         if self.mock_dir is not None:
             return True
@@ -186,54 +196,45 @@ class ChromeDebugClient:
             raise ValueError("自动打开沟通页需要本机 Chrome 调试连接")
         path = "/web/chat/index"
         target = "https://www.zhipin.com" + path
-
-        def chat_tabs(current_pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            return [
-                page for page in current_pages
-                if self._is_zhipin_page(page)
-                and urlsplit(page.get("url", "")).path.rstrip("/") == path
-            ]
-
-        pages = self.list_pages()
-        tabs = chat_tabs(pages)
-        if tabs:
-            # 已有沟通页先切到前台，避免后台标签页被 Chrome 节流导致筛选器不可见
-            ws_url = tabs[0].get("webSocketDebuggerUrl")
-            if ws_url:
-                with closing(self._connect_cdp(ws_url, timeout=5)) as connection:
-                    self._send_cdp_command(connection, "Page.bringToFront", {})
-        else:
-            # 与推荐页保持一致：优先复用已有 zhipin 标签页原地跳转，无标签时再新开
-            existing = [
-                page for page in pages
-                if self._is_zhipin_page(page) and page.get("webSocketDebuggerUrl")
-            ]
-            if existing:
-                with closing(self._connect_cdp(existing[0]["webSocketDebuggerUrl"], timeout=10)) as connection:
-                    self._send_cdp_command(connection, "Page.bringToFront", {})
+        pages = [page for page in self._chat_pages(self.list_pages()) if page.get("webSocketDebuggerUrl")]
+        if self._chat_page_id and not pages:
+            raise ValueError("当前任务使用的 BOSS 沟通标签页已关闭或不可用")
+        chat = next((page for page in pages if self._is_zhipin_page(page)
+                     and urlsplit(page["url"]).path.rstrip("/") == path), None)
+        # 避免误用其他标签页上的登录或验证页面。
+        existing = chat or next((page for page in pages if self._is_zhipin_page(page)
+                                 and not self._is_zhipin_auth_or_verify_path(urlsplit(page["url"]).path)), None)
+        if existing:
+            with closing(self._connect_cdp(existing["webSocketDebuggerUrl"], timeout=10)) as connection:
+                self._send_cdp_command(connection, "Page.bringToFront", {})
+                if chat is None:
                     self._send_cdp_command(connection, "Page.navigate", {"url": target})
-            else:
-                with urlopen(Request(f"{self.endpoint}/json/new?{quote(target, safe=':/')}", method="PUT"), timeout=5):
-                    pass
+        elif self._chat_page_id:
+            raise ValueError("BOSS 沟通页已离开工作页面，请检查登录或安全验证页")
+        else:
+            request = Request(f"{self.endpoint}/json/new?{quote(target, safe=':/')}", method="PUT")
+            with urlopen(request, timeout=5) as response:
+                existing = json.load(response)
+        self._chat_page_id = existing.get("id") or existing.get("webSocketDebuggerUrl")
+        if not self._chat_page_id:
+            raise ValueError("无法确认新建的 BOSS 沟通标签页")
 
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            pages = self.list_pages()
-            tabs = chat_tabs(pages)
-            if tabs:
-                page = tabs[0]
-                if page.get("webSocketDebuggerUrl"):
-                    websocket = page["webSocketDebuggerUrl"]
-                    state = self._chat_job_filter_state(websocket)
+            tabs = self._chat_pages(self.list_pages())
+            if not tabs:
+                raise ValueError("当前任务使用的 BOSS 沟通标签页已关闭")
+            page = tabs[0]
+            if self._is_zhipin_page(page):
+                current_path = urlsplit(page["url"]).path.rstrip("/")
+                if self._is_zhipin_auth_or_verify_path(current_path):
+                    raise ValueError("BOSS 沟通页已跳转至登录或安全验证页，请在浏览器完成登录或验证后重试")
+                if current_path == path and page.get("webSocketDebuggerUrl"):
+                    state = self._chat_job_filter_state(page["webSocketDebuggerUrl"])
                     if state.get("trigger") or state.get("selected"):
-                        with closing(self._connect_cdp(websocket, timeout=5)) as connection:
+                        with closing(self._connect_cdp(page["webSocketDebuggerUrl"])) as connection:
                             self._send_cdp_command(connection, "Page.bringToFront", {})
                         return True
-            else:
-                # 若已被 BOSS 重定向到登录或安全验证页，立即中止等待并给出明确提示
-                boss_paths = self._zhipin_page_paths(pages)
-                if any(self._is_zhipin_auth_or_verify_path(item) for item in boss_paths):
-                    raise ValueError("BOSS 沟通页已跳转至登录或安全验证页，请在浏览器完成登录或验证后重试")
             time.sleep(0.3)
         return False
 
@@ -1181,18 +1182,40 @@ class ChromeDebugClient:
         if not websocket_url:
             raise ValueError("Selected page does not have webSocketDebuggerUrl")
 
-        state = self._chat_job_filter_state(websocket_url)
-        if not state.get("opened") and state.get("trigger"):
-            trigger = state["trigger"]
-            self._dispatch_mouse_click(websocket_url, trigger["x"], trigger["y"])
-            time.sleep(0.3)
-            state = self._chat_job_filter_state(websocket_url)
-
+        state = self._open_chat_job_menu(websocket_url)
         return {
             "selected": state.get("selected", ""),
             "opened": state.get("opened", False),
-            "options": [option.get("text", "") for option in state.get("options", []) if option.get("text")],
+            "options": [option["text"] for option in state["options"]],
         }
+
+    def _check_chat_tab(self, websocket_url: str) -> None:
+        # 等待期间标签页可能被关闭或重定向，不能继续点击失效的页面。
+        pages = self.list_pages()
+        if self._chat_page_id:
+            pages = [self._select_page(pages, "/web/chat/index")]
+        if not any(page.get("webSocketDebuggerUrl") == websocket_url for page in pages):
+            raise ValueError("当前任务使用的 BOSS 沟通标签页已关闭或不可用")
+
+    def _open_chat_job_menu(self, websocket_url: str, target: str = "") -> dict[str, Any]:
+        # 只点击一次触发器，等待异步选项加载，避免反复点击将下拉框关闭。
+        clicked = False
+        deadline = time.monotonic() + 3
+        while True:
+            state = self._chat_job_filter_state(websocket_url)
+            if state["opened"]:
+                if any(not target or option["text"] == target for option in state["options"]):
+                    return state
+            elif target == "全部职位" and state["selected"] == target:
+                return state
+            elif not clicked and state.get("trigger"):
+                trigger = state["trigger"]
+                self._dispatch_mouse_click(websocket_url, trigger["x"], trigger["y"])
+                clicked = True
+            if time.monotonic() >= deadline:
+                return state
+            time.sleep(0.15)
+            self._check_chat_tab(websocket_url)
 
     def switch_job_filter(self, job_text: str, url_contains: str | None = None) -> dict[str, Any]:
         if self.mock_dir is not None:
@@ -1203,60 +1226,56 @@ class ChromeDebugClient:
                 "options": ["全部职位", "文员 _ 珠海 5-6K"],
             }
 
-        pages = self.list_pages()
-        page = self._select_page(pages, url_contains=url_contains)
+        page = self._select_page(self.list_pages(), url_contains=url_contains)
         websocket_url = page.get("webSocketDebuggerUrl")
         if not websocket_url:
             raise ValueError("Selected page does not have webSocketDebuggerUrl")
 
         target = " ".join(job_text.split())
-        state = self._chat_job_filter_state(websocket_url)
-        if state.get("selected") == target:
-            return {
-                "switched": True,
-                "jobText": job_text,
-                "selected": state.get("selected", ""),
-                "alreadySelected": True,
-                "options": [option.get("text", "") for option in state.get("options", []) if option.get("text")],
-            }
+        if not target:
+            return {"switched": False, "jobText": job_text, "reason": "option_not_found"}
+        state = self._open_chat_job_menu(websocket_url, target)
+        options = [item["text"] for item in state["options"]]
+        result = {"switched": False, "jobText": job_text, "selected": state["selected"],
+                  "opened": state["opened"], "options": options}
+        if options.count(target) > 1:
+            return {**result, "reason": "option_ambiguous"}
+        if target == "全部职位" and state["selected"] == target and not state["opened"]:
+            return {**result, "switched": True, "alreadySelected": True}
+        if not state["opened"]:
+            return {**result, "reason": "trigger_not_found"}
+        if target not in options:
+            return {**result, "reason": "option_not_found"}
+        if state["selected"] == target:
+            result["alreadySelected"] = True
 
-        if not state.get("opened"):
-            trigger = state.get("trigger")
-            if not trigger:
-                return {
-                    "switched": False,
-                    "jobText": job_text,
-                    "selected": state.get("selected", ""),
-                    "reason": "trigger_not_found",
-                    "options": [option.get("text", "") for option in state.get("options", []) if option.get("text")],
-                }
-            self._dispatch_mouse_click(websocket_url, trigger["x"], trigger["y"])
-            time.sleep(0.5)
-            state = self._chat_job_filter_state(websocket_url)
+        # 滚动后重新查找同一岗位并核对命中元素，绝不回退到旧坐标。
+        for _ in range(3):
+            position = self._chat_job_filter_state(websocket_url, target, reveal=True)
+            if position.get("reason") == "option_ambiguous":
+                return {**result, "reason": "option_ambiguous"}
+            time.sleep(0.1)
+            self._check_chat_tab(websocket_url)
+            hit = self._chat_job_filter_state(websocket_url, target)
+            if hit.get("reason") == "option_ambiguous":
+                return {**result, "reason": "option_ambiguous"}
+            if hit.get("ok") and position.get("x") == hit["x"] and position.get("y") == hit["y"]:
+                break
+        else:
+            return {**result, "reason": hit.get("reason", "option_not_visible")}
 
-        options = state.get("options", [])
-        option = next((item for item in options if item.get("text") == target), None)
-        if not option:
-            return {
-                "switched": False,
-                "jobText": job_text,
-                "selected": state.get("selected", ""),
-                "opened": state.get("opened", False),
-                "reason": "option_not_found",
-                "options": [item.get("text", "") for item in options if item.get("text")],
-            }
-
-        self._dispatch_mouse_click(websocket_url, option["x"], option["y"])
-        time.sleep(0.8)
-        verified = self._chat_job_filter_state(websocket_url)
-        return {
-            "switched": verified.get("selected") == target,
-            "jobText": job_text,
-            "selected": verified.get("selected", ""),
-            "opened": verified.get("opened", False),
-            "options": [item.get("text", "") for item in verified.get("options", []) if item.get("text")]
-            or [item.get("text", "") for item in options if item.get("text")],
-        }
+        self._dispatch_mouse_click(websocket_url, hit["x"], hit["y"])
+        result["clickPoint"] = {"x": hit["x"], "y": hit["y"]}
+        deadline = time.monotonic() + 2
+        while True:
+            verified = self._chat_job_filter_state(websocket_url)
+            result.update(selected=verified["selected"], opened=verified["opened"])
+            if verified["selected"] == target and not verified["opened"]:
+                return {**result, "switched": True}
+            if time.monotonic() >= deadline:
+                return {**result, "reason": "job_switch_unverified"}
+            time.sleep(0.1)
+            self._check_chat_tab(websocket_url)
 
     def traverse_job_search(
         self,
@@ -4014,72 +4033,62 @@ class ChromeDebugClient:
 """.strip()
         return self._evaluate_json(websocket_url, expression)
 
-    def _chat_job_filter_state(self, websocket_url: str) -> dict[str, Any]:
+    def _chat_job_filter_state(self, websocket_url: str, target: str = "", *, reveal: bool = False) -> dict[str, Any]:
+        """在同一个岗位菜单中采集选项、滚动以及复核点击位置。"""
         expression = r"""
-(() => {
-  const norm = (value) => String(value || '').replace(/\s+/g, ' ').trim();
-  const viewport = { w: innerWidth, h: innerHeight };
-
-  function isVisible(el) {
-    if (!el) return false;
-    const rect = el.getBoundingClientRect();
+(({target, reveal}) => {
+  const norm = value => String(value || '').replace(/\s+/g, ' ').trim();
+  const visible = el => {
+    const r = el.getBoundingClientRect();
     const style = getComputedStyle(el);
-    return rect.width > 0
-      && rect.height > 0
-      && rect.bottom >= 0
-      && rect.right >= 0
-      && rect.top <= viewport.h
-      && rect.left <= viewport.w
-      && style.display !== 'none'
-      && style.visibility !== 'hidden'
-      && Number(style.opacity || 1) > 0.05;
+    return r.width > 0 && r.height > 0 && style.visibility === 'visible'
+      && Number(style.opacity) > 0.05 && !el.closest('[hidden],[aria-hidden="true"]')
+      && (!el.checkVisibility || el.checkVisibility({checkOpacity:true}));
+  };
+  const center = el => {
+    const r = el.getBoundingClientRect();
+    return {x:r.left + r.width/2, y:r.top + r.height/2};
+  };
+  const label = Array.from(document.querySelectorAll('.dropmenu-label.chat-select-job')).find(visible);
+  const trigger = label?.closest('.ui-dropmenu-label') || Array.from(document.querySelectorAll(
+    '.job-select .ui-dropmenu-label, .chat-job .ui-dropmenu-label'
+  )).find(visible);
+  const selected = norm((trigger?.querySelector('.dropmenu-label.chat-select-job') || trigger)?.innerText);
+  const root = trigger?.closest('.job-select, .chat-job') || trigger?.closest('.ui-dropmenu');
+  let lists = Array.from(root?.querySelectorAll('.ui-dropmenu-list') || []).filter(visible);
+  // 浮层可能挂在 body 下，仅在能明确归属时使用。
+  if (!lists.length && trigger && (trigger.closest('.ui-dropmenu-visible') ||
+      trigger.getAttribute('aria-expanded') === 'true')) {
+    lists = Array.from(document.querySelectorAll('.ui-dropmenu-visible .ui-dropmenu-list')).filter(visible);
   }
-
-  function center(rect) {
-    return {
-      x: rect.left + rect.width / 2,
-      y: rect.top + rect.height / 2,
-      left: rect.left,
-      top: rect.top,
-      width: rect.width,
-      height: rect.height
-    };
+  const menu = lists.length === 1 ? lists[0] : null;
+  const nodes = Array.from(menu?.querySelectorAll('li') || []).filter(visible);
+  const text = el => norm(el.innerText || el.textContent);
+  if (!target) {
+    const point = trigger && center(trigger);
+    return {selected, opened:Boolean(menu),
+      trigger:point && trigger.contains(document.elementFromPoint(point.x, point.y)) ? point : null,
+      options:nodes.map(el => ({text:text(el)})).filter(option => option.text)};
   }
-
-  const trigger = document.querySelector('.job-select .ui-dropmenu-label')
-    || document.querySelector('.chat-job .ui-dropmenu-label')
-    || document.querySelector('.dropmenu-label.chat-select-job')?.closest('.ui-dropmenu-label')
-    || null;
-  const selected = norm(
-    document.querySelector('.dropmenu-label.chat-select-job')?.innerText
-    || trigger?.innerText
-    || ''
-  );
-  const openedRoot = Array.from(document.querySelectorAll('.job-select .ui-dropmenu, .chat-job .ui-dropmenu, .ui-dropmenu-visible'))
-    .find((el) => isVisible(el) && el.classList.contains('ui-dropmenu-visible'));
-  const optionNodes = Array.from(document.querySelectorAll(
-    '.job-select .ui-dropmenu-list li, .chat-job .ui-dropmenu-list li, .ui-dropmenu-visible .ui-dropmenu-list li'
-  ));
-  const seen = new Set();
-  const options = [];
-  for (const el of optionNodes) {
-    if (!isVisible(el)) continue;
-    const text = norm(el.innerText || el.textContent || '');
-    if (!text || seen.has(text)) continue;
-    seen.add(text);
-    const rect = el.getBoundingClientRect();
-    options.push({ text, ...center(rect) });
+  const matches = nodes.filter(el => text(el) === target);
+  if (matches.length !== 1) return {reason: matches.length ? 'option_ambiguous' : 'option_not_found'};
+  const el = matches[0];
+  if (reveal) {
+    el.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'});
+    return center(el);
   }
-
-  return JSON.stringify({
-    selected,
-    opened: Boolean(openedRoot),
-    trigger: trigger && isVisible(trigger) ? center(trigger.getBoundingClientRect()) : null,
-    options
-  });
-})()
+  const {x,y} = center(el);
+  const bounds = menu.getBoundingClientRect();
+  if (x < 0 || x >= innerWidth || y < 0 || y >= innerHeight ||
+      x < bounds.left || x >= bounds.right || y < bounds.top || y >= bounds.bottom)
+    return {reason:'option_not_visible'};
+  if (el.matches('[aria-disabled="true"],[disabled],.disabled') || !el.contains(document.elementFromPoint(x,y)))
+    return {reason:'option_obstructed'};
+  return {ok:true, x, y};
+})
 """.strip()
-        return self._evaluate_json(websocket_url, expression)
+        params = json.dumps({"target": target, "reveal": reveal}, ensure_ascii=False)
+        return self._evaluate_json(websocket_url, f"{expression}({params})")
 
     def _recommend_job_filter_state(self, websocket_url: str) -> dict[str, Any]:
         expression = r"""
@@ -5923,33 +5932,22 @@ class ChromeDebugClient:
                     return page
             raise ValueError("pinned_recommendation_tab_unavailable")
         if url_contains == "/web/chat/index":
-            def find_chat_page(current_pages: list[dict[str, Any]]) -> dict[str, Any] | None:
+            deadline = time.monotonic() + self._CHAT_PAGE_RETRY_SECONDS
+            while True:
+                current_pages = self._chat_pages(pages)
                 for page in current_pages:
-                    if (
-                        self._is_zhipin_page(page)
-                        and urlsplit(page.get("url", "")).path.rstrip("/") == url_contains
-                    ):
+                    if self._is_zhipin_page(page) and urlsplit(page["url"]).path.rstrip("/") == url_contains:
+                        self._chat_page_id = page.get("id") or page.get("webSocketDebuggerUrl")
                         return page
-                return None
-
-            matched = find_chat_page(pages)
-            if matched is not None:
-                return matched
-
-            current_pages = pages
-            if self.mock_dir is None and self._CHAT_PAGE_RETRY_SECONDS > 0:
-                # 吸收沟通页加载或 SPA 路由切换瞬间的 URL 抖动
-                deadline = time.monotonic() + self._CHAT_PAGE_RETRY_SECONDS
-                while time.monotonic() < deadline:
-                    time.sleep(self._CHAT_PAGE_RETRY_INTERVAL)
-                    current_pages = self.list_pages()
-                    matched = find_chat_page(current_pages)
-                    if matched is not None:
-                        return matched
-
-            boss_paths = self._zhipin_page_paths(current_pages)
-            if any(self._is_zhipin_auth_or_verify_path(item) for item in boss_paths):
-                raise ValueError("BOSS 沟通页已跳转至登录或安全验证页，请在浏览器完成登录或验证后重试")
+                boss_paths = self._zhipin_page_paths(current_pages)
+                if self._chat_page_id and not current_pages:
+                    raise ValueError("当前任务使用的 BOSS 沟通标签页已关闭")
+                if boss_paths and all(self._is_zhipin_auth_or_verify_path(item) for item in boss_paths):
+                    raise ValueError("BOSS 沟通页已跳转至登录或安全验证页，请在浏览器完成登录或验证后重试")
+                if self.mock_dir is not None or time.monotonic() >= deadline:
+                    break
+                time.sleep(self._CHAT_PAGE_RETRY_INTERVAL)
+                pages = self.list_pages()
             if boss_paths:
                 raise ValueError(f"未找到 BOSS 沟通页（当前页面：{', '.join(boss_paths)}）")
             raise ValueError("未找到 BOSS 沟通页（当前无已打开的 BOSS 标签页）")
@@ -9384,3 +9382,19 @@ def classify_page(page: dict[str, Any]) -> dict[str, Any]:
         "platform": platform,
         "pageType": page_type,
     }
+
+
+if __name__ == "__main__":
+    from unittest.mock import Mock
+
+    # 离线演示同名岗位保护，不连接调试浏览器。
+    demo = ChromeDebugClient("http://localhost")
+    demo_tab = {"id": "demo", "type": "page", "url": "https://www.zhipin.com/web/chat/index",
+                "webSocketDebuggerUrl": "ws://demo"}
+    demo.list_pages = Mock(return_value=[demo_tab])
+    demo._chat_job_filter_state = Mock(return_value={
+        "selected": "全部职位", "opened": True, "options": [{"text": "客服"}, {"text": "客服"}],
+    })
+    demo._dispatch_mouse_click = Mock()
+    print(demo.switch_job_filter("客服", "/web/chat/index"))
+    print("绑定标签页", demo._chat_page_id, "点击次数", demo._dispatch_mouse_click.call_count)

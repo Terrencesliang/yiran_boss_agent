@@ -57,6 +57,23 @@ WRITE_ACTIONS = {"greet", "send", "request-resume", "new-greeting-reply", "knowl
 DEMO_REQUEST = "本科及以上，计算机类专业，人力资源经验不超过一年，最多检查30份简历"
 
 
+def chat_filter_error(result):
+    """将沟通页底层失败原因翻译为工作台提示，保留原有流程状态码。"""
+    if result["reason"] == "job_filter_not_switched":
+        reason = (result.get("switchJobFilter") or {}).get("reason")
+        return {
+            "trigger_not_found": "沟通页岗位筛选器未就绪，请等待页面加载后重试",
+            "option_not_found": "沟通页中未找到所选岗位，请确认岗位名称",
+            "option_ambiguous": "沟通页存在多个同名岗位，无法确认目标岗位",
+            "option_not_visible": "目标岗位未能滚动到可见区域，请调整浏览器窗口后重试",
+            "option_obstructed": "目标岗位被其他元素遮挡，请关闭遮挡窗口后重试",
+        }.get(reason, "未能确认岗位切换成功，本次任务已停止")
+    return {
+        "status_tab_not_switched": "未能切换到新招呼",
+        "unread_filter_not_switched": "沟通页无法切换到未读，本次任务已停止",
+    }.get(result["reason"], "沟通任务未能完成")
+
+
 def stamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -890,7 +907,7 @@ class Workbench:
             if not self.browser_status()["connected"]:
                 raise ValueError("Chrome 调试连接未就绪，请在系统设置检查连接")
         if not client.ensure_chat_page():
-            raise ValueError("已打开 BOSS 沟通页，但岗位筛选尚未就绪。请确认 BOSS 已登录后重试。")
+            raise ValueError("BOSS 沟通页或岗位筛选器加载超时，请确认已登录后重试。")
 
     def prepare_knowledge_chat(self, client):
         self.prepare_chat_page(client)
@@ -1365,12 +1382,7 @@ class Workbench:
                 mismatch_message=payload.get("mismatch_message", "").strip(),
             )
             if result["reason"]:
-                reason = {
-                    "status_tab_not_switched": "未能切换到新招呼",
-                    "job_filter_not_switched": "沟通页未找到或无法切换到所选岗位",
-                    "unread_filter_not_switched": "未能切换到未读",
-                }.get(result["reason"], "新招呼工作流未能完成")
-                raise ValueError(reason)
+                raise ValueError(chat_filter_error(result))
             # 提取精简简历抓取诊断字段，便于在高级运行详情与 state.json 中回溯未读到简历原因
             def _capture_diagnostics(row):
                 resume = row.get("resume") or {}
@@ -1413,9 +1425,7 @@ class Workbench:
                 knowledge_data=self.load_workbench_knowledge(),
             )
             if result["reason"]:
-                raise ValueError({"job_filter_not_switched": "沟通页已打开，但无法切换到所选岗位。请确认该岗位存在于沟通页下拉中。",
-                                  "unread_filter_not_switched": "沟通页无法切换到未读"}.get(
-                                      result["reason"], "知识库回复工作流未能完成"))
+                raise ValueError(chat_filter_error(result))
             return {
                 **{key: result[key] for key in ("dryRun", "snapshotCount", "successCount", "previewMode")},
                 "results": [{"candidate": row["target"].get("candidateName"),
@@ -1489,3 +1499,8 @@ class Workbench:
         return json.loads(_request_json_completion(
             "你是岗位描述助手。用 JSON 返回 title、requirements、preferences、questions。"
             "保留明确要求，禁止自行添加年龄、性别等条件。",request,model))
+
+
+if __name__ == "__main__":
+    for failure in ("option_ambiguous", "option_obstructed", "job_switch_unverified"):
+        print(failure, chat_filter_error({"reason": "job_filter_not_switched", "switchJobFilter": {"reason": failure}}))

@@ -194,7 +194,7 @@ function pendingSummary(rows) {
   }
   if(!counts.size) return "";
   const common=[...counts].sort((a,b)=>b[1]-a[1]).slice(0,3);
-  return '<details class="review-why"><summary>不符合的常见原因（同一人可能有多项）</summary>'+
+  return '<details class="review-why"><summary>待核实的常见原因（同一人可能有多项）</summary>'+
     '<p class="muted">'+common.map(([reason,count])=>escape(reason)+"（"+count+" 人）").join(" · ")+'</p></details>';
 }
 function reviewTable(rows, differences) {
@@ -247,13 +247,12 @@ function reviewPage(differences=false) {
     (!differences && data?.shadow_engine?'<button class="button" data-go="differences">查看规则差异</button>':'')+'</div></div>';
   if(!data) return header+'<section class="panel"><p class="empty">'+
     escape(reviewState.error || (reviewState.run?"正在读取运行报告…":"请选择已完成的确认快照运行。"))+'</p></section>'+studyPanel();
-  const unknownCount=data.summary.UNKNOWN || 0;
-  const stats=[["符合",data.summary.PASS,"pass",""],["不符合",(data.summary.FAIL || 0)+unknownCount,"fail",
-    unknownCount?"其中 "+unknownCount+" 人未提供证据":""],["采集失败",data.summary.CAPTURE_FAILED,"",""],
-    ["已复核",(data.reviewed_count ?? 0)+" / "+(data.checked ?? 0),"",""]];
-  if(differences) stats.unshift(["新旧差异",data.different_count,"",""]);
-  const statusOptions=[["PASS","符合"],["PARTIAL","部分符合"],["FAIL","不符合"],["UNKNOWN","未提供证据"],["CAPTURE_FAILED","采集失败"]];
-  if(data.summary.PARTIAL)stats.splice(1,0,["部分符合",data.summary.PARTIAL,"",""]);
+  const stats=[["符合",data.summary.PASS,"pass"],["不符合",data.summary.FAIL,"fail"],
+    [statusText.UNKNOWN,data.summary.UNKNOWN,"unknown"],["采集失败",data.summary.CAPTURE_FAILED,""],
+    ["已复核",(data.reviewed_count ?? 0)+" / "+(data.checked ?? 0),""]];
+  if(differences) stats.unshift(["新旧差异",data.different_count,""]);
+  const statusOptions=["PASS","PARTIAL","FAIL","UNKNOWN","CAPTURE_FAILED"].map(key=>[key,statusText[key]]);
+  if(data.summary.PARTIAL)stats.splice(1,0,["部分符合",data.summary.PARTIAL,""]);
   const filter=(field,label,options)=>'<label>'+label+' <select data-review-filter="'+field+'">'+
     reviewOptions([["","全部"],...options],reviewState.filters[field])+'</select></label>';
   const filters=differences?"":'<div class="review-filters">'+
@@ -273,8 +272,8 @@ function reviewPage(differences=false) {
     (data.strict_all_conditions?'<p class="review-legacy-note">这是历史批次，按当时的 100% 匹配口径记录。新批次以硬性要求判定，优先条件用于排序。</p>':'')+
     '<details class="review-advanced"><summary>高级详情</summary>'+metadata([["正式引擎",data.official_engine],
       ["辅助分析版本",data.shadow_engine || "未运行"],["确认记录",data.snapshot.plan_id],["任务哈希",data.snapshot.task_hash]])+
-    '</details></section><div class="stats">'+stats.map(([key,value,tone,note])=>'<div class="stat '+tone+'"><span>'+key+
-      '</span><strong>'+escape(value ?? 0)+'</strong>'+(note?'<small class="stat-note">'+escape(note)+'</small>':'')+'</div>').join("")+'</div><section class="panel">'+
+    '</details></section><div class="stats">'+stats.map(([key,value,tone])=>'<div class="stat '+tone+'"><span>'+key+
+      '</span><strong>'+escape(value ?? 0)+'</strong></div>').join("")+'</div><section class="panel">'+
     (differences?"":pendingSummary(data.rows))+filters+
     '<div id="review-table-results">'+reviewTable(differences?data.rows.filter(row=>row.different):selectedReviewRows(),differences)+
     '</div></section>'+studyPanel();

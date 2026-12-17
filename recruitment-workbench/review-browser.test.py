@@ -182,6 +182,35 @@ class Chromium:
             (path/name).write_bytes(b64decode(self.command("Page.captureScreenshot",format="png")["data"]))
 
 
+def exercise_status(browser):
+    """用最小合成数据验证统计、筛选和详情，无需历史报告文件。"""
+    browser.until("document.querySelector('#review-run') !== null")
+    browser.js("""(() => {
+        const rows=['UNKNOWN','FAIL','UNKNOWN'].map((status,i)=>({
+            candidate_id:'mock-'+i, official_status:status, review_status:'PENDING',
+            education_summary:{}, candidate_evidence:{}, evidence:{}, official_criteria:[]
+        }));
+        reviewState.data={rows,summary:{UNKNOWN:2,FAIL:1},checked:3,snapshot:{},job:'测试岗位'};
+        reviewState.run='local-test';
+        content.innerHTML=reviewPage();
+        reviewState.detail={candidate:rows[0],task:{job:'测试岗位'},history:[]};
+        renderReviewDetail();
+    })()""")
+    assert browser.js("document.querySelector('.stat.unknown strong').textContent") == "2"
+    assert browser.js("document.querySelector('.stat.fail strong').textContent") == "1"
+    assert browser.js("document.querySelector('.candidate-heading .pill').textContent") == "待核实"
+    assert browser.js("document.querySelector('.review-table .FAIL').textContent") == "不符合"
+    assert browser.js("""getComputedStyle(document.querySelector('.review-table .UNKNOWN')).color !==
+                        getComputedStyle(document.querySelector('.review-table .FAIL')).color""")
+    browser.choose('[data-review-filter="official"]', 'UNKNOWN')
+    browser.until("document.querySelectorAll('.review-table tbody tr').length===2")
+    assert browser.js("[...document.querySelectorAll('.review-table .pill')].every(el=>el.textContent==='待核实')")
+    assert browser.js("""newGreetingResults([{decision:{conditions:[{status:'UNKNOWN'}]}}],{},true)
+                         .includes('>待核实</span>')""")
+    assert not browser.runtime_errors
+    print("候选人状态验证通过：待核实 2 条，不符合 1 条，列表、详情、筛选和新招呼文案一致")
+
+
 def exercise(browser, url):
     browser.until("document.querySelectorAll('.review-table tbody tr').length===30")
     assert browser.js("""(async()=>{
@@ -244,7 +273,7 @@ def exercise(browser, url):
     browser.until("document.querySelectorAll('.review-table tbody tr').length===30")
     browser.click('[data-review-candidate="mock-01"]')
     browser.until("document.querySelector('#review-body')?.innerText.includes('浏览器模拟：缺少专业原文')")
-    assert browser.js("document.querySelector('.candidate-heading .pill').textContent.trim()==='不符合'")
+    assert browser.js("document.querySelector('.candidate-heading .pill').textContent.trim()==='待核实'")
     browser.click("[data-review-close]")
     browser.choose('[data-review-filter="official"]',"CAPTURE_FAILED")
     browser.until("document.querySelectorAll('.review-table tbody tr').length===4")
@@ -304,6 +333,7 @@ def exercise(browser, url):
 
 
 def main():
+    status_only = "--status-only" in sys.argv
     candidates = [os.environ.get("PHASE6_CHROMIUM"), r"C:\Program Files\Google\Chrome\Application\chrome.exe",
                   r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"]
     binary = next((Path(item) for item in candidates if item and Path(item).exists()),None)
@@ -313,17 +343,21 @@ def main():
         folder=Path(temporary)
         server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
         server.workbench=Workbench(folder/"data",AGENT_ROOT,"http://example.invalid",folder)
-        seed_run(server.workbench)
-        rich_run(server.workbench)
-        server.review_study=BlindStudy(server.workbench.reviews,AGENT_ROOT/"tests/fixtures/phase5_shadow_cases.json",
-                                      ROOT/"phase5-evidence/synthetic-assessment.json")
+        if not status_only:
+            seed_run(server.workbench)
+            rich_run(server.workbench)
+            server.review_study=BlindStudy(server.workbench.reviews,AGENT_ROOT/"tests/fixtures/phase5_shadow_cases.json",
+                                          ROOT/"phase5-evidence/synthetic-assessment.json")
         thread=Thread(target=server.serve_forever)
         thread.start()
         url=f"http://127.0.0.1:{server.server_port}/"
         try:
             browser=Chromium(binary,folder/"profile",url)
             try:
-                exercise(browser,url)
+                if status_only:
+                    exercise_status(browser)
+                else:
+                    exercise(browser,url)
             finally:
                 browser.close()
         finally:
