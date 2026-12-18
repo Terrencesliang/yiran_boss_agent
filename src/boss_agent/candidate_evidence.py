@@ -8,6 +8,7 @@ from unicodedata import normalize
 
 from boss_agent.major_catalog import CATALOG_VERSION, BusinessMajorAlias, BusinessMajorScope, describe_major
 from boss_agent.education_pipeline import build_education
+from boss_agent.school_catalog import describe_school, school_in_text
 from boss_agent.resume_structure import (
     DEGREE, DEGREE_NAME, EDUCATION_FIELDS, EXPLICIT_FULL_TIME_PATTERN, HEADINGS,
     NON_FULL_TIME_PATTERN, UPGRADE_TO_BACHELOR_PATTERN, report_major_observations, section_lines,
@@ -499,6 +500,14 @@ def evidence_report(candidate, batch_id, as_of, *, scopes=(), aliases=(), task=N
             education["status"] = "parse_failed"
         for fact in facts:
             fact["method"] = "ai_source_recognition"
+    # 将核验时的名单版本随证据保存，历史报告不随目录升级而改变。
+    for fact in facts:
+        if fact["field"] == "school":
+            name = fact["raw_value"]
+            refs = [index.refs[key] for key in fact["evidence_ids"]]
+            if any(school_in_text(name, index.sources[source], ref["start"], ref["end"])
+                   for ref in refs for source in index.sources if stable_id(index.id, source) == ref["source_id"]):
+                fact["school_catalog"] = describe_school(name)
     experiences = fuse_experiences(index, extract_experiences(index, resume.work_records, as_of, model_only=bool(ai_status)))
     projects = []
     for item in resume.observations:
@@ -531,3 +540,13 @@ def evidence_report(candidate, batch_id, as_of, *, scopes=(), aliases=(), task=N
                 sources=[dict(source_id=stable_id(index.id, source), source_type=source.upper(), characters=len(text),
                               redacted_sha256=sha256(text.encode("utf-8")).hexdigest())
                          for source, text in index.sources.items()])
+
+
+if __name__ == "__main__":
+    from boss_agent.rule_engine import extract_resume_evidence
+
+    sources = {"dom": "教育经历\n深圳大学\n2020 - 2024\n英语 • 本科"}
+    candidate = dict(candidate_id="sample", sources=sources, structured_evidence=extract_resume_evidence(sources),
+                     capture_status="complete", capture_warnings=[])
+    report = evidence_report(candidate, "demo", date.today())
+    print([fact["school_catalog"] for fact in report["facts"] if "school_catalog" in fact])

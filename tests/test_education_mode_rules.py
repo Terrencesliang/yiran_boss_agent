@@ -311,10 +311,56 @@ def test_mask_only_or_fabricated_references_are_not_evidence(quote):
 def test_school_exception_only_waives_major(level, mode, expected):
     condition = parse_recruitment_task(COMPOUND).hard_filters[0]
     rules = list(iter_criteria(condition))
-    fields = {"school": "示例大学", "education_level": level, "education_mode": mode, "major": "会计学"}
+    fields = {"school": "南方科技大学", "education_level": level, "education_mode": mode, "major": "会计学"}
     quote = " ".join(fields.values())
     response = {"education": [{"source": "dom", "quote": quote, "fields": fields}], "work": [],
-                "decisions": [{"id": 3, "status": "PASS", "evidence": [{"source": "dom", "quote": "示例大学"}]}]}
+                "decisions": [{"id": 3, "status": "FAIL", "evidence": [{"source": "dom", "quote": "南方科技大学"}]}]}
     resume, findings, _ = with_recognized_resume(extract_resume_evidence({"dom": quote}), "s",
                                                 lambda _: json.dumps(response), rules)
     assert evaluate_condition(condition, resume, model_findings=findings).status == expected
+
+
+@pytest.mark.parametrize("suffix", ["无专业要求", "无专业限制", "专业不限", "不限专业", "不限制专业"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_school_waiver_phrases_share_one_rule(suffix, enabled, monkeypatch):
+    monkeypatch.setenv("BOSS_TASK_AI_MODEL", "test")
+    raw = "全日制本科及计算机相关专业或双一流院校" + suffix
+    parsed = parse_task_with_metadata(raw, enabled=enabled, select=True,
+                                      client=lambda *args, **kwargs: '{"accepted_ids":[0]}')
+    assert parsed.metadata["mode"] == ("ai" if enabled else "rule")
+    assert anchors_complete(parsed.task, parsed.metadata)
+    rule, = parsed.task.hard_filters
+    assert [leaf.field for leaf in iter_criteria(rule)] == ["education_mode", "education_level", "major_group", "school"]
+    assert rule.operator == "AND" and rule.conditions[-1].operator == "OR"
+
+
+@pytest.mark.parametrize("school,major,expected", [
+    ("深圳大学", "英语", "FAIL"), ("重庆移通学院", "工商管理", "FAIL"),
+    ("南方科技大学", "英语", "PASS"), ("深圳大学", "计算机科学与技术", "PASS"),
+    ("未收录大学", "工商管理", "UNKNOWN"), ("深圳大学", "未收录专业", "UNKNOWN"),
+])
+def test_catalog_overrides_model_and_old_snapshot(school, major, expected):
+    raw = "全日制本科及计算机相关专业或双一流院校无专业要求"
+    task = replace(parse_recruitment_task("岗位：销售，" + raw + "\n有销售经验"), decision_mode="strict_core", action="greet", target_success_count=1)
+    education = f"{school}\n2021 - 2025\n{major} • 本科"
+    sources = {"dom": education + "\n销售专员 10个月"}
+    rules = [rule for condition in task.hard_filters for rule in iter_criteria(condition)]
+
+    def model(payload):
+        decisions = [{"id": item["id"], "status": "PASS", "reason": "应判FAIL",
+                      "evidence": [{"source": "dom", "quote": "销售专员" if item["field"] == "job_related_requirement"
+                                    else education}]} for item in payload["requirements"]]
+        return json.dumps({"education": [{"source": "dom", "quote": education,
+                            "fields": {"school": school, "education_level": "本科", "major": major}}],
+                           "work": [], "decisions": decisions})
+
+    resume, findings, _ = with_recognized_resume(extract_resume_evidence(sources), "s", model, rules)
+    legacy = Criterion("job_related_requirement", "verify", raw, raw)
+    assert evaluate_condition(legacy, resume, model_findings=findings).status == expected
+    candidate = {"candidate_id": "s", "sources": sources, "capture_status": "complete",
+                 "structured_evidence": resume, "model_findings": findings}
+    result = rank_recruitment_preview(task, [candidate])
+    row, = result["ranked_candidates"] + result["review_candidates"] + result["rejected_candidates"]
+    assert row["eligibility_status"] == expected
+    assert bool(result["contact_preview"]) == (expected == "PASS")
+    assert "应判FAIL" not in row["hard_filters"][0]["reason"]

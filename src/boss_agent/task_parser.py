@@ -5,6 +5,7 @@ import unicodedata
 
 from boss_agent.category_catalog import normalize_category_name
 from boss_agent.major_catalog import find_major, known_major_group
+from boss_agent.school_catalog import DOUBLE_FIRST_CLASS
 from boss_agent.task_schema import LEGACY_EXPERIENCE_FIELDS, Condition, ConditionGroup, Criterion, RecruitmentTask
 from boss_agent.task_validator import SENSITIVE, decode_model_clauses
 
@@ -186,6 +187,10 @@ def parse_recruitment_task(text: str, *, model_output: str | None = None) -> Rec
         body = clause[:preference_suffix.start()] if preference_suffix else clause
         if preference:
             body = PREFERENCE.sub("", body).strip(" ，、")
+        # “不限专业”结尾的院校豁免不能被当成“A 或 B 专业”的枚举。
+        if "双一流" in body and (education := education_requirement(body, clause)):
+            destination.append(education)
+            continue
         if convention := re.fullmatch(r"(?P<names>[^:]+(?:或|、)[^:]+)专业", body):
             names = re.split(r"或|、", convention["names"])
             if not preference and any(name.strip().endswith(("类", "大类")) for name in names):
@@ -263,18 +268,22 @@ def _category_filter(value: str, source: str) -> list[Condition]:
     return [Criterion("product_category", "has_any", list(dict.fromkeys(names)), source)]
 
 
-def education_requirement(text: str, source: str) -> ConditionGroup | None:
+def education_requirement(text: str, source: str) -> Condition | None:
+    compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+    if re.fullmatch(r"(?:必须满足:?)?(?:毕业于|毕业院校:|学校:|院校:)?双一流(?:院校|高校|大学)?(?:毕业)?", compact):
+        return Criterion("school", "verify", DOUBLE_FIRST_CLASS, source)
     # 院校例外只豁免专业，学历和学制仍须在同一条教育经历中满足。
     match = re.fullmatch(
         r"(?:必须满足[:：]?)?(全日制|非全日制)(本科|大专)(及以上|以上)?(?:及|并且|且|和)"
-        r"([\u3400-\u9fff]+?)(?:类|相关|类相关)专业(?:(?:或者|或)双一流(?:院校|高校|大学)(无专业限制|专业不限|不限专业))?",
-        re.sub(r"\s+", "", text),
+        r"([\u3400-\u9fff]+?)(?:类相关|相关|类)?专业"
+        r"(?:(?:或者|或)(双一流(?:院校|高校|大学)?(?:无专业要求|无专业限制|专业不限|不限专业|不限制专业|不要求专业)?))?",
+        compact,
     )
     if not match or not known_major_group(match[4] + "类"):
         return None
     mode, level, above, group, exemption = match.groups()
     major = Criterion("major_group", "equals", group + "类", source)
-    choice = ConditionGroup("OR", [major, Criterion("school", "verify", "双一流院校", source)]) if exemption else major
+    choice = ConditionGroup("OR", [major, Criterion("school", "verify", DOUBLE_FIRST_CLASS, source)]) if exemption else major
     return ConditionGroup("AND", [
         Criterion("education_mode", "equals", "full_time" if mode == "全日制" else "part_time", source),
         Criterion("education_level", "gte" if above else "equals", DEGREES[level], source),
@@ -408,5 +417,5 @@ def _parse_leaf(text: str, source: str, preference: bool) -> list[Condition]:
 
 
 if __name__ == "__main__":
-    for example in ["全日制本科及计算机相关专业或双一流院校无专业限制", "筛选类目：美妆、服饰", "最好做过美妆或母婴类目", "有宠物类目经验"]:
+    for example in ["双一流院校", "全日制本科及计算机相关专业或双一流院校无专业要求", "筛选类目：美妆、服饰", "最好做过美妆或母婴类目", "有宠物类目经验"]:
         print(example, parse_recruitment_task(example).to_dict())

@@ -22,6 +22,7 @@ AGENT = AGENT_ROOT / "src"
 sys.path.insert(0, str(AGENT))
 
 from boss_agent.category_catalog import load_category_catalog
+from boss_agent.school_catalog import CATALOG as SCHOOL_CATALOG
 from boss_agent.semantic_task_parser import execution_matches, parse_task_with_metadata
 from boss_agent.job_agent import load_local_llm_env
 from boss_agent.task_planner import plan_recruitment_task
@@ -192,7 +193,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply({"error": str(error)}, 400)
             return
         if path == "/api/catalog":
-            self.reply(json.loads((AGENT / "boss_agent" / "undergraduate_majors.json").read_text(encoding="utf-8")))
+            majors = json.loads((AGENT / "boss_agent" / "undergraduate_majors.json").read_text(encoding="utf-8"))
+            self.reply({**majors, "schools": SCHOOL_CATALOG})
             return
         assets = {"/": ("index.html", "text/html"), "/motion.js": ("motion.js", "text/javascript"),
                   "/vendor/app.css": ("vendor/app.css", "text/css"),

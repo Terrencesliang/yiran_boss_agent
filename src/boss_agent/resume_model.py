@@ -5,6 +5,7 @@ import json
 import re
 
 from boss_agent.education_pipeline import validate_value
+from boss_agent.school_catalog import describe_school, school_in_text
 from boss_agent.resume_structure import EDUCATION_FIELDS, EDUCATION_RANGE, NON_FULL_TIME_PATTERN, ResumeObservation
 from boss_agent.work_timeline import PERIOD, WorkRecord, index_work_periods, is_duration_field, verify_work_periods
 
@@ -24,7 +25,10 @@ def _strip_json_fence(raw: str) -> str:
 def recognize_resume(sources, request_model, requirements=(), *, allow_partial: bool = False, resume=None):
     prompt_sources = {key: re.sub(r"(?<!\d)\d{1,3}\s*岁", lambda match: "█"*len(match[0]), value[:16000])
                       for key, value in sources.items()}
-    requirements = list(requirements)
+    # 模型只提取院校原文，名单归属由本地规则核定。旧快照的整句豁免也不请求 AI 裁决。
+    requirements = [rule for rule in requirements if rule.field != "school" and not (
+        rule.field in {"job_related_requirement", "job_related_preference"} and "双一流" in str(rule.value)
+    )]
     need_duration = any(is_duration_field(rule.field) for rule in requirements)
     work_periods = index_work_periods(prompt_sources) if need_duration else []
     try:
@@ -92,8 +96,11 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
         source, quote, start = anchor
         values = {field: raw for field, raw in item["fields"].items()
                   if isinstance(raw, str) and raw in quote and (validate_value(field, raw) or
-                     field == "major" and re.fullmatch(r"[\w（）()· -]{2,40}", raw))
-                  and not (field == "education_mode" and raw == "全日制" and NON_FULL_TIME_PATTERN.search(quote))}
+                     field == "major" and re.fullmatch(r"[\w（）()· -]{2,40}", raw)
+                     or field == "school" and describe_school(raw)["name"] is not None
+                  ) and not (field == "education_mode" and raw == "全日制" and NON_FULL_TIME_PATTERN.search(quote))}
+        if "school" in values and not school_in_text(values["school"], sources[source], start, start + len(quote)):
+            del values["school"]
         # 单段引文中已有明确学制时，防止模型漏填年份或将两个学段的起止年拼在一起。
         ranges = list(EDUCATION_RANGE.finditer(quote))
         if len(ranges) > 1:
@@ -178,7 +185,7 @@ def with_recognized_resume(resume, candidate_id, request_model, requirements=(),
     facts = {field: values for field, values in resume.facts.items()
              if field not in EDUCATION_FIELDS | {"school", "hr_experience_months", "graduate_status"}}
     facts.update({field: values for field, values in converted.facts.items() if field in EDUCATION_FIELDS | {"school"}})
-    other = [item for item in resume.observations if item.field not in EDUCATION_FIELDS | {"graduate_status"}]
+    other = [item for item in resume.observations if item.field not in EDUCATION_FIELDS | {"school", "graduate_status"}]
     return replace(resume, facts=facts, observations=tuple(other+observations), work_records=work), decisions, status
 
 
@@ -276,3 +283,10 @@ if __name__ == "__main__":
     ]})
     resume, results, status = with_recognized_resume_for_task(sample, "sample", model, task)
     print(status, model.call_args.args[0]["work_periods"], results)
+
+    task = parse_recruitment_task("岗位：测试，双一流院校")
+    sample = extract_resume_evidence({"dom": "南科大 本科"})
+    model.return_value = json.dumps({"education": [{"source": "dom", "quote": "南科大 本科",
+                                    "fields": {"school": "南科大", "education_level": "本科"}}], "work": []})
+    resume, results, status = with_recognized_resume_for_task(sample, "sample", model, task)
+    print("模型判定项", model.call_args.args[0]["requirements"], evaluate_condition(task.hard_filters[0], resume).reason)

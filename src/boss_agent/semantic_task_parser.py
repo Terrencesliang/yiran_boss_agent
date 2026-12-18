@@ -12,7 +12,9 @@ from boss_agent.job_profile import load_condition
 from boss_agent.major_catalog import find_major, known_major_group
 from boss_agent.recommend_preview import load_preview_task
 from boss_agent.resume_agent import _has_llm_config, _request_json_completion
-from boss_agent.task_parser import ATTACHED_SENSITIVE_CLAUSE, DEGREES, NUMBER, _logical_parts, _number, parse_recruitment_task
+from boss_agent.task_parser import (
+    ATTACHED_SENSITIVE_CLAUSE, DEGREES, NUMBER, _logical_parts, _number, education_requirement, parse_recruitment_task,
+)
 from boss_agent.task_schema import Condition, ConditionGroup, Criterion, RecruitmentTask, iter_criteria
 from boss_agent.task_validator import SENSITIVE, is_sensitive
 
@@ -94,6 +96,9 @@ def _verified_clause(source: Source, major_context: bool) -> list[tuple[str, Con
     def leaf(field, operator, value):
         return Criterion(field, operator, value, source.source_text)
 
+    # 院校豁免与专业要求是一条复合条件，不能交给模型重新拆分。
+    if education := education_requirement(text, source.source_text):
+        return [(hard, education)]
     if "类目" in text or "品类" in text:
         # 复用本地解析的偏好和多选语义，引用仍指向未经规范化的原文。
         local = parse_recruitment_task(text)
@@ -531,7 +536,7 @@ def execution_matches(result: ParseResult) -> bool:
 
 
 if __name__ == "__main__":
-    for request in ("全日制本科及计算机相关专业或双一流院校无专业限制", "全日制大专，最多联系3人"):
+    for request in ("双一流院校", "全日制本科及计算机相关专业或双一流院校无专业要求", "全日制大专，最多联系3人"):
         parsed = parse_task_with_metadata(request, enabled=False)
         print(request, parsed.task.hard_filters, parsed.metadata["requested_contacts"])
     example = "有美妆类目经验，最好做过服饰或母婴类目"

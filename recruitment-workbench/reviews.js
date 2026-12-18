@@ -342,6 +342,8 @@ function educationRecordCards(row,history) {
       const ids=(human?human.evidence_ids:alternatives.flatMap(fact=>fact.evidence_ids)) || [];
       values[key]={label,value,status,human,source:ids.find(id=>row.evidence[id]),
         meta:[...new Set(alternatives.map(fact=>[fact.normalized_value!==fact.raw_value?fact.normalized_value:null,
+          !human && fact.school_catalog?fact.school_catalog.version+" · "+
+            (fact.school_catalog.included===null?"校名待核实":fact.school_catalog.included?"双一流":"未入选双一流"):null,
           fact.major?.mapping_method?"目录匹配":null].filter(Boolean).join(" · ")).filter(Boolean))],
         reason:field?.reason && educationReasons[field.reason]};
     }
@@ -751,10 +753,10 @@ function reasonLines(row) {
     const cleaned=detail.replace(/[，,。.;；]+$/,"");
     const hasEnding=status==="PASS"?/(满足要求|符合要求|符合条件)$/.test(cleaned):
       status==="FAIL"?/(不符合|未满足|不通过)$/.test(cleaned):/(待人工确认|待确认|待核实)$/.test(cleaned);
-    const tail=status==="PARTIAL" || hasEnding?"。":status==="PASS"?"，满足要求。":status==="FAIL"?"，不符合。":"，待人工确认。";
+    const tail=item.method==="school_catalog" || status==="PARTIAL" || hasEnding?"。":status==="PASS"?"，满足要求。":status==="FAIL"?"，不符合。":"，待人工确认。";
     const categoryChecks=reviewFlatten(item.children || []).filter(child=>child.field==="product_category").map(child=>
       '<p class="reason-text">'+pill(child.status)+' '+escape(candidateRequirement(child))+'：'+escape(child.reason || "未记录核验原因")+'</p>').join("");
-    const quoteHtml=(status==="PASS" || status==="PARTIAL") && quoteEntry?
+    const quoteHtml=(status==="PASS" || status==="PARTIAL" || item.method==="school_catalog") && quoteEntry?
       '<p class="reason-quote"><button type="button" class="reason-quote-ref" data-review-ref="'+escape(quoteEntry.id)+
       '" data-source="'+escape(quoteEntry.ref.source_type || "")+'">原文</button><span>'+
       escape(String(quoteEntry.ref.quote).replace(/\s+/g," ").slice(0,160))+'</span></p>':"";

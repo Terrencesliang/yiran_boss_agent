@@ -16,5 +16,5 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-boss_agent = ["undergraduate_majors.json"]
+boss_agent = ["undergraduate_majors.json", "double_first_class_universities.json"]
 

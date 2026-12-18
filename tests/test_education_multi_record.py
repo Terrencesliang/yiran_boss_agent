@@ -80,3 +80,20 @@ def test_full_time_associate_plus_part_time_bachelor_fails_full_time_bachelor():
     result = rank_recruitment_preview(task, [{"candidate_id": "multi_edu_no_cross", "sources": sources}])
     assert result["summary"]["qualified"] == 0
     assert len(result["rejected_candidates"]) == 1
+
+
+def test_school_waiver_must_belong_to_the_same_bachelor_record():
+    task = parse_recruitment_task("岗位：测试，全日制本科及计算机相关专业或双一流院校无专业要求")
+    for later in ["北京大学\n2024 - 2026\n英语 • 硕士", "南方科技大学\n2017 - 2020\n工商管理 • 大专"]:
+        sources = {"dom": "教育经历\n深圳大学\n2020 - 2024\n英语 • 本科\n" + later}
+        result = rank_recruitment_preview(task, [{"candidate_id": "demo", "sources": sources}])
+        assert result["rejected_candidates"] and not result["contact_preview"]
+
+
+def test_school_alias_and_parentheses_survive_offline_extraction():
+    task = parse_recruitment_task("岗位：测试，全日制本科及计算机相关专业或双一流院校无专业要求")
+    for name in ["北大", "中国地质大学（武汉）", "上海体育学院"]:
+        sources = {"dom": f"教育经历\n{name}\n2020 - 2024\n英语 • 本科"}
+        result = evaluate_condition(task.hard_filters[0], extract_resume_evidence(sources))
+        assert result.status == "PASS"
+        assert result.children[-1].children[-1].evidence[0].quote == name

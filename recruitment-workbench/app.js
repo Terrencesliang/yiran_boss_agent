@@ -1,12 +1,12 @@
 const $ = selector => document.querySelector(selector);
 const content = $("#content");
-const labels = {overview:"工作总览", tasks:"招聘任务", candidates:"已导入的报告", catalog:"专业目录"};
+const labels = {overview:"工作总览", tasks:"招聘任务", candidates:"已导入的报告", catalog:"教育目录"};
 const statusText = {PASS:"符合", PARTIAL:"部分符合", FAIL:"不符合", UNKNOWN:"待核实", CAPTURE_FAILED:"采集失败"};
-const fields = {education_level:"学历", education_mode:"学习形式", graduation_year:"毕业届别",
+const fields = {school:"院校",education_level:"学历", education_mode:"学习形式", graduation_year:"毕业届别",
   graduate_status:"应届身份", major:"专业", major_group:"专业类", hr_experience_months:"人力经历（月）",
   hands_on_tools:"实操工具", product_category:"筛选类目", OR:"满足任一专业条件", AND:"全部满足"};
 const state = {autoGreet:true, bossFilterOpen:false, page:"tasks", reports:[], report:0, catalog:null, status:"", query:"", discipline:"",
-  catalogPage:0, request:"", jdImporting:false, jdImportNote:"", jdImportError:false,
+  catalogPage:0, catalogTab:"major", schoolQuery:"", schoolRegion:"", request:"", jdImporting:false, jdImportNote:"", jdImportError:false,
   productCategories:categoryDraft(), categoryFilterOpen:false,
   job:"", plan:null, message:""};
 
@@ -634,14 +634,64 @@ function tasks() {
     '<div id="plan-result" hidden></div><div id="task-run">'+(typeof taskRunPanel==="function"?taskRunPanel():"")+'</div>';
 }
 function catalog() {
-  return title("专业目录","查找本科专业，查看其专业类和学科门类。")+
-    '<section class="panel"><div class="panel-top"><div><h2>教育部本科专业目录</h2><p id="catalog-count"></p></div>'+
+  const schools=state.catalogTab==="school", data=state.catalog?.schools;
+  const tabs=[["major","专业目录"],["school","双一流院校目录"]].map(([key,label])=>
+    '<button type="button" class="jd-tab'+(state.catalogTab===key?' is-active':'')+'" data-catalog-tab="'+key+
+    '" aria-pressed="'+(state.catalogTab===key)+'">'+label+'</button>').join("");
+  const top=title("教育目录","查询教育部公布的本科专业分类和双一流建设高校名单。")+
+    '<section class="panel"><div class="jd-tabs" role="group" aria-label="目录类型">'+tabs+'</div>';
+  if(schools) {
+    if(!data)return top+'<p class="empty">院校目录尚未加载，请刷新重试。</p></section>';
+    const regions=Object.keys(data.other_schools);
+    return top+'<div class="panel-top"><div><h2>双一流建设高校</h2><p id="catalog-count" aria-live="polite"></p></div>'+
+      '<div class="controls"><input type="search" id="school-query" aria-label="搜索学校" placeholder="输入校名、简称或曾用名" value="'+
+      escape(state.schoolQuery)+'"><select id="school-region" aria-label="所在地区"><option value="">全部地区</option>'+
+      regions.map(region=>'<option'+(region===state.schoolRegion?' selected':'')+'>'+escape(region)+'</option>').join("")+
+      '</select></div></div><p class="muted" style="padding:10px 24px">默认列出入选高校。搜索也可查询普通高校，筛选时只匹配完整校名和已核实别名。 '+
+      '<a target="_blank" rel="noopener noreferrer" href="'+escape(data.source)+'">查看教育部原名单</a></p>'+
+      '<div id="catalog-results"></div></section>';
+  }
+  return top+'<div class="panel-top"><div><h2>教育部本科专业目录</h2><p id="catalog-count"></p></div>'+
     '<div class="controls"><input id="query" type="search" placeholder="搜索专业、专业类、代码" aria-label="搜索专业" value="'+escape(state.query)+
     '"><select id="discipline" aria-label="学科门类"><option value="">全部门类</option>'+
     Object.entries(state.catalog?.disciplines || {}).map(([code,label])=>'<option value="'+code+'"'+(code===state.discipline?' selected':'')+'>'+escape(label)+'</option>').join("")+
     '</select></div></div><div id="catalog-results"></div></section>';
 }
+function listSchools(data) {
+  const normalize=value=>value.normalize("NFKC").replace(/\s+/g,"").toLowerCase();
+  const term=normalize(state.schoolQuery);
+  const names=new Map(Object.entries(data.universities));
+  if(term)for(const [region,others] of Object.entries(data.other_schools)) {
+    for(const name of others)names.set(name,region);
+  }
+  const aliases=new Map();
+  for(const [alias,name] of Object.entries(data.aliases)) {
+    if(!aliases.has(name))aliases.set(name,[]);
+    aliases.get(name).push(alias);
+  }
+  const rows=[];
+  for(const [name,region] of names) {
+    if(state.schoolRegion && region!==state.schoolRegion)continue;
+    const otherNames=aliases.get(name) || [];
+    if(term && ![name,...otherNames].some(value=>normalize(value).includes(term)))continue;
+    rows.push({name,region,otherNames,included:Object.hasOwn(data.universities,name)});
+  }
+  $("#catalog-count").textContent=data.version+" · 共 "+Object.keys(data.universities).length+" 所入选 · 当前匹配 "+rows.length+" 所";
+  const size=22, pages=Math.max(1,Math.ceil(rows.length/size));
+  const body=rows.slice(state.catalogPage*size,(state.catalogPage+1)*size).map(({name,region,otherNames,included})=>
+    '<tr><td>'+escape(name)+'</td><td>'+escape(region)+'</td><td>'+escape(otherNames.join("、") || "—")+
+    '</td><td>'+(included?'<span class="pill PASS">双一流</span>':'未入选')+'</td></tr>').join("");
+  $("#catalog-results").innerHTML=body?'<div class="table-wrap"><table><thead><tr><th>学校名称</th><th>所在地区</th><th>简称 / 曾用名</th><th>名单核验</th></tr></thead><tbody>'+
+    body+'</tbody></table></div>'+catalogPager(pages):
+    '<div class="empty">未找到匹配院校，请核对校名或地区。未识别的校名将进入待核实。</div>';
+}
+function catalogPager(pages) {
+  return '<div class="pager"><button class="button" data-turn="-1" '+(state.catalogPage===0?"disabled":"")+
+    '>上一页</button><span>'+(state.catalogPage+1)+' / '+pages+'</span><button class="button" data-turn="1" '+
+    (state.catalogPage+1>=pages?"disabled":"")+'>下一页</button></div>';
+}
 function listCatalog() {
+  if(state.catalogTab==="school")return listSchools(state.catalog.schools);
   if(!state.catalog) {$("#catalog-results").innerHTML='<p class="empty">专业目录尚未加载。</p>';return;}
   const data=state.catalog, input=state.query.trim().toLowerCase();
   const rows=Object.entries(data.majors).filter(([code,name]) => {
@@ -655,9 +705,7 @@ function listCatalog() {
     "<tr><td>"+escape(name)+"</td><td>"+escape(data.groups[code.slice(0,4)] || "—")+"</td><td>"+
     escape(data.disciplines[code.slice(0,2)])+"</td><td>"+escape(code)+"</td></tr>").join("");
   $("#catalog-results").innerHTML=body?'<div class="table-wrap"><table><thead><tr><th>标准专业名</th><th>专业类</th><th>学科门类</th><th>专业代码</th></tr></thead><tbody>'+
-    body+'</tbody></table></div><div class="pager"><button class="button" data-turn="-1" '+(state.catalogPage===0?"disabled":"")+
-    '>上一页</button><span>'+(state.catalogPage+1)+' / '+pages+'</span><button class="button" data-turn="1" '+
-    (state.catalogPage+1>=pages?"disabled":"")+'>下一页</button></div>':'<div class="empty">没有匹配的专业。</div>';
+    body+'</tbody></table></div>'+catalogPager(pages):'<div class="empty">没有匹配的专业。</div>';
 }
 function details(id) {
   const row=candidates().find(item=>item.id===id);
@@ -818,6 +866,12 @@ document.addEventListener("click", event=>{
   const page=button.dataset.page || button.dataset.go;
   if(page) navigate(page);
   if(button.dataset.id) details(button.dataset.id);
+  if(button.dataset.catalogTab) {
+    state.catalogTab=button.dataset.catalogTab;
+    state.catalogPage=0;
+    render();
+    document.querySelector('[data-catalog-tab="'+state.catalogTab+'"]')?.focus();
+  }
   if(button.dataset.turn) {state.catalogPage+=Number(button.dataset.turn);listCatalog();}
   if(button.dataset.confirmPlan) changeSnapshot("confirm");
   if(button.dataset.editRequest) ($("#core-lines") || $("#request"))?.focus();
@@ -926,6 +980,7 @@ content.addEventListener("change",event=>{
   }
   if(event.target.id==="report") {state.report=Number(event.target.value);render();}
   if(event.target.id==="status") {state.status=event.target.value;render();}
+  if(event.target.id==="school-region"){state.schoolRegion=event.target.value;state.catalogPage=0;listCatalog();}
   if(event.target.id==="discipline") {state.discipline=event.target.value;state.catalogPage=0;listCatalog();}
 });
 content.addEventListener("input",event=>{
@@ -940,6 +995,7 @@ content.addEventListener("input",event=>{
     }
     scheduleTaskParse(false);
   }
+  if(event.target.id==="school-query"){state.schoolQuery=event.target.value;state.catalogPage=0;listCatalog();}
   if(event.target.id==="query"){state.query=event.target.value;state.catalogPage=0;listCatalog();}
   if(typeof syncEditor==="function")syncEditor(event);
   if(event.target.id==="request") {
