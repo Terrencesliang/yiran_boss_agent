@@ -84,3 +84,37 @@ test("task parsing debounces, waits for IME, and ignores an older response", asy
   emit("change", "job", "另一岗位");
   assert.equal(result.innerHTML, "");
 });
+
+test("筛选状态与历史列表使用后台判定，失败时不展示联系入口", () => {
+  const run = {id:"r", action:"preview", status:"failed", status_label:"岗位切换失败",
+    error:"岗位下拉框未展开", result:{reason:"job_selection_unverified",summary:{checked:0,qualified:0}}};
+  const context=vm.createContext({
+    workspace:{runs:[run],runQuery:""},state:{previewRun:"r"},content:{addEventListener(){}},
+    operationPages:{},escape:String,button:String,phases:{completed:"已完成",failed:"执行失败"},
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname,"task-workflow.js"), "utf8"),context);
+  for(const html of [context.taskRunPanel(),context.productRunList()]) {
+    assert.match(html,/岗位切换失败/);
+    assert.doesNotMatch(html,/已完成|查看结果|打招呼/);
+  }
+  Object.assign(run,{status:"completed",status_label:null,result:{reason:"end_of_list",
+    task_action:"screen",summary:{checked:10,qualified:0}}});
+  assert.match(context.taskRunPanel(),/已完成，0 人符合要求/);
+});
+
+
+test("异常中止后运行详情不提供复核和联系按钮", () => {
+  const events={addEventListener(){}};
+  const context=vm.createContext({
+    labels:{}, document:events, content:events, $:()=>events, escape:String,
+    api:()=>new Promise(()=>{}), setInterval(){},
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname,"operations.js"), "utf8"),context);
+  const run={id:"r", action:"preview", status:"failed", error:"岗位发生变化", result:{shortlist:["demo"]}};
+  const html=context.renderRun(run,"body");
+  assert.match(html,/岗位发生变化/);
+  assert.doesNotMatch(html,/review-run|greet-form/);
+  Object.assign(run,{status:"completed",error:null});
+  context.output=()=> "";
+  assert.match(context.renderRun(run,"body"),/greet-form/);
+});

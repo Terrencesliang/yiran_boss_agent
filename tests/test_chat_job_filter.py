@@ -176,3 +176,81 @@ def test_dropdown_does_not_guess_current_job(browser):
     result = client.switch_job_filter("岗位 15", "chat-fixture.html")
     assert result["reason"] == "job_selection_unknown" and result["attempts"] == 0
     assert client._evaluate_json(ws, "({clicks:document.body.dataset.clicks})")["clicks"] == "0"
+
+
+def test_recommend_retry_and_scroll_by_id(browser):
+    client, ws = browser
+    render_menu(client, ws, setup="""
+      [...menu.children].forEach((el,i) => {
+        el.className = 'job-item';
+        el.setAttribute('value', String(i+1));
+      });
+      menu.firstChild.innerText = menu.lastChild.innerText = '服饰（深圳）+双休';
+      button.dataset.opens = 0;
+      button.onclick = () => {
+        if (++button.dataset.opens < 2) return;
+        button.setAttribute('aria-expanded','true');
+        setTimeout(() => { menu.hidden = false; }, 1100);
+      };
+      menu.onclick = event => {
+        document.body.dataset.clicks++;
+        const item = event.target.closest('li');
+        button.innerText = item.innerText;
+        menu.hidden = true;
+        button.setAttribute('aria-expanded','false');
+        setTimeout(() => { item.classList.add('curr'); }, 350);
+      };
+    """)
+    sync = client.capture_recommend_job_filter_options("chat-fixture.html")
+    assert sync["attempts"] == 2 and len(sync["jobRecords"]) == 20
+    target = "服饰（深圳）+双休"
+    ambiguous = client.switch_recommend_job_filter(target, "chat-fixture.html", exact=True)
+    assert not ambiguous["switched"] and ambiguous["reason"] == "option_ambiguous"
+    result = client.switch_recommend_job_filter(target, "chat-fixture.html", exact=True, expected_job_id="20")
+    assert result["switched"] and result["jobId"] == "20" and result["selected"] == target
+    assert client._evaluate_json(ws, "({n:+document.body.dataset.clicks})")["n"] == 1
+
+
+@pytest.mark.parametrize("failure,reason", [
+    ("open", "dropdown_open_failed"), ("name", "option_not_found"),
+    ("id", "job_id_mismatch"), ("readback", "job_switch_unverified"), ("wrong_id", "job_id_mismatch"),
+])
+def test_recommend_stops_on_unverified_selection(monkeypatch, failure, reason):
+    from unittest.mock import Mock
+    client = ChromeDebugClient("http://localhost")
+    client.list_pages = Mock(return_value=[{"url": "https://www.zhipin.com/web/chat/recommend",
+                                           "webSocketDebuggerUrl": "ws://test"}])
+    client._dispatch_mouse_click = Mock()
+    state = {"selected": "旧岗位", "trigger": {"x": 12, "y": 10}, "opened": failure != "open", "options": []}
+    if state["opened"]:
+        state["options"].append({"text": "其他" if failure == "name" else "运营",
+                                 "jobId": "A" if failure == "id" else "B", "x": 10, "y": 30})
+    if failure == "wrong_id":
+        client._dispatch_mouse_click.side_effect = lambda *args: state.update(
+            opened=False, selected="运营", jobId="A", options=[])
+    client._recommend_job_filter_state = Mock(return_value=state)
+    clock = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    result = client.switch_recommend_job_filter("运营", exact=True, expected_job_id="B")
+    assert not result["switched"] and result["reason"] == reason
+    assert client._dispatch_mouse_click.call_count == {"open": 3, "readback": 3, "wrong_id": 1}.get(failure, 0)
+
+
+def test_recommend_verified_selection_skips_click_and_rejects_redirect(monkeypatch):
+    from unittest.mock import Mock
+    client = ChromeDebugClient("http://localhost")
+    client._recommend_page_id = "active"
+    page = {"id": "active", "type": "page", "url": "https://www.zhipin.com/web/chat/recommend",
+            "webSocketDebuggerUrl": "ws://test"}
+    monkeypatch.setattr(client, "list_pages", lambda: [page, {**page, "id": "other",
+                                                             "url": "https://www.zhipin.com/web/chat/recommend"}])
+    client._recommend_job_filter_state = Mock(return_value={"selected": "运营", "jobId": "A", "opened": False})
+    client._dispatch_mouse_click = Mock()
+    result = client.switch_recommend_job_filter("运营", exact=True, expected_job_id="A")
+    assert result["switched"] and result["alreadySelected"]
+    page["url"] = "https://www.zhipin.com/web/user/"
+    assert not client.has_recommend_session("/web/chat/recommend")
+    with pytest.raises(ValueError, match="session_expired"):
+        client.switch_recommend_job_filter("运营", exact=True, expected_job_id="A")
+    client._dispatch_mouse_click.assert_not_called()

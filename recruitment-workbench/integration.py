@@ -95,6 +95,48 @@ class ChatFilterError(ValueError):
             self.diagnostics = {key: switch[key] for key in fields if key in switch}
 
 
+# 筛选任务有报告并不代表执行成功。仅允许明确的正常结束原因进入后续联系流程。
+PREVIEW_COMPLETED = {"check_limit_reached", "contact_target_reached", "end_of_list",
+                     "no_new_candidates", "scroll_limit_reached"}
+JOB_SWITCH_ERRORS = {
+    "trigger_not_found": "未找到岗位下拉框",
+    "trigger_obstructed": "岗位下拉框被遮挡",
+    "trigger_unstable": "岗位下拉框位置不稳定",
+    "dropdown_open_failed": "岗位下拉框未展开",
+    "dropdown_loading_timeout": "岗位列表加载超时",
+    "option_not_found": "未找到目标岗位，请重新同步岗位",
+    "option_ambiguous": "无法唯一确定目标岗位",
+    "option_obstructed": "目标岗位不可见或被遮挡",
+    "job_id_mismatch": "岗位 ID 不匹配，请重新同步岗位",
+    "job_switch_unverified": "岗位切换后回读超时",
+}
+
+
+def preview_outcome(result):
+    reason = result.get("reason")
+    if not isinstance(reason, str):
+        reason = ""
+    if reason in PREVIEW_COMPLETED:
+        return {"status": "completed"}
+    if reason in {"session_expired", "page_challenge_detected"}:
+        return {"status": "interrupted", "status_label": "等待处理",
+                "error": "请在 BOSS 完成登录或安全验证后重新筛选。"}
+    if reason in {"job_selection_unverified", "recommend_job_filter_not_ready", "job_context_changed"}:
+        detail = (result.get("job_filter_diagnostics") or {}).get("reason")
+        message = {"job_context_changed": "筛选期间岗位发生变化",
+                   "recommend_job_filter_not_ready": "岗位下拉框未就绪"}.get(
+                       reason, JOB_SWITCH_ERRORS.get(detail, "未能核实所选岗位"))
+        return {"status": "failed", "status_label": "岗位切换失败", "error": message + "，本轮已停止。"}
+    if reason in {"send_unconfirmed", "send_state_unverified", "prior_send_unconfirmed"}:
+        return {"status": "failed", "status_label": "发送结果待核实",
+                "error": "未能确认招呼是否已发出。请先检查 BOSS 沟通记录，避免重复发送。"}
+    if reason in {"existing_page_filters_require_reset", "page_filters_unverified"}:
+        return {"status": "failed", "status_label": "筛选条件校验失败",
+                "error": "请在 BOSS 推荐牛人页清空已有筛选条件，检查筛选选项和权限后重试。"}
+    return {"status": "failed", "status_label": "执行异常",
+            "error": f"筛选异常停止（{reason or '未返回停止原因'}），请检查 BOSS 页面和运行记录。"}
+
+
 def stamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -153,6 +195,9 @@ class Workbench:
                 self.state["runs"].append(run)
         resume = []
         for run in self.state["runs"]:
+            # 旧版本将带停止原因的异常预览标记为已完成，恢复时同步纠正。
+            if run["action"] == "preview" and run["status"] == "completed" and isinstance(run.get("result"), dict):
+                run.update(preview_outcome(run["result"]))
             if run["status"] == "queued" and run.get("_snapshot_execution"):
                 resume.append(run)
                 continue
@@ -740,6 +785,8 @@ class Workbench:
                 if run.get("_abandoned"):
                     return
                 run.update(status="failed", error=str(error), finished=stamp())
+                if run["action"] in {"preview", "sync"} and str(error) == "session_expired":
+                    run.update(preview_outcome({"reason": "session_expired"}))
                 if isinstance(error, ChatFilterError) and error.diagnostics:
                     run["job_filter_diagnostics"] = error.diagnostics
                 run.pop("progress", None)
@@ -748,7 +795,8 @@ class Workbench:
         with self.lock:
             if run.get("_abandoned"):
                 return
-            run.update(status="completed", result=result, finished=stamp())
+            outcome = preview_outcome(result) if run["action"] == "preview" else {"status": "completed"}
+            run.update(**outcome, result=result, finished=stamp())
             run.pop("progress", None)
             self.persist()
 
@@ -1207,9 +1255,10 @@ class Workbench:
         for extra_key in ("match_tier", "core_ratio", "bonus_ratio", "core_circuit_broken"):
             if extra_key in row:
                 decision[extra_key] = row[extra_key]
-        # 核心熔断时 row["soft_preferences"] 为空，按实际评估结果 zip 避免 strict=True 报错
+        # 每组只有一条顶层判定，原文保存在子条件中。熔断时跳过未评估的加分项。
         decision["conditions"] = [
-            {"requirement": rule.source or finding["field"], "kind": kind, "status": finding["status"],
+            {"requirement": next((leaf.source for leaf in iter_criteria(rule) if leaf.source), finding["field"]),
+             "kind": kind, "status": finding["status"],
              "reason": finding["reason"], "evidence": [item["quote"][:300] for item in finding["evidence"][:3]]}
             for kind, rules, findings in (
                 ("core", task.hard_filters, row["hard_filters"]),
@@ -1282,6 +1331,7 @@ class Workbench:
                 json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
             buckets = ("ranked_candidates", "review_candidates", "rejected_candidates", "capture_failed_candidates")
             return {**audit, "summary":result["summary"],"reason":result["stop_reason"],"job":result["job"],
+                    **({"job_filter_diagnostics": result["job_filter_diagnostics"]} if "job_filter_diagnostics" in result else {}),
                     **({"inline_greetings": result["inline_greetings"]} if "inline_greetings" in result else {}),
                     "task_action":(result.get("task") or {}).get("action"),
                     "shortlist":[] if "inline_greetings" in result else result["contact_preview"],
@@ -1334,7 +1384,8 @@ class Workbench:
             if open_management_jobs:
                 snapshot = client.capture_recommend_job_filter_options(open_if_missing=True)
                 if not snapshot.get("mock") and not (snapshot.get("opened") and snapshot.get("options")):
-                    raise ValueError("岗位下拉列表未成功读取。请打开 BOSS「推荐牛人」后重试。")
+                    detail = JOB_SWITCH_ERRORS.get(snapshot.get("reason"), "岗位下拉列表未成功读取")
+                    raise ValueError(f"{detail}。请打开 BOSS「推荐牛人」后重试。")
                 for record in snapshot.get("jobRecords", []):
                     # 将推荐页岗位选项与职位管理页记录进行匹配核验
                     matched = match_recommend_job_to_management(record.get("text", ""), management_jobs)
@@ -1547,6 +1598,13 @@ if __name__ == "__main__":
 
     with TemporaryDirectory() as directory:
         desk = Workbench(Path(directory), Path(directory), "mock://test", mock_dir=Path(directory))
+        sample = desk.new_greeting_task({"job": "测试", "criteria": "本科或硕士", "preferences": ""})
+        with patch("__main__.with_recognized_resume", side_effect=lambda resume, *args: (resume, {}, "completed")):
+            print("组合条件", desk.evaluate_new_greeting(sample, "demo", "学历：本科")["decision"]["conditions"])
+        with patch.object(desk, "operation", return_value={"reason": "job_selection_unverified"}):
+            demo_run = {"id": "demo", "action": "preview"}
+            desk.perform(demo_run, {})
+            print("岗位核验", demo_run)
         print(desk.auto_greet_task(parse_recruitment_task("全日制本科，检查30份简历"), True))
         with patch.dict(os.environ, BOSS_AGENT_LLM_MODEL="mock"), patch("__main__._request_json_completion") as request:
             desk.recognize_resume({"resume": {"dom": "示例大学 本科 2022-2026"}})

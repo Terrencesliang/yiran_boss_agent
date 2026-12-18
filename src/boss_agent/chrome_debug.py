@@ -1193,7 +1193,22 @@ class ChromeDebugClient:
         if not any(page.get("webSocketDebuggerUrl") == websocket_url for page in pages):
             raise ValueError("当前任务使用的 BOSS 沟通标签页已关闭或不可用")
 
-    def _open_chat_job_menu(self, websocket_url: str, target: str = "") -> dict[str, Any]:
+    def _check_recommend_tab(self, websocket_url: str) -> None:
+        pages = self.list_pages()
+        if self._recommend_page_id:
+            pages = [self._select_page(pages, "/web/chat/recommend")]
+        page = next((page for page in pages if page.get("webSocketDebuggerUrl") == websocket_url), None)
+        if not page:
+            raise ValueError("推荐牛人标签页已关闭或不可用")
+        if self._is_zhipin_page(page):
+            path = urlsplit(page["url"]).path.rstrip("/")
+            if self._is_zhipin_auth_or_verify_path(path):
+                raise ValueError("session_expired")
+            if path not in {"/web/chat/recommend", "/web/boss/recommend"}:
+                raise ValueError("pinned_recommendation_tab_unavailable")
+
+    def _open_chat_job_menu(self, websocket_url: str, target: str = "", *, recommend: bool = False,
+                            expected_job_id: str | None = None, exact: bool = True) -> dict[str, Any]:
         """只对确认关闭且坐标稳定的下拉框重试，展开与加载共用时间预算。"""
         started = time.monotonic()
         deadline = started + 6
@@ -1201,20 +1216,33 @@ class ChromeDebugClient:
         retry_at = started
         attempts = 0
         previous = None
+        read_state = self._recommend_job_filter_state if recommend else self._chat_job_filter_state
+        check_tab = self._check_recommend_tab if recommend else self._check_chat_tab
         while True:
-            state = self._chat_job_filter_state(websocket_url)
+            state = read_state(websocket_url)
             now = time.monotonic()
             trigger = state.get("trigger")
-            options = state["options"]
-            ready = state["opened"] and not state.get("loading")
+            options = state.get("options", [])
+            ready = state.get("opened") and not state.get("loading")
             reason = None
-            if ready and any(not target or item["text"] == target for item in options):
+            # 缺少预期 ID 时必须展开列表排除同名岗位，不能只凭已选文字放行。
+            if (recommend and target and expected_job_id is not None and not state.get("opened")
+                    and not state.get("loading") and state.get("selected") == target
+                    and state.get("jobId") == expected_job_id):
+                matches = []
                 break
-            if state["opened"] or state.get("loading"):
+            labels = [item for item in options if not target or item["text"] == target
+                      or (not exact and target in item["text"])]
+            matches = [item for item in labels if expected_job_id is None or item.get("jobId") == expected_job_id]
+            if ready and matches:
+                break
+            if state.get("opened") or state.get("loading"):
                 # 展开动画和空列表加载期间再次点击会把菜单收起。
                 reason = "option_not_found" if ready and options else "dropdown_loading_timeout"
+                if ready and labels and not matches:
+                    reason = "job_id_mismatch"
                 previous = None
-            elif target == "全部职位" and state["selected"] == target:
+            elif not recommend and target == "全部职位" and state["selected"] == target:
                 break
             elif not trigger:
                 reason = "trigger_obstructed" if state.get("trigger_found") else "trigger_not_found"
@@ -1234,11 +1262,12 @@ class ChromeDebugClient:
             if remaining <= 0:
                 break
             time.sleep(min(0.15, remaining))
-            self._check_chat_tab(websocket_url)
+            check_tab(websocket_url)
         return {
-            "selected": state["selected"], "opened": state["opened"], "options": options,
+            "selected": state.get("selected", ""), "opened": bool(state.get("opened")), "options": options,
+            **({"jobId": state.get("jobId"), "matches": matches} if recommend else {}),
             "attempts": attempts, "elapsed_ms": round((time.monotonic() - started) * 1000),
-            "trigger_found": bool(state.get("trigger_found", trigger)), "dropdown_opened": state["opened"],
+            "trigger_found": bool(state.get("trigger_found", trigger)), "dropdown_opened": bool(state.get("opened")),
             "option_count": len(options), **({"reason": reason} if reason else {}),
         }
 
@@ -1290,16 +1319,26 @@ class ChromeDebugClient:
 
         self._dispatch_mouse_click(websocket_url, hit["x"], hit["y"])
         result["clickPoint"] = {"x": hit["x"], "y": hit["y"]}
+        return self._verify_job_selection(websocket_url, target, result)
+
+    def _verify_job_selection(self, websocket_url, target, result, *, recommend=False, expected_job_id=None):
+        """等菜单关闭后回读，推荐页同时校验平台岗位标识。"""
         deadline = time.monotonic() + 2
+        read_state = self._recommend_job_filter_state if recommend else self._chat_job_filter_state
+        check_tab = self._check_recommend_tab if recommend else self._check_chat_tab
         while True:
-            verified = self._chat_job_filter_state(websocket_url)
-            result.update(selected=verified["selected"], opened=verified["opened"])
-            if verified["selected"] == target and not verified["opened"] and not verified.get("loading"):
+            verified = read_state(websocket_url)
+            result.update(selected=verified.get("selected", ""), opened=bool(verified.get("opened")))
+            if recommend:
+                result["jobId"] = verified.get("jobId")
+            mismatch = expected_job_id is not None and verified.get("jobId") != expected_job_id
+            if result["selected"] == target and not mismatch and not result["opened"] and not verified.get("loading"):
                 return {**result, "switched": True}
             if time.monotonic() >= deadline:
-                return {**result, "reason": "job_switch_unverified"}
+                reason = "job_id_mismatch" if result["selected"] == target and mismatch else "job_switch_unverified"
+                return {**result, "reason": reason}
             time.sleep(0.1)
-            self._check_chat_tab(websocket_url)
+            check_tab(websocket_url)
 
     def traverse_job_search(
         self,
@@ -2231,17 +2270,12 @@ class ChromeDebugClient:
                 websocket_url = page.get("webSocketDebuggerUrl")
                 if not websocket_url:
                     raise ValueError("Selected page does not have webSocketDebuggerUrl")
-                state = self._recommend_job_filter_state(websocket_url)
 
-            # 若岗位下拉菜单尚未展开则点击触发器并等待选项渲染
-            if websocket_url and not state.get("opened") and state.get("trigger"):
-                trigger = state["trigger"]
-                self._dispatch_mouse_click(websocket_url, trigger["x"], trigger["y"])
-                for _ in range(15):
-                    time.sleep(0.2)
-                    state = self._recommend_job_filter_state(websocket_url)
-                    if state.get("opened") and state.get("options"):
-                        break
+            if websocket_url:
+                self._check_recommend_tab(websocket_url)
+                state = self._open_chat_job_menu(websocket_url, recommend=True)
+            if state.get("reason"):
+                state["options"] = []
         finally:
             # 关闭本次临时新建的推荐牛人标签页
             self._close_debug_tab(created_tab_id)
@@ -2250,6 +2284,7 @@ class ChromeDebugClient:
             "selected": state.get("selected", ""),
             "opened": state.get("opened", False),
             "options": list(dict.fromkeys(option["text"] for option in state.get("options", []) if option.get("text"))),
+            **{key: state[key] for key in ("reason", "attempts", "elapsed_ms") if key in state},
             "jobRecords": [{"text": option["text"], "jobId": option.get("jobId")}
                            for option in state.get("options", []) if option.get("text")],
         }
@@ -2277,63 +2312,47 @@ class ChromeDebugClient:
             raise ValueError("Selected page does not have webSocketDebuggerUrl")
 
         target = " ".join(job_text.split())
-        state = self._recommend_job_filter_state(websocket_url)
-        if exact and expected_job_id is None and target in state.get("duplicateLabels", []):
-            return {"switched": False, "reason": "job_label_ambiguous"}
-        if state.get("selected") == target and (expected_job_id is None or state.get("jobId") == expected_job_id):
-            return {
-                "switched": True,
-                "jobText": job_text,
-                "selected": state.get("selected", ""),
-                "alreadySelected": True,
-                "jobId": state.get("jobId"),
-                "options": [option.get("text", "") for option in state.get("options", []) if option.get("text")],
-            }
-
-        if not state.get("opened"):
-            trigger = state.get("trigger")
-            if not trigger:
-                return {
-                    "switched": False,
-                    "jobText": job_text,
-                    "selected": state.get("selected", ""),
-                    "reason": "trigger_not_found",
-                    "options": [option.get("text", "") for option in state.get("options", []) if option.get("text")],
-                }
-            self._dispatch_mouse_click(websocket_url, trigger["x"], trigger["y"])
-            time.sleep(0.5)
-            state = self._recommend_job_filter_state(websocket_url)
-
-        if exact and expected_job_id is None and target in state.get("duplicateLabels", []):
-            return {"switched": False, "reason": "job_label_ambiguous"}
-        options = state.get("options", [])
-        matches = [item for item in options
-                   if (item.get("text") == target or (not exact and target in str(item.get("text") or "")))
-                   and (expected_job_id is None or item.get("jobId") == expected_job_id)]
-        option = matches[0] if matches and (expected_job_id is None or len(matches) == 1) else None
-        if not option:
-            return {
-                "switched": False,
-                "jobText": job_text,
-                "selected": state.get("selected", ""),
-                "opened": state.get("opened", False),
-                "reason": "option_not_found",
-                "options": [item.get("text", "") for item in options if item.get("text")],
-            }
-
-        self._dispatch_mouse_click(websocket_url, option["x"], option["y"])
-        time.sleep(1.0)
-        verified = self._recommend_job_filter_state(websocket_url)
-        return {
-            "switched": (verified.get("selected") == target or (not exact and target in str(verified.get("selected") or "")))
-            and (expected_job_id is None or verified.get("jobId") == expected_job_id),
-            "jobText": job_text,
-            "selected": verified.get("selected", ""),
-            "jobId": verified.get("jobId"),
-            "opened": verified.get("opened", False),
-            "options": [item.get("text", "") for item in verified.get("options", []) if item.get("text")]
-            or [item.get("text", "") for item in options if item.get("text")],
-        }
+        if not target:
+            return {"switched": False, "jobText": job_text, "reason": "option_not_found"}
+        self._check_recommend_tab(websocket_url)
+        started = time.monotonic()
+        attempts = 0
+        for selection in range(3):
+            state = self._open_chat_job_menu(websocket_url, target, recommend=True, exact=exact,
+                                             expected_job_id=expected_job_id)
+            attempts += state["attempts"]
+            matches = state.pop("matches")
+            result = {**state, "jobText": job_text, "switched": False, "attempts": attempts,
+                      "selection_attempts": selection, "options": [item["text"] for item in state["options"]]}
+            if state.get("reason"):
+                break
+            if not state["opened"]:
+                result.update(switched=True, alreadySelected=selection == 0)
+                break
+            if len(matches) != 1:
+                result["reason"] = "option_ambiguous"
+                break
+            option = matches[0]
+            if exact and not option.get("jobId"):
+                result["reason"] = "job_id_mismatch"
+                break
+            # 长列表必须在滚动后重新定位，不能点击滚动前的坐标。
+            if not option.get("clickable", True):
+                refreshed = self._recommend_job_filter_state(websocket_url, reveal=option)
+                visible = [item for item in refreshed["options"] if item["text"] == option["text"]
+                           and item.get("jobId") == option.get("jobId")]
+                if len(visible) != 1 or not visible[0].get("clickable"):
+                    result["reason"] = "option_obstructed"
+                    break
+                option = visible[0]
+            self._dispatch_mouse_click(websocket_url, option["x"], option["y"])
+            result["selection_attempts"] = selection + 1
+            result = self._verify_job_selection(websocket_url, option["text"], result, recommend=True,
+                                                expected_job_id=expected_job_id or option.get("jobId"))
+            if result["switched"] or result.get("reason") == "job_id_mismatch":
+                break
+        result["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+        return result
 
     def close_attachment_preview(self, url_contains: str | None = None) -> dict[str, Any]:
         if self.mock_dir is not None:
@@ -4127,9 +4146,9 @@ class ChromeDebugClient:
         params = json.dumps({"target": target, "reveal": reveal}, ensure_ascii=False)
         return self._evaluate_json(websocket_url, f"{expression}({params})")
 
-    def _recommend_job_filter_state(self, websocket_url: str) -> dict[str, Any]:
+    def _recommend_job_filter_state(self, websocket_url: str, *, reveal: dict | None = None) -> dict[str, Any]:
         expression = r"""
-(() => {
+((reveal) => {
   const frame = document.querySelector('iframe[src*="/web/frame/recommend"]');
   const doc = frame?.contentDocument || document;
   const win = doc.defaultView || window;
@@ -4142,8 +4161,8 @@ class ChromeDebugClient:
     const style = win.getComputedStyle(el);
     return rect.width > 0
       && rect.height > 0
-      && rect.bottom >= 0
-      && rect.right >= 0
+      && !el.closest('[hidden],[aria-hidden="true"]')
+      && (!el.checkVisibility || el.checkVisibility({checkOpacity:true}))
       && style.display !== 'none'
       && style.visibility !== 'hidden'
       && Number(style.opacity || 1) > 0.05;
@@ -4161,6 +4180,13 @@ class ChromeDebugClient:
     };
   }
 
+  function clickable(el) {
+    if (!el || el.matches('[disabled],[aria-disabled="true"],.disabled')) return false;
+    const {x,y} = center(el);
+    return (!frame || document.elementFromPoint(x,y) === frame)
+      && el.contains(doc.elementFromPoint(x-frameRect.left,y-frameRect.top));
+  }
+
   const text = (el) => norm(el?.innerText || el?.textContent || '');
   const triggerSelectors = [
     '.job-selecter-wrap .ui-dropmenu-label',
@@ -4171,14 +4197,14 @@ class ChromeDebugClient:
   ];
   const triggers = triggerSelectors
     .flatMap((selector) => Array.from(doc.querySelectorAll(selector)))
-    .filter((el) => isVisible(el) && text(el))
+    .filter(isVisible)
     .sort((a, b) => {
       const ar = a.getBoundingClientRect();
       const br = b.getBoundingClientRect();
       return (br.top < 160 ? 1 : 0) - (ar.top < 160 ? 1 : 0) || ar.top - br.top;
     });
   const trigger = triggers[0] || null;
-  const selectedNode = doc.querySelector('.dropmenu-label.chat-select-job') || trigger;
+  const selectedNode = trigger?.querySelector('.dropmenu-label.chat-select-job') || trigger;
   const selected = text(selectedNode)
     || text(trigger)
     || '';
@@ -4188,8 +4214,12 @@ class ChromeDebugClient:
   const jobIdentity = (el) => el?.getAttribute('data-job-id')
     || (el?.matches('li.job-item') && jobMenu?.contains(el) ? el.getAttribute('value') : null);
   // The selected item stays marked even when the menu is collapsed.
-  const activeItems = Array.from(jobMenu?.querySelectorAll('li.job-item.curr') || []);
+  const activeItems = Array.from(jobMenu?.querySelectorAll('li.job-item.curr,li.job-item.active,li[aria-selected="true"]') || []);
   const activeItem = activeItems.length === 1 && text(activeItems[0]) === selected ? activeItems[0] : null;
+  if (reveal) {
+    const matches = optionNodes.filter(el => isVisible(el) && text(el) === reveal.text && jobIdentity(el) === reveal.jobId);
+    if (matches.length === 1) matches[0].scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+  }
   const seen = new Set();
   const duplicateLabels = new Set();
   const options = [];
@@ -4201,21 +4231,26 @@ class ChromeDebugClient:
       duplicateLabels.add(value);
     }
     seen.add(value);
-    options.push({ text: value, jobId: jobIdentity(el), ...center(el) });
+    options.push({ text: value, jobId: jobIdentity(el), clickable:clickable(el), ...center(el) });
   }
 
+  const expanding = trigger?.closest('.ui-dropmenu-visible,[aria-expanded="true"]');
+  const busy = jobMenu?.matches('[aria-busy="true"]') || jobMenu?.querySelector('[aria-busy="true"]');
+  const opened = options.length > 0 || Array.from(jobMenu?.querySelectorAll('.ui-dropmenu-list') || []).some(isVisible);
   return JSON.stringify({
     selected,
     jobId: selectedNode?.closest('[data-job-id]')?.getAttribute('data-job-id') || jobIdentity(activeItem) || null,
     duplicateLabels: [...duplicateLabels],
-    opened: options.length > 0,
-    trigger: trigger && isVisible(trigger) ? center(trigger) : null,
+    opened, loading:Boolean(busy || (!opened && expanding)),
+    trigger_found:Boolean(trigger),
+    trigger:clickable(trigger) ? center(trigger) : null,
     options,
     frameUrl: frame?.src || ''
   });
-})()
+})
 """.strip()
-        return self._evaluate_json(websocket_url, expression)
+        params = {"text": reveal["text"], "jobId": reveal.get("jobId")} if reveal else None
+        return self._evaluate_json(websocket_url, f"{expression}({json.dumps(params)})")
 
     def _recommend_results_signature(self, websocket_url: str) -> dict[str, Any]:
         expression = r"""
@@ -4652,10 +4687,10 @@ class ChromeDebugClient:
         """判断推荐页还在不在：被踢回登录页就说明会话失效。"""
         if self.mock_dir is not None:
             return True
-        page = next((item for item in self.list_pages() if url_contains in item.get("url", "")), None)
-        if page is None:
-            return False
-        return "/web/user" not in page.get("url", "")
+        return any((self._recommend_page_id is None or item.get("id") == self._recommend_page_id)
+                   and url_contains in item.get("url", "")
+                   and not self._is_zhipin_auth_or_verify_path(urlsplit(item["url"]).path)
+                   for item in self.list_pages())
 
     def has_recommend_challenge(self, url_contains: str) -> bool:
         if self.mock_dir is not None:
@@ -4691,7 +4726,9 @@ class ChromeDebugClient:
             return True
         page = self._select_page(self.list_pages(), url_contains=url_contains)
         state = self._recommend_job_filter_state(page["webSocketDebuggerUrl"])
-        return state.get("selected") == " ".join(expected.split()) and (job_id is None or state.get("jobId") == job_id)
+        return (not state.get("opened") and not state.get("loading")
+                and state.get("selected") == " ".join(expected.split())
+                and (job_id is None or state.get("jobId") == job_id))
 
     def wait_for_recommend_job_filter_ready(
         self,
@@ -5964,6 +6001,9 @@ class ChromeDebugClient:
         if self._recommend_page_id is not None:
             for page in pages:
                 url = urlsplit(page.get("url", ""))
+                if (page.get("id") == self._recommend_page_id and self._is_zhipin_page(page)
+                        and self._is_zhipin_auth_or_verify_path(url.path)):
+                    raise ValueError("session_expired")
                 if (page.get("id") == self._recommend_page_id and url.scheme == "https" and url.hostname == "www.zhipin.com"
                         and url.path.rstrip("/") in {"/web/chat/recommend", "/web/boss/recommend"}):
                     return page
@@ -9443,3 +9483,10 @@ if __name__ == "__main__":
         open_menu if demo._dispatch_mouse_click.call_count == 2 else closed_menu
     )
     print("展开重试", demo.capture_job_filter_options("/web/chat/index"))
+
+    demo_tab["url"] = "https://www.zhipin.com/web/chat/recommend"
+    demo._recommend_job_filter_state = Mock(side_effect=[
+        {**open_menu, "options": [{"text": "客服", "jobId": "B", "x": 50, "y": 80}]},
+        {"selected": "客服", "jobId": "B", "opened": False},
+    ])
+    print("推荐页回读", demo.switch_recommend_job_filter("客服", exact=True, expected_job_id="B"))

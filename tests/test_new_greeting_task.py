@@ -130,6 +130,25 @@ class TestNewGreetingTask(unittest.TestCase):
                 desk.new_greeting_task(payload)
 
 
+def test_grouped_greeting_preserves_one_finding_per_requirement(tmp_path, monkeypatch):
+    desk = Workbench(tmp_path, ROOT, "mock://test", mock_dir=tmp_path)
+    monkeypatch.setattr("integration.with_recognized_resume", lambda resume, *args: (resume, {}, "completed"))
+    monkeypatch.setattr("integration.with_recognized_resume_for_task", lambda resume, *args: (resume, {}, "completed"))
+    for first in ["本科或硕士", "不接受大专", "全日制本科及计算机相关专业或双一流院校无专业限制"]:
+        task = desk.new_greeting_task({"job": "运营", "criteria": first + "\n熟悉Excel",
+                                       "preferences": "熟悉SQL或熟悉Python"})
+        decision = desk.evaluate_new_greeting(task, "demo", "学历：本科")["decision"]
+        assert [(row["kind"], row["requirement"]) for row in decision["conditions"]] == [
+            ("core", first), ("core", "熟悉Excel"), ("bonus", "熟悉SQL或熟悉Python")]
+        if first in {"本科或硕士", "不接受大专"}:
+            assert decision["conditions"][0]["status"] == "PASS"
+    matrix = desk.new_greeting_task({"job": "运营", "criteria": "本科或硕士", "decision_mode": "matrix",
+                                     "preferences": "熟悉SQL或熟悉Python"})
+    decision = desk.evaluate_new_greeting(matrix, "demo", "学历：本科")["decision"]
+    assert decision["conditions"][0]["status"] == "PASS"
+    assert decision["conditions"][1]["requirement"] == "熟悉SQL或熟悉Python"
+
+
 if __name__ == "__main__":
     # 支持直接执行本测试文件
     unittest.main()

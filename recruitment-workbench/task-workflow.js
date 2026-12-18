@@ -140,26 +140,23 @@ function taskRunPanel() {
   if(!run)return state.previewRun?'<p class="subtitle">正在读取本次运行状态…</p>':"";
   const summary=run.result?.summary;
   const offline=workspace.connection==="offline";
-  const filterMessage={
-    existing_page_filters_require_reset:"BOSS 页面仍有上次的筛选条件。请在「推荐牛人」清空后再筛一轮。",
-    page_filters_unverified:"BOSS 筛选条件未通过核验，本轮已停止。请检查账号权限、页面选项和已有筛选条件。",
-  }[run.result?.reason];
+  const label=run.status_label || phases[run.status] || run.status;
   const isRunning=["queued","running"].includes(run.status);
-  const isCompleted=run.status==="completed" && !filterMessage;
+  const isCompleted=run.status==="completed";
   const isFailed=run.status==="failed";
   const errInfo=isFailed || run.status==="interrupted"?friendlyRunError(run.error):{text:"",needSettings:false,raw:""};
-  const message=run.status==="completed"?(filterMessage || "本轮筛选已完成，可点击下方按钮查看候选人名单。"):
+  const message=isCompleted?(summary?.qualified===0?"本轮筛选已完成，0 人符合要求。":"本轮筛选已完成，可点击下方按钮查看候选人名单。"):
     offline && isRunning?"本地服务已断开，无法确认本轮是否仍在执行。":
     run.status==="running"?"正在 BOSS 推荐牛人页面逐位核验候选人，可随时中断。":
     run.status==="queued"?"任务已提交，正在排队等待执行。":errInfo.text;
-  const type=filterMessage?"UNKNOWN":isCompleted?"PASS":isFailed?"FAIL":"UNKNOWN";
+  const type=isCompleted?"PASS":isFailed?"FAIL":"UNKNOWN";
   const toneClass=isCompleted?"is-pass":isFailed?"is-fail":isRunning?"is-running":"is-warn";
   const hasReq=Boolean(state.job && (typeof combinedRequest==="function"?combinedRequest().trim():state.request.trim()));
   const repeat=["completed","failed","interrupted"].includes(run.status) && hasReq?
     '<button type="button" class="button" data-repeat-preview'+(state.plan?.pending?' disabled':'')+'>再筛一轮</button>':"";
   const settingsBtn=errInfo.needSettings?'<button type="button" class="button is-primary" data-go="settings">前往系统设置</button>':"";
   const dismissBtn=!isRunning?'<button type="button" class="task-run-close" data-dismiss-run aria-label="收起">×</button>':"";
-  const metrics=isCompleted && summary?'<div class="task-run-metrics">'+
+  const metrics=summary && (isCompleted || summary.checked>0)?'<div class="task-run-metrics">'+
     '<span>已检查 <strong>'+escape(summary.checked ?? 0)+'</strong> 位</span>'+
     '<span>符合要求 <strong class="is-pass">'+escape(summary.qualified ?? 0)+'</strong> 位</span>'+
     (Number.isFinite(summary.actual_successful_contacts)?'<span>已打招呼 <strong>'+escape(summary.actual_successful_contacts)+'</strong> 位</span>':'')+
@@ -170,7 +167,7 @@ function taskRunPanel() {
     '<div class="task-run-head">'+
       '<div class="task-run-meta"><span class="task-run-dot" aria-hidden="true"></span><div><h2>筛选执行状态</h2><p>'+
         escape((run.job || "当前岗位")+timeText)+'</p></div></div>'+
-      '<div class="task-run-right"><span class="pill '+type+'">'+escape(filterMessage?"已停止":phases[run.status] || run.status)+'</span>'+dismissBtn+'</div>'+
+      '<div class="task-run-right"><span class="pill '+type+'">'+escape(label)+'</span>'+dismissBtn+'</div>'+
     '</div>'+
     '<div class="task-run-body">'+
       (offline?'<div class="notice"><strong>本地服务已断开</strong><p>下面的状态可能已经过期。恢复连接后工作台会重新核对这一轮。</p></div>':"")+
@@ -278,12 +275,12 @@ async function startTaskPreview() {
 function productRunList() {
   if(!workspace.runs.length)return '<p class="empty">暂无运行记录。<button class="button" data-go="tasks">前往招聘任务</button></p>';
   const query=workspace.runQuery.trim().toLowerCase();
-  const rows=workspace.runs.filter(run=>[run.job,operationLabel(run),phases[run.status]].some(value=>String(value || "").toLowerCase().includes(query)));
+  const rows=workspace.runs.filter(run=>[run.job,operationLabel(run),run.status_label,phases[run.status]].some(value=>String(value || "").toLowerCase().includes(query)));
   if(!rows.length)return '<p class="empty">没有符合查询的运行。</p>';
   const statusTone={completed:"PASS",failed:"FAIL",interrupted:"UNKNOWN"};
   return '<div class="table-wrap"><table><thead><tr><th>操作</th><th>岗位</th><th>状态</th><th>提交时间</th><th>检查人数</th><th>操作</th></tr></thead><tbody>'+
     rows.map(run=>'<tr><td>'+escape(operationLabel(run))+'</td><td>'+escape(run.job || "—")+'</td><td>'+
-      '<span class="pill '+(statusTone[run.status] || "UNKNOWN")+'">'+escape(phases[run.status] || run.status)+'</span></td><td>'+escape(productDate(run.created))+
+      '<span class="pill '+(statusTone[run.status] || "UNKNOWN")+'">'+escape(run.status_label || phases[run.status] || run.status)+'</span></td><td>'+escape(productDate(run.created))+
       '</td><td>'+escape(run.result?.summary?.checked ?? "—")+'</td><td><div class="controls">'+button("运行详情","run",run.id)+
       (run.action==="preview" && run.status==="completed"?button("查看结果","review-run",run.id,true):"")+
       '</div></td></tr>').join("")+'</tbody></table></div>';

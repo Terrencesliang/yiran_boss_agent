@@ -161,3 +161,62 @@ def test_absorb_unresolved_promotes_natural_language_core_and_bonus_with_anchors
         for cond in task.soft_preferences
     )
     assert anchors_complete(task, parsed.metadata)
+
+
+def test_preview_stops_before_capture_and_saves_diagnostics(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    module = load_server(monkeypatch)
+    desk = module.Workbench(tmp_path / "state", tmp_path, "mock://test", tmp_path)
+    client = desk.client()
+    monkeypatch.setattr(desk, "client", lambda: client)
+    client.switch_recommend_job_filter = Mock(return_value={
+        "switched": False, "reason": "dropdown_open_failed", "attempts": 3, "options": ["无关选项"]})
+    client.capture_recommend_candidates = Mock(side_effect=AssertionError("岗位校验失败后仍在采集"))
+    run = {"id": "failed-job", "action": "preview"}
+    desk.state["runs"].append(run)
+    desk.perform(run, {"request": "岗位：运营，本科"})
+    assert run["status"] == "failed" and run["status_label"] == "岗位切换失败"
+    assert "未展开" in run["error"] and run["result"]["summary"]["checked"] == 0
+    assert run["result"]["reason"] == "job_selection_unverified"
+    diagnostic = run["result"]["job_filter_diagnostics"]
+    assert diagnostic["attempts"] == 3 and "options" not in diagnostic
+    client.capture_recommend_candidates.assert_not_called()
+    # 修正旧版已误报成功的历史记录。
+    run["status"] = "completed"
+    run.pop("status_label")
+    desk.persist()
+    restored = module.Workbench(desk.directory, tmp_path, "mock://test", tmp_path)
+    assert restored.overview()["runs"][0]["status"] == "failed"
+
+
+def test_preview_outcomes_are_explicit(tmp_path, monkeypatch):
+    module = load_server(monkeypatch)
+    desk = module.Workbench(tmp_path / "state", tmp_path, "mock://test", tmp_path)
+    for reason, status in [
+        ("check_limit_reached", "completed"), ("end_of_list", "completed"),
+        ("contact_target_reached", "completed"), ("page_challenge_detected", "interrupted"),
+        ("session_expired", "interrupted"), ("page_filters_unverified", "failed"),
+        ("existing_page_filters_require_reset", "failed"), ("new_unknown_stop", "failed"), (None, "failed"),
+    ]:
+        monkeypatch.setattr(desk, "operation", lambda *args, **kwargs: {"reason": reason, "summary": {"qualified": 0}})
+        run = {"id": "test", "action": "preview"}
+        desk.perform(run, {})
+        assert run["status"] == status, reason
+        if status != "completed":
+            assert run["error"] and run["status_label"]
+    monkeypatch.setattr(desk, "operation", lambda *args, **kwargs: {})
+    desk.perform(run, {})
+    assert run["status"] == "failed" and run["status_label"] == "执行异常"
+
+
+def test_preview_login_expired_while_waiting_for_menu(tmp_path, monkeypatch):
+    module = load_server(monkeypatch)
+    desk = module.Workbench(tmp_path / "state", tmp_path, "mock://test", tmp_path)
+    client = desk.client()
+    monkeypatch.setattr(desk, "client", lambda: client)
+    monkeypatch.setattr(client, "wait_for_recommend_job_filter_ready", lambda _: False)
+    monkeypatch.setattr(client, "has_recommend_session", lambda _: False)
+    run = {"id": "login", "action": "preview"}
+    desk.perform(run, {"request": "岗位：运营，本科"})
+    assert run["status"] == "interrupted" and run["status_label"] == "等待处理"
+    assert run["result"]["reason"] == "session_expired" and run["result"]["summary"]["checked"] == 0

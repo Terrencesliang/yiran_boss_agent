@@ -360,6 +360,7 @@ def run_recommend_preview(
         client.activate_recommend_page(url_contains)
         stop_reason = None
         batch = CaptureBatch()
+        job_diagnostics = {}
         job_id = None
         if client.open_recommend_page(url_contains).get("opened") is not True:
             stop_reason = "recommend_page_unavailable"
@@ -369,13 +370,25 @@ def run_recommend_preview(
             stop_reason = "prior_detail_not_closed"
         elif not client.wait_for_recommend_job_filter_ready(url_contains):
             # 跳转后页面岗位下拉仍未就绪，等待超时则中止而非误判岗位
-            stop_reason = "recommend_job_filter_not_ready"
+            if not client.has_recommend_session(url_contains):
+                stop_reason = "session_expired"
+            elif client.has_recommend_challenge(url_contains):
+                stop_reason = "page_challenge_detected"
+            else:
+                stop_reason = "recommend_job_filter_not_ready"
         else:
             identity = {"expected_job_id": expected_job_id} if expected_job_id is not None else {}
             job = client.switch_recommend_job_filter(planned_task.job, url_contains, exact=True, **identity)
             if (job.get("switched") is not True or job.get("selected") != " ".join(planned_task.job.split())
                     or expected_job_id is not None and job.get("jobId") != expected_job_id):
                 stop_reason = "job_selection_unverified"
+                # 只记录定位切换失败所需字段，不保存岗位列表或页面内容。
+                job_diagnostics = {key: job[key] for key in (
+                    "reason", "attempts", "selection_attempts", "elapsed_ms", "trigger_found",
+                    "dropdown_opened", "option_count", "selected", "jobId") if key in job}
+                job_diagnostics["expected_job_id"] = expected_job_id
+                mismatch = expected_job_id is not None and job.get("jobId") != expected_job_id
+                job_diagnostics.setdefault("reason", "job_id_mismatch" if mismatch else "job_switch_unverified")
             else:
                 job_id = job.get("jobId")
                 if client.has_recommend_filter_tags(url_contains):
@@ -432,7 +445,7 @@ def run_recommend_preview(
                         stop_reason = batch.stop_reason
                     finally:
                         try:
-                            if stop_reason not in {"page_challenge_detected", "job_context_changed"}:
+                            if stop_reason not in {"page_challenge_detected", "job_context_changed", "session_expired"}:
                                 if client.has_recommend_challenge(url_contains):
                                     stop_reason = "page_challenge_detected"
                                 elif not _detail_closed(client, url_contains):
@@ -515,6 +528,7 @@ def run_recommend_preview(
                                                                   "issues": [row["reason"]], "evidence": {}}}
                                           for row in batch.failed],
             "stop_reason": stop_reason, "scrolls": batch.scrolls,
+            **({"job_filter_diagnostics": job_diagnostics} if job_diagnostics else {}),
             **({"inline_greetings": batch.greetings, "execution_mode": "screen_and_greet"} if greet_current is not None else {}),
             "visited_candidate_ids": sorted(batch.seen),
             "data_source": "simulated_browser" if client.mock_dir is not None else "boss_browser_preview",
@@ -559,3 +573,6 @@ if __name__ == "__main__":
         send = Mock(side_effect=lambda client, key, *args: ({"candidate_id": key, "greeted": True}, None))
         result = run_recommend_preview(client, task, greet_current=send)
         print(result["summary"], result["stop_reason"], send.call_count)
+        client.switch_recommend_job_filter = Mock(return_value={"switched": False, "reason": "dropdown_open_failed"})
+        result = run_recommend_preview(client, task, expected_job_id="demo")
+        print("未采集", result["summary"]["checked"], result["job_filter_diagnostics"])

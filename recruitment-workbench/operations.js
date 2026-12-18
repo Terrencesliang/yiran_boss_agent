@@ -347,7 +347,8 @@ function renderRun(item=selectedRun(), inline=false) {
   if (!item) return "";
   let body=item.error?'<p class="danger">'+escape(item.error)+'</p>':item.result?
     '<details><summary>高级运行详情</summary>'+output(item.result)+'</details>':'<p>'+escape(phases[item.status])+'</p>';
-  if (item.action==="preview" && item.result) body=button("在候选人页复核","review-run",item.id)+body;
+  const completedPreview=item.action==="preview" && item.status==="completed" && item.result;
+  if (completedPreview) body=button("在候选人页复核","review-run",item.id)+body;
   if (item.action.startsWith("knowledge-reply-") && ["queued","running"].includes(item.status)) {
     body='<div data-knowledge-progress="'+escape(item.id)+'">'+knowledgeReplyProgress(item)+'</div>';
   }
@@ -391,7 +392,7 @@ function renderRun(item=selectedRun(), inline=false) {
       '</p>'+newGreetingResults(result.results, reasons, result.dryRun)+body;
   }
   if (item.action==="draft" && item.result?.body) body=button("填入消息编辑框","use-draft",item.id)+body;
-  if (workspace.mode!=="mock" && item.action==="preview" && item.result?.shortlist?.length) {
+  if (workspace.mode!=="mock" && completedPreview && item.result.shortlist?.length) {
     body='<form id="greet-form" data-preview="'+escape(item.id)+'"><fieldset><legend>复核后选择本次联系对象</legend>'+
       item.result.shortlist.map((id,index)=>'<label class="check"><input type="checkbox" name="candidate" value="'+escape(id)+'">候选人 '+
       (index+1)+' · '+escape(id)+'</label>').join("")+

@@ -129,7 +129,7 @@ def test_workbench_reconstructs_an_unclaimed_queue_record_after_restart(tmp_path
     def preview(self, identifier, action, payload, progress=None):
         snapshot, task = self.snapshots.execution(payload["owner"], payload["plan_id"], identifier, payload["task_hash"])
         seen.append((identifier, action, snapshot["task_hash"], digest(task.to_dict())))
-        return {}
+        return {"reason": "end_of_list"}
 
     monkeypatch.setattr(integration.Workbench, "operation", preview)
     for _ in range(2):
