@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 # 导入随机数与时间库，用于在关详情后和逐人发送之间插入拟人停顿
 import random
+import sys
 import time
 from uuid import uuid4
 
@@ -95,6 +96,25 @@ def _human_pause(client, low: float, high: float) -> None:
     time.sleep(random.uniform(low, high))
 
 
+def _try_reconcile_unconfirmed(client, candidate_id, url_contains, state_path, state, key) -> bool:
+    """对历史未确认记录只读核查当前页面状态，已确认联系则回写并安全跳过。"""
+    inspector = getattr(client, "inspect_recommend_card_contact_status", None)
+    if not callable(inspector):
+        return False
+    try:
+        inspected = inspector(candidate_id, url_contains=url_contains)
+    except Exception:
+        return False
+    if inspected.get("confirmed") is True and client._is_recommend_greeted_status(inspected.get("status")):
+        state["contacts"][key] = {
+            "status": "confirmed",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _write_state(state_path, state)
+        return True
+    return False
+
+
 def _deliver(client, candidate_id, url_contains, state_path, state, key):
     row = {"candidate_id": candidate_id, "greeted": False}
     record = {"status": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}
@@ -104,8 +124,18 @@ def _deliver(client, candidate_id, url_contains, state_path, state, key):
         outcome = client.click_recommend_card_greet(
             candidate_id=candidate_id, url_contains=url_contains, allow_live=True,
         )
-    except Exception:
-        outcome = {"clicked": None, "reason": "send_unconfirmed"}
+    except Exception as exc:
+        print(
+            f"[boss-agent] greet_deliver_exception candidateId={candidate_id!r} "
+            f"error={exc.__class__.__name__}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        outcome = {
+            "clicked": None,
+            "reason": "send_unconfirmed",
+            "diagnostics": {"error": f"{exc.__class__.__name__}: {exc}"},
+        }
     confirmed = (outcome.get("clicked") is True and outcome.get("greeted") is True
                  and outcome.get("candidateId") == candidate_id
                  and client._is_recommend_greeted_status(outcome.get("status")))
@@ -119,6 +149,8 @@ def _deliver(client, candidate_id, url_contains, state_path, state, key):
     else:
         record["status"] = "unconfirmed"
         row["reason"] = "send_unconfirmed"
+        if isinstance(outcome.get("diagnostics"), dict):
+            row["diagnostics"] = outcome["diagnostics"]
     _write_state(state_path, state)
     return row
 
@@ -143,6 +175,8 @@ def greet_current_candidate(client, candidate_id, job, job_id, url_contains, *, 
         if previous in {"confirmed", "already_contacted"}:
             return {**row, "reason": "already_recorded"}, None
         if previous in {"pending", "unconfirmed"}:
+            if _try_reconcile_unconfirmed(client, candidate_id, url_contains, state_path, state, key):
+                return {**row, "reason": "already_recorded", "reconciled": True}, None
             return {**row, "reason": "prior_send_unconfirmed"}, "prior_send_unconfirmed"
         if client.has_recommend_challenge(url_contains):
             return {**row, "reason": "page_challenge_detected"}, "page_challenge_detected"
@@ -215,6 +249,9 @@ def run_recruitment_contacts(
                     result["results"].append({**row, "reason": "already_recorded"})
                     continue
                 if previous.get("status") in {"pending", "unconfirmed"}:
+                    if _try_reconcile_unconfirmed(client, candidate_id, url_contains, state_path, state, key):
+                        result["results"].append({**row, "reason": "already_recorded", "reconciled": True})
+                        continue
                     result["results"].append({**row, "reason": "prior_send_unconfirmed"})
                     result["stop_reason"] = "prior_send_unconfirmed"
                     break

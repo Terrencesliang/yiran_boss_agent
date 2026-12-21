@@ -303,7 +303,7 @@ def test_live_sender_requires_same_id_and_confirmed_status(monkeypatch, status):
     monkeypatch.setattr(client, "has_recommend_challenge", lambda _: False)
     # 跳过单测中的真实 sleep 等待
     monkeypatch.setattr("boss_agent.chrome_debug.time.sleep", lambda _: None)
-    # 模拟先定位按钮坐标成功，再确认状态变为已打招呼
+    # 模拟初定位、停顿后二次复核（坐标微调），再确认状态变为已打招呼
     evaluate = Mock(side_effect=[
         {
             "candidateId": "one",
@@ -313,19 +313,191 @@ def test_live_sender_requires_same_id_and_confirmed_status(monkeypatch, status):
             "method": "card_cdp_locate",
             "button": {"x": 320.0, "y": 210.0, "left": 280.0, "top": 195.0, "width": 80.0, "height": 30.0},
         },
+        {
+            "candidateId": "one",
+            "cardIndex": 0,
+            "clicked": False,
+            "located": True,
+            "method": "card_cdp_locate",
+            "button": {"x": 320.0, "y": 236.0, "left": 280.0, "top": 221.0, "width": 80.0, "height": 30.0},
+        },
         {"candidateId": "one", "status": status},
     ])
     # 记录拟人 CDP 鼠标点击调用
-    human_click = Mock(return_value={"x": 318.5, "y": 208.2})
+    human_click = Mock(return_value={"x": 318.5, "y": 234.2})
     monkeypatch.setattr(client, "_evaluate_json", evaluate)
     monkeypatch.setattr(client, "_dispatch_human_mouse_click", human_click)
     # 执行推荐卡片打招呼并核验结果
     result = client.click_recommend_card_greet("one", allow_live=True)
     assert result["greeted"] and result["candidateId"] == "one" and result["status"] == status
     assert result["method"] == "card_human_mouse_click"
-    assert evaluate.call_count == 2
-    # 校验调用拟人鼠标点击时传入了真实按钮坐标与宽高
-    human_click.assert_called_once_with("mock", 320.0, 210.0, width=80.0, height=30.0)
+    assert evaluate.call_count == 3
+    # 校验调用拟人鼠标点击时传入的是停顿后二次复核的最新坐标
+    human_click.assert_called_once_with("mock", 320.0, 236.0, width=80.0, height=30.0)
+
+
+def test_live_sender_aborts_click_when_recheck_detects_occlusion(monkeypatch):
+    client = ChromeDebugClient("http://127.0.0.1:9222")
+    monkeypatch.setattr(client, "list_pages", lambda: [{"webSocketDebuggerUrl": "mock"}])
+    monkeypatch.setattr(client, "has_recommend_challenge", lambda _: False)
+    monkeypatch.setattr("boss_agent.chrome_debug.time.sleep", lambda _: None)
+    evaluate = Mock(side_effect=[
+        {
+            "candidateId": "one",
+            "cardIndex": 0,
+            "clicked": False,
+            "located": True,
+            "button": {"x": 320.0, "y": 210.0, "width": 80.0, "height": 30.0},
+        },
+        {"candidateId": "one", "clicked": False, "located": False, "reason": "card_greet_button_occluded"},
+    ])
+    human_click = Mock(side_effect=AssertionError("should not click after recheck fails"))
+    monkeypatch.setattr(client, "_evaluate_json", evaluate)
+    monkeypatch.setattr(client, "_dispatch_human_mouse_click", human_click)
+    result = client.click_recommend_card_greet("one", allow_live=True)
+    assert result["clicked"] is False
+    assert result["reason"] == "card_greet_button_occluded"
+    human_click.assert_not_called()
+
+
+def test_live_sender_tolerates_transient_verify_error_and_reports_diagnostics(monkeypatch):
+    client = ChromeDebugClient("http://127.0.0.1:9222")
+    monkeypatch.setattr(client, "list_pages", lambda: [{"webSocketDebuggerUrl": "mock"}])
+    monkeypatch.setattr(client, "has_recommend_challenge", lambda _: False)
+    monkeypatch.setattr("boss_agent.chrome_debug.time.sleep", lambda _: None)
+    located = {
+        "candidateId": "one",
+        "cardIndex": 0,
+        "clicked": False,
+        "located": True,
+        "button": {"x": 320.0, "y": 210.0, "width": 80.0, "height": 30.0},
+    }
+    monkeypatch.setattr(client, "_dispatch_human_mouse_click", Mock(return_value={"x": 320.0, "y": 210.0}))
+
+    # 场景 1：首次回读遇瞬时读异常，后续回读成功仍应确认已发送
+    evaluate_recover = Mock(side_effect=[
+        located,
+        located,
+        TimeoutError("transient cdp timeout"),
+        {"candidateId": "one", "status": "继续沟通"},
+    ])
+    monkeypatch.setattr(client, "_evaluate_json", evaluate_recover)
+    recovered = client.click_recommend_card_greet("one", allow_live=True)
+    assert recovered["greeted"] is True and recovered["status"] == "继续沟通"
+
+    # 场景 2：持续未确认时返回最后一次回读诊断（含观察到的按钮和弹窗提示）
+    ticks = iter([0.0, 1.0, 20.0])
+    monkeypatch.setattr("boss_agent.chrome_debug.time.monotonic", lambda: next(ticks))
+    evaluate_timeout = Mock(side_effect=[
+        located,
+        located,
+        {"candidateId": "one", "status": "", "observed": ["打招呼"], "detailOpen": False, "pageNotice": "今日沟通次数已达上限"},
+    ])
+    monkeypatch.setattr(client, "_evaluate_json", evaluate_timeout)
+    unconfirmed = client.click_recommend_card_greet("one", allow_live=True)
+    assert unconfirmed["greeted"] is False and unconfirmed["reason"] == "send_unconfirmed"
+    assert unconfirmed["diagnostics"]["observed"] == ["打招呼"]
+    assert unconfirmed["diagnostics"]["pageNotice"] == "今日沟通次数已达上限"
+
+
+def test_unconfirmed_prior_record_auto_reconciles_when_live_card_shows_contacted(tmp_path, monkeypatch):
+    client = ChromeDebugClient("http://127.0.0.1:9222")
+    state_path = tmp_path / "contact-state.json"
+    key = json.dumps(["job-1", "geek-1"], ensure_ascii=False)
+    state_path.write_text(json.dumps({"version": 1, "contacts": {key: {"status": "unconfirmed"}}}), encoding="utf-8")
+    monkeypatch.setattr(
+        client,
+        "inspect_recommend_card_contact_status",
+        Mock(return_value={"candidateId": "geek-1", "confirmed": True, "status": "继续沟通"}),
+    )
+    click = Mock(side_effect=AssertionError("reconciled candidate must not be clicked again"))
+    monkeypatch.setattr(client, "click_recommend_card_greet", click)
+
+    row, stop = contact_module.greet_current_candidate(
+        client, "geek-1", "开发助理", "job-1", "/web/chat/recommend", state_path=state_path
+    )
+    assert stop is None
+    assert row["greeted"] is False and row["reason"] == "already_recorded" and row["reconciled"] is True
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
+    assert saved["contacts"][key]["status"] == "confirmed"
+    click.assert_not_called()
+
+
+def test_greet_verify_expression_normalizes_whitespace_and_detects_top_occlusion():
+    import shutil
+    import subprocess
+    from boss_agent.chrome_debug import build_click_recommend_card_greet_expression
+
+    if not shutil.which("node"):
+        return
+    locate_expr = build_click_recommend_card_greet_expression(json.dumps("geek-1"), locate_only=True)
+    verify_expr = build_click_recommend_card_greet_expression(json.dumps("geek-1"), verify_only=True)
+    program = f"""
+(async () => {{
+  const style = {{ getComputedStyle: () => ({{ display: 'block', visibility: 'visible' }}) }};
+  const win = {{ innerWidth: 1200, innerHeight: 800, getComputedStyle: style.getComputedStyle }};
+  const greetBtn = {{
+    innerText: '打招呼',
+    disabled: false,
+    getAttribute: () => null,
+    contains: (node) => node === greetBtn,
+    getBoundingClientRect: () => ({{ left: 200, top: 150, right: 280, bottom: 182, width: 80, height: 32 }}),
+  }};
+  const anchorStatus = {{
+    innerText: '  继续\\n沟通  ',
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({{ left: 200, top: 150, right: 280, bottom: 182, width: 80, height: 32 }}),
+  }};
+  const noticeEl = {{
+    innerText: '今日免费沟通次数已用完，请购买加油包',
+    getBoundingClientRect: () => ({{ left: 400, top: 200, right: 700, bottom: 300, width: 300, height: 100 }}),
+  }};
+  let mode = 'greet';
+  const card = {{
+    isConnected: true,
+    innerText: '候选人完整简历预览信息超过二十个字符用于通过主卡片校验',
+    getAttribute: (key) => key === 'data-geekid' ? 'geek-1' : null,
+    matches: () => true,
+    querySelector: () => null,
+    querySelectorAll: (sel) => {{
+      if (mode === 'greet') return [greetBtn];
+      return sel.includes('a') ? [anchorStatus] : [];
+    }},
+    scrollIntoView() {{}},
+    getBoundingClientRect: () => ({{ left: 20, top: 100, right: 500, bottom: 260, width: 480, height: 160 }}),
+  }};
+  const doc = {{
+    defaultView: win,
+    documentElement: {{ clientWidth: 1200, clientHeight: 800 }},
+    querySelectorAll: (sel) => sel.includes('boss-dialog') ? [noticeEl] : [card],
+    elementFromPoint: () => greetBtn,
+  }};
+  for (const el of [card, greetBtn, anchorStatus, noticeEl]) el.ownerDocument = doc;
+  const frame = {{
+    contentDocument: doc,
+    contains: (node) => node === frame,
+    getBoundingClientRect: () => ({{ left: 100, top: 60 }}),
+  }};
+  const topModal = {{ contains: () => false }};
+  globalThis.window = win;
+  globalThis.document = {{
+    documentElement: {{ clientWidth: 1200, clientHeight: 800 }},
+    querySelector: () => frame,
+    querySelectorAll: () => [],
+    elementFromPoint: () => topModal,
+  }};
+  const topOccluded = JSON.parse(await {locate_expr});
+  mode = 'contacted';
+  const verified = JSON.parse({verify_expr});
+  console.log(JSON.stringify({{ topOccluded, verified }}));
+}})();
+"""
+    completed = subprocess.run(["node"], input=program, encoding="utf-8", capture_output=True, check=True)
+    data = json.loads(completed.stdout)
+    assert data["topOccluded"]["located"] is False
+    assert data["topOccluded"]["reason"] == "card_greet_button_occluded"
+    assert data["verified"]["status"] == "继续沟通"
+    assert "今日免费沟通次数已用完" in data["verified"]["pageNotice"]
 
 
 @pytest.mark.parametrize("reason", ["card_greet_button_occluded", "card_greet_button_out_of_viewport", "already_contacted"])

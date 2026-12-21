@@ -5958,6 +5958,28 @@ class ChromeDebugClient:
 
         return blocked_contact()
 
+    def inspect_recommend_card_contact_status(
+        self,
+        candidate_id: str,
+        url_contains: str | None = "/web/chat/recommend",
+    ) -> dict[str, Any]:
+        """只读核查当前推荐页卡片的联系状态，不触发任何点击或写入。"""
+        if not candidate_id or not candidate_id.strip():
+            return {"candidateId": candidate_id, "confirmed": False, "status": "", "reason": "candidate_id_required"}
+        if self.mock_dir is not None:
+            return {"candidateId": candidate_id, "confirmed": False, "status": "", "mock": True}
+        page = self._select_page(self.list_pages(), url_contains=url_contains)
+        websocket_url = page["webSocketDebuggerUrl"]
+        encoded_id = json.dumps(candidate_id, ensure_ascii=False)
+        verified = self._evaluate_json(
+            websocket_url,
+            build_click_recommend_card_greet_expression(encoded_id, verify_only=True),
+            timeout=10,
+        )
+        status = str(verified.get("status") or "").strip()
+        confirmed = verified.get("candidateId") == candidate_id and self._is_recommend_greeted_status(status)
+        return {**verified, "confirmed": confirmed, "status": status}
+
     def click_recommend_card_greet(
         self,
         candidate_id: str | None = None,
@@ -5986,10 +6008,18 @@ class ChromeDebugClient:
         # 若按钮未成功定位或已联系，直接透传定位结果不执行点击
         if not located.get("located"):
             return located
-        # 读取包含 iframe 偏移的真实视口坐标与尺寸
-        button = located["button"]
         # 定位按钮后模拟人眼确认停顿再发起鼠标移动与点击
         time.sleep(random.uniform(0.55, 1.35))
+        # 停顿结束后即时复核按钮实时坐标与遮挡状态，防止期间滚动尾段或列表重排导致点偏
+        rechecked = self._evaluate_json(
+            websocket_url,
+            build_click_recommend_card_greet_expression(encoded_id, locate_only=True),
+            timeout=10,
+        )
+        if not rechecked.get("located"):
+            return rechecked
+        # 读取包含 iframe 偏移的真实视口坐标与尺寸
+        button = rechecked["button"]
         # 通过 CDP 拟人鼠标事件完成真实点击（isTrusted=true）
         clicked_point = self._dispatch_human_mouse_click(
             websocket_url,
@@ -6001,23 +6031,46 @@ class ChromeDebugClient:
         # 构造本次真实鼠标点击的结果载荷
         result = {
             "candidateId": candidate_id,
-            "cardIndex": located.get("cardIndex", 0),
+            "cardIndex": rechecked.get("cardIndex", located.get("cardIndex", 0)),
             "clicked": True,
             "method": "card_human_mouse_click",
             "point": clicked_point,
         }
         # 点击后留出自然等待时间，避免 0ms 立即高频轮询
         time.sleep(random.uniform(0.65, 1.15))
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + 12
+        last_verified: dict[str, Any] = {}
+        last_error = ""
         while time.monotonic() < deadline:
-            verified = self._evaluate_json(
-                websocket_url, build_click_recommend_card_greet_expression(encoded_id, verify_only=True), timeout=10,
-            )
+            try:
+                verified = self._evaluate_json(
+                    websocket_url, build_click_recommend_card_greet_expression(encoded_id, verify_only=True), timeout=10,
+                )
+                last_verified = verified
+                last_error = ""
+            except Exception as exc:
+                # 轮询窗口内偶发 CDP 读取波动时继续重试，避免瞬断直接误报待核实
+                last_error = f"{exc.__class__.__name__}: {exc}"
+                time.sleep(random.uniform(0.65, 1.15))
+                continue
             if verified.get("candidateId") == candidate_id and self._is_recommend_greeted_status(verified.get("status")):
                 return {**result, "greeted": True, "status": verified["status"]}
             # 使用随机轮询间隔消除固定周期特征
             time.sleep(random.uniform(0.65, 1.15))
-        return {**result, "greeted": False, "reason": "send_unconfirmed"}
+        diagnostics = {
+            "observed": last_verified.get("observed"),
+            "verifyReason": last_verified.get("reason"),
+            "detailOpen": last_verified.get("detailOpen"),
+            "pageNotice": last_verified.get("pageNotice"),
+            **({"error": last_error} if last_error else {}),
+        }
+        print(
+            f"[boss-agent] click_recommend_card_greet send_unconfirmed candidateId={candidate_id!r} "
+            f"diagnostics={json.dumps(diagnostics, ensure_ascii=False)}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return {**result, "greeted": False, "reason": "send_unconfirmed", "diagnostics": diagnostics}
 
     @staticmethod
     def _is_recommend_greeted_status(status: str) -> bool:
@@ -9378,8 +9431,9 @@ def build_click_recommend_card_greet_expression(
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const frame = document.querySelector('iframe[src*="/web/frame/recommend"]');
   const doc = frame?.contentDocument || document;
-  const win = doc.defaultView || window;
+  const win = doc.defaultView || (typeof window !== 'undefined' ? window : null);
   const text = (el) => el ? String(el.innerText || el.textContent || '').trim() : '';
+  const normalize = (value) => String(value || '').replace(/\\s+/g, '').trim();
   const isVisible = (el) => {{
     if (!el) return false;
     const rect = el.getBoundingClientRect();
@@ -9399,24 +9453,46 @@ def build_click_recommend_card_greet_expression(
   const target = matches[0];
   const buttons = Array.from(target.querySelectorAll('button.btn-greet, .btn-greet, button, [role="button"]'))
     .filter(isVisible);
-  const observed = buttons.map(text);
+  const statusNodes = Array.from(target.querySelectorAll('button.btn-greet, .btn-greet, .button-chat-wrap, button, a, [role="button"], span.btn-greet, div.btn-greet'))
+    .filter(isVisible);
   const success = {json.dumps(CONFIRMED_CONTACT_STATES)};
-  const status = observed.find((label) => success.includes(label)) || '';
-  const pending = buttons.filter((button) => text(button) === '打招呼');
+  const matchStatus = (label) => {{
+    const clean = normalize(label);
+    return success.find((item) => clean === item) || '';
+  }};
+  const status = statusNodes.map((el) => matchStatus(text(el))).find(Boolean) || '';
+  const pending = buttons.filter((button) => normalize(text(button)) === '打招呼');
   if (status) return result({{status, reason: 'already_contacted'}});
   if (pending.length !== 1 || pending[0].disabled || pending[0].getAttribute('aria-disabled') === 'true') {{
     return result({{reason: 'card_greet_button_not_found'}});
   }}
   const btn = pending[0];
-  const viewWidth = win.innerWidth || doc.documentElement?.clientWidth || 0;
-  const viewHeight = win.innerHeight || doc.documentElement?.clientHeight || 0;
+  const viewWidth = win?.innerWidth || doc.documentElement?.clientWidth || 0;
+  const viewHeight = win?.innerHeight || doc.documentElement?.clientHeight || 0;
   const inViewport = (r) => r.width > 0 && r.height > 0
     && r.top >= 4 && r.left >= 4
     && (!viewHeight || r.bottom <= viewHeight - 4)
     && (!viewWidth || r.right <= viewWidth - 4);
   if (!inViewport(btn.getBoundingClientRect()) && typeof target.scrollIntoView === 'function') {{
     target.scrollIntoView({{ behavior: 'smooth', block: 'center', inline: 'nearest' }});
-    await sleep(320);
+    // 轮询等待平滑滚动彻底停稳，避免固定延时在滚动中途读取到过期坐标
+    let prevTop = null;
+    let stableTicks = 0;
+    for (let tick = 0; tick < 12; tick += 1) {{
+      await sleep(100);
+      const currentRect = btn.getBoundingClientRect();
+      const curTop = Math.round(currentRect.top);
+      if (prevTop !== null && Math.abs(curTop - prevTop) <= 1 && (inViewport(currentRect) || tick >= 3)) {{
+        stableTicks += 1;
+        if (stableTicks >= 2) break;
+      }} else {{
+        stableTicks = 0;
+      }}
+      prevTop = curTop;
+    }}
+  }}
+  if (target.isConnected === false || cardIdentity(target) !== candidateId) {{
+    return result({{reason: 'candidate_card_changed'}});
   }}
   const rect = btn.getBoundingClientRect();
   if (!inViewport(rect)) {{
@@ -9432,14 +9508,33 @@ def build_click_recommend_card_greet_expression(
     }}
   }}
   const frameRect = frame ? frame.getBoundingClientRect() : {{ left: 0, top: 0 }};
+  const pageX = frameRect.left + centerX;
+  const pageY = frameRect.top + centerY;
+  const pageLeft = frameRect.left + rect.left;
+  const pageRight = frameRect.left + rect.right;
+  const pageTop = frameRect.top + rect.top;
+  const pageBottom = frameRect.top + rect.bottom;
+  const topWin = typeof window !== 'undefined' ? window : null;
+  const topWidth = topWin?.innerWidth || document.documentElement?.clientWidth || 0;
+  const topHeight = topWin?.innerHeight || document.documentElement?.clientHeight || 0;
+  if (pageLeft < 4 || pageTop < 4 || (topWidth && pageRight > topWidth - 4) || (topHeight && pageBottom > topHeight - 4)) {{
+    return result({{reason: 'card_greet_button_out_of_viewport'}});
+  }}
+  if (frame && typeof document.elementFromPoint === 'function') {{
+    const topHit = document.elementFromPoint(pageX, pageY);
+    const sameFrame = Boolean(topHit && (topHit === frame || frame.contains?.(topHit)));
+    if (!sameFrame) {{
+      return result({{reason: 'card_greet_button_occluded'}});
+    }}
+  }}
   return result({{
     located: true,
     method: 'card_cdp_locate',
     button: {{
-      x: frameRect.left + centerX,
-      y: frameRect.top + centerY,
-      left: frameRect.left + rect.left,
-      top: frameRect.top + rect.top,
+      x: pageX,
+      y: pageY,
+      left: pageLeft,
+      top: pageTop,
       width: rect.width,
       height: rect.height
     }}
@@ -9454,11 +9549,36 @@ def build_click_recommend_card_greet_expression(
   const frame = document.querySelector('iframe[src*="/web/frame/recommend"]');
   const doc = frame?.contentDocument || document;
   const text = (el) => el ? String(el.innerText || el.textContent || '').trim() : '';
+  const normalize = (value) => String(value || '').replace(/\\s+/g, '').trim();
   const isVisible = (el) => {{
     if (!el) return false;
     const rect = el.getBoundingClientRect();
     const style = el.ownerDocument.defaultView.getComputedStyle(el);
     return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+  }};
+  const collectNotice = () => {{
+    const patterns = [
+      /今日.*(?:沟通|打招呼|次数).*(?:上限|用完|不足)/,
+      /(?:沟通|打招呼)(?:次数|额度).*(?:上限|用完|不足)/,
+      /购买.*(?:加油包|权益|畅聊)/,
+      /安全验证|访问异常|访问过于频繁|请完成验证码/,
+      /暂不可沟通|无法沟通|已下线/
+    ];
+    const roots = [doc, document].filter(Boolean);
+    for (const root of roots) {{
+      const nodes = Array.from(root.querySelectorAll?.('.boss-dialog__body, .dialog-wrap, .boss-popup__content, .el-message, .toast, [role="dialog"], [role="alert"]') || []);
+      for (const node of nodes) {{
+        if (!isVisible(node)) continue;
+        const sample = text(node).slice(0, 120);
+        const hit = patterns.find((pattern) => pattern.test(sample));
+        if (hit) return sample.replace(/\\s+/g, ' ').slice(0, 60);
+      }}
+    }}
+    return '';
+  }};
+  const hasDetailOpen = () => {{
+    const detailNodes = Array.from(doc.querySelectorAll?.('.resume-right-side, .dialog-wrap.active, .lib-standard-resume, .boss-dialog__body') || []);
+    return detailNodes.some(isVisible);
   }};
   {_recommend_main_card_filter_javascript()}
   const primaryCards = Array.from(doc.querySelectorAll('li.card-item')).filter((el) => isVisible(el) && isMainCandidateCard(el));
@@ -9470,15 +9590,26 @@ def build_click_recommend_card_greet_expression(
   {_recommend_card_identity_javascript()}
   const matches = cards.filter((el) => candidateId && cardIdentity(el) === candidateId);
   const result = (fields) => JSON.stringify({{candidateId, cardIndex, clicked: false, ...fields}});
-  if (matches.length !== 1) return result({{reason: 'candidate_id_not_unique_or_missing'}});
+  if (matches.length !== 1) {{
+    return result({{
+      reason: 'candidate_id_not_unique_or_missing',
+      ...(verifyOnly ? {{detailOpen: hasDetailOpen(), pageNotice: collectNotice()}} : {{}})
+    }});
+  }}
   const target = matches[0];
   const buttons = Array.from(target.querySelectorAll('button.btn-greet, .btn-greet, button, [role="button"]'))
     .filter(isVisible);
-  const observed = buttons.map(text);
+  const statusNodes = Array.from(target.querySelectorAll('button.btn-greet, .btn-greet, .button-chat-wrap, button, a, [role="button"], span.btn-greet, div.btn-greet'))
+    .filter(isVisible);
+  const observed = Array.from(new Set(statusNodes.map((el) => normalize(text(el))).filter(Boolean))).slice(0, 8);
   const success = {json.dumps(CONFIRMED_CONTACT_STATES)};
-  const status = observed.find((label) => success.includes(label)) || '';
-  const pending = buttons.filter((button) => text(button) === '打招呼');
-  if (verifyOnly) return result({{status, observed}});
+  const matchStatus = (label) => {{
+    const clean = normalize(label);
+    return success.find((item) => clean === item) || '';
+  }};
+  const status = statusNodes.map((el) => matchStatus(text(el))).find(Boolean) || '';
+  const pending = buttons.filter((button) => normalize(text(button)) === '打招呼');
+  if (verifyOnly) return result({{status, observed, detailOpen: hasDetailOpen(), pageNotice: collectNotice()}});
   if (status) return result({{status, reason: 'already_contacted'}});
   if (pending.length !== 1 || pending[0].disabled || pending[0].getAttribute('aria-disabled') === 'true') {{
     return result({{reason: 'card_greet_button_not_found'}});
