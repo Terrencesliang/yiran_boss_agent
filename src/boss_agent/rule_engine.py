@@ -890,15 +890,31 @@ def evaluate_condition(
     *, model_findings=None, llm_client=None, web_search=None, cache_path=None,
 ) -> Finding:
     if isinstance(condition, ConditionGroup):
-        # 豁免规则只用同一学段的原文事实，不接受模型对整份简历给出的通过结论。
         leaves = list(iter_criteria(condition))
-        if (any(rule.field == "school" and rule.value == DOUBLE_FIRST_CLASS for rule in leaves)
-                and all(rule.field in EDUCATION_FIELDS | {"school"} for rule in leaves)):
-            model_findings = None
+        double_first_class_group = (
+            any(rule.field == "school" and rule.value == DOUBLE_FIRST_CLASS for rule in leaves)
+            and all(rule.field in EDUCATION_FIELDS | {"school"} for rule in leaves)
+        )
+        # 含双一流豁免的教育条件组：院校由目录核验、学制与学历按同段核验，仅保留 AI 参考专业目录后对 major 的语义判定
+        group_model_findings = (
+            model_findings
+            if not double_first_class_group or any(rule.field == "major" for rule in leaves)
+            else None
+        )
         if condition.operator == "AND":
-            resume = scope_education_evidence(resume, [condition], model_findings=model_findings)
-        children = [evaluate_condition(child, resume, judge, model_findings=model_findings, llm_client=llm_client,
-                                       web_search=web_search, cache_path=cache_path) for child in condition.conditions]
+            resume = scope_education_evidence(resume, [condition], model_findings=group_model_findings)
+
+        def _child_findings(child: Condition):
+            if not double_first_class_group:
+                return model_findings
+            child_leaves = list(iter_criteria(child))
+            if any(rule.field == "major" for rule in child_leaves):
+                return model_findings
+            return None
+
+        children = [evaluate_condition(child, resume, judge, model_findings=_child_findings(child),
+                                       llm_client=llm_client, web_search=web_search, cache_path=cache_path)
+                    for child in condition.conditions]
         status = combine_status(condition.operator, [child.status for child in children]) if children else "UNKNOWN"
         evidence = list(dict.fromkeys(item for child in children for item in child.evidence))
         if any(child.method == "school_catalog" for child in children):

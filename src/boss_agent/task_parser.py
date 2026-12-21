@@ -192,13 +192,10 @@ def parse_recruitment_task(text: str, *, model_output: str | None = None) -> Rec
             destination.append(education)
             continue
         if convention := re.fullmatch(r"(?P<names>[^:]+(?:或|、)[^:]+)专业", body):
-            names = re.split(r"或|、", convention["names"])
-            if not preference and any(name.strip().endswith(("类", "大类")) for name in names):
-                destination.append(ConditionGroup("OR", [
-                    Criterion("major_group" if name.strip().endswith("类") else "major", "equals",
-                              name.strip().replace("大类", "类"), clause)
-                    for name in names
-                ]))
+            names = [item.strip() for item in re.split(r"或|、", convention["names"]) if item.strip()]
+            criteria = [_major_criterion(name, clause) for name in names]
+            if not preference and any(rule.field == "major_group" for rule in criteria):
+                destination.append(ConditionGroup("OR", criteria))
                 continue
             body = "专业:" + convention["names"]
         if has_major_context and clause.startswith("最好是"):
@@ -268,9 +265,27 @@ def _category_filter(value: str, source: str) -> list[Condition]:
     return [Criterion("product_category", "has_any", list(dict.fromkeys(names)), source)]
 
 
+def _major_criterion(raw_name: str, source: str) -> Criterion:
+    name = raw_name.strip().removesuffix("专业").strip()
+    related = name.endswith("相关")
+    if related:
+        name = name[:-2].strip()
+    name = name.replace("大类", "类")
+    if name.endswith("类"):
+        return Criterion("major_group", "equals", name, source)
+    # 本科专业目录中无同名具体专业（或显式写「相关」）但存在对应「xx类」大类时，归入专业大类而非精确专业
+    if (related or find_major(name) is None) and known_major_group(name + "类"):
+        return Criterion("major_group", "equals", name + "类", source)
+    return Criterion("major", "equals", name, source)
+
+
 def education_requirement(text: str, source: str) -> Condition | None:
     compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
-    if re.fullmatch(r"(?:必须满足:?)?(?:毕业于|毕业院校:|学校:|院校:)?双一流(?:院校|高校|大学)?(?:毕业)?", compact):
+    if re.fullmatch(
+        r"(?:必须满足:?)?(?:毕业于|毕业院校:|学校:|院校:)?双一流(?:院校|高校|大学)?(?:毕业)?"
+        r"(?:无专业要求|无专业限制|专业不限|不限专业|不限制专业|不要求专业)?",
+        compact,
+    ):
         return Criterion("school", "verify", DOUBLE_FIRST_CLASS, source)
     # 院校例外只豁免专业，学历和学制仍须在同一条教育经历中满足。
     match = re.fullmatch(
@@ -305,6 +320,15 @@ def _parse_condition(text: str, source: str, preference: bool) -> list[Condition
         if field == "product_category":
             return _category_filter(labeled[2], source)
         parts = [item.strip() for item in re.split(r"或|、", labeled[2])]
+        if field == "major":
+            if not all(parts):
+                return []
+            criteria = [_major_criterion(item, source) for item in parts]
+            if len(criteria) == 1:
+                return criteria
+            if all(rule.field == "major" for rule in criteria):
+                return [Criterion("major", "one_of", [rule.value for rule in criteria], source)]
+            return [ConditionGroup("OR", criteria)]
         if field in SEMANTIC_FIELDS:
             leaves = [Criterion(field, "verify", item, source) for item in parts if item]
             return leaves if len(leaves) < 2 else [ConditionGroup("OR" if "或" in labeled[2] else "AND", leaves)]
@@ -345,6 +369,8 @@ def _parse_leaf(text: str, source: str, preference: bool) -> list[Condition]:
         field = FIELDS[field_value[1]]
         if field == "product_category":
             return []
+        if field == "major":
+            return [_major_criterion(field_value[2], source)]
         return [Criterion(field, "verify" if field in SEMANTIC_FIELDS else "equals", field_value[2], source)]
     duration_text = text.removeprefix("有").strip()
     duration = DURATION.fullmatch(duration_text) or DURATION_SUFFIX.fullmatch(duration_text)
@@ -393,8 +419,7 @@ def _parse_leaf(text: str, source: str, preference: bool) -> list[Condition]:
         return rules
     major = re.fullmatch(r"(.+?)专业", text)
     if major:
-        name = major[1].replace("大类", "类")
-        return [Criterion("major_group" if name.endswith("类") else "major", "equals", name, source)]
+        return [_major_criterion(major[1], source)]
     practice = re.fullmatch(r"(?:(?:必须\s*)?有\s*)?(.+?)\s*(?:的\s*)?(?:实操|实践|实际使用)(?:经验|经历)", text)
     if practice:
         tools = [part.strip() for part in re.split(r"或者|或|、", practice[1])]

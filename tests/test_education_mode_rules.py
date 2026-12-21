@@ -15,7 +15,7 @@ from boss_agent.rule_engine import evaluate_condition, extract_resume_evidence
 from boss_agent.shadow_rule_engine import evaluate_shadow
 from boss_agent.task_parser import parse_recruitment_task
 from boss_agent.semantic_task_parser import parse_task_with_metadata
-from boss_agent.task_schema import Criterion, iter_criteria
+from boss_agent.task_schema import ConditionGroup, Criterion, iter_criteria
 from boss_agent.task_snapshot import anchors_complete
 from test_browser_recruitment_preview import detail
 
@@ -364,3 +364,53 @@ def test_catalog_overrides_model_and_old_snapshot(school, major, expected):
     assert row["eligibility_status"] == expected
     assert bool(result["contact_preview"]) == (expected == "PASS")
     assert "应判FAIL" not in row["hard_filters"][0]["reason"]
+
+
+def test_comma_separated_computer_major_or_double_first_class_matches_software_engineering():
+    # 「计算机专业」在目录中无同名具体专业，应解析为专业大类「计算机类」，避免把软件工程误判为不符合
+    task = parse_recruitment_task("岗位：AI电商运营助理，全日制本科，计算机专业或双一流院校")
+    or_group = next(item for item in task.hard_filters if isinstance(item, ConditionGroup) and item.operator == "OR")
+    assert or_group.conditions[0].field == "major_group"
+    assert or_group.conditions[0].value == "计算机类"
+    assert or_group.conditions[1].field == "school" and or_group.conditions[1].value == "双一流院校"
+
+    dom = "教育经历\n河南开封科技传媒学院\n2022 - 2026\n\n软件工程 • 本科\n本科"
+    result = rank_recruitment_preview(task, [{"candidate_id": "c1", "sources": {"dom": dom}}])
+    assert result["summary"]["qualified"] == 1
+    assert not result["rejected_candidates"]
+
+    waiver_task = parse_recruitment_task("岗位：AI电商运营助理，全日制本科，计算机相关专业或双一流院校无专业要求")
+    waiver_or = next(item for item in waiver_task.hard_filters if isinstance(item, ConditionGroup) and item.operator == "OR")
+    assert waiver_or.conditions[0].field == "major_group" and waiver_or.conditions[0].value == "计算机类"
+    assert waiver_or.conditions[1].field == "school" and waiver_or.conditions[1].value == "双一流院校"
+
+
+def test_ai_major_judgment_receives_catalog_reference_and_survives_school_or_group():
+    # 即使条件为非目录简称的 major 与双一流院校的 OR 组合，AI 也应收到目录参考且其 major 判定不被丢弃
+    dom = "教育经历\n河南开封科技传媒学院\n2022 - 2026\n\n软件工程 • 本科\n本科"
+    major_rule = Criterion("major", "equals", "计算机", "计算机专业或双一流院校")
+    school_rule = Criterion("school", "verify", "双一流院校", "计算机专业或双一流院校")
+    group = ConditionGroup("OR", [major_rule, school_rule])
+    captured = {}
+
+    def model(payload):
+        captured.update(payload)
+        return json.dumps({
+            "education": [{"source": "dom", "quote": "河南开封科技传媒学院\n2022 - 2026\n\n软件工程 • 本科\n本科",
+                           "fields": {"school": "河南开封科技传媒学院", "major": "软件工程", "education_level": "本科"}}],
+            "work": [],
+            "decisions": [{"id": 0, "status": "PASS", "reason": "软件工程归属计算机类，满足要求",
+                           "evidence": [{"source": "dom", "quote": "软件工程 • 本科"}]}],
+        })
+
+    resume, findings, status = with_recognized_resume(
+        extract_resume_evidence({"dom": dom}), "c1", model, [major_rule, school_rule]
+    )
+    assert status == "completed"
+    ref = captured.get("catalog_reference") or {}
+    assert any(item["raw"] == "软件工程" and item["major_group"] == "计算机类" for item in ref.get("majors", []))
+    assert any(item["school"] == "河南开封科技传媒学院" and item["double_first_class"] is False
+               for item in ref.get("schools", []))
+    finding = evaluate_condition(group, resume, model_findings=findings)
+    assert finding.status == "PASS"
+    assert finding.children[0].status == "PASS" and finding.children[1].status == "FAIL"

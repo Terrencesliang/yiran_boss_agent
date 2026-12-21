@@ -5,8 +5,11 @@ import json
 import re
 
 from boss_agent.education_pipeline import validate_value
+from boss_agent.major_catalog import describe_major
 from boss_agent.school_catalog import describe_school, school_in_text
-from boss_agent.resume_structure import EDUCATION_FIELDS, EDUCATION_RANGE, NON_FULL_TIME_PATTERN, ResumeObservation
+from boss_agent.resume_structure import (
+    EDUCATION_FIELDS, EDUCATION_RANGE, NON_FULL_TIME_PATTERN, ResumeObservation, extract_resume_observations,
+)
 from boss_agent.work_timeline import PERIOD, WorkRecord, index_work_periods, is_duration_field, verify_work_periods
 
 
@@ -22,6 +25,43 @@ def _strip_json_fence(raw: str) -> str:
     return cleaned.strip()
 
 
+def _catalog_reference(prompt_sources: dict[str, str]) -> dict:
+    # 提取简历中可识别的专业与院校并查官方目录，作为参考上下文提供给 AI 判定
+    from boss_agent.rule_engine import _local_school_observations
+
+    observations = list(extract_resume_observations(prompt_sources))
+    observations.extend(_local_school_observations(prompt_sources, observations))
+    majors, schools = [], []
+    seen_majors, seen_schools = set(), set()
+    for item in observations:
+        if item.field in {"major", "major_group"} and item.value not in seen_majors:
+            seen_majors.add(item.value)
+            info = describe_major(item.value)
+            if info["status"] in {"MATCHED", "GROUP_ONLY"}:
+                majors.append({
+                    "raw": item.value,
+                    "normalized_major": info["normalized_major"],
+                    "major_group": info["major_category"],
+                    "discipline": info["discipline"],
+                })
+        elif item.field == "school" and item.value not in seen_schools:
+            seen_schools.add(item.value)
+            info = describe_school(item.value)
+            if info["name"] is not None:
+                schools.append({
+                    "raw": item.value,
+                    "school": info["name"],
+                    "double_first_class": info["included"],
+                    "catalog_version": info["version"],
+                })
+    reference = {}
+    if majors:
+        reference["majors"] = majors
+    if schools:
+        reference["schools"] = schools
+    return reference
+
+
 def recognize_resume(sources, request_model, requirements=(), *, allow_partial: bool = False, resume=None):
     prompt_sources = {key: re.sub(r"(?<!\d)\d{1,3}\s*岁", lambda match: "█"*len(match[0]), value[:16000])
                       for key, value in sources.items()}
@@ -34,6 +74,8 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
     try:
         payload = {"resume": dict(prompt_sources),
                    "requirements": [{"id": index, **asdict(rule)} for index, rule in enumerate(requirements)]}
+        if catalog_reference := _catalog_reference(prompt_sources):
+            payload["catalog_reference"] = catalog_reference
         if need_duration:
             # 日期和来源由本地编号，模型只返回相关性与对应职责的原文。
             payload["work_periods"] = [

@@ -79,9 +79,9 @@ class TestNewGreetingTask(unittest.TestCase):
         self.assertEqual(task.hard_filters[2].operator, "verify")
         self.assertEqual(task.hard_filters[2].source, "打字速度≥60字/分钟，准确率高")
         self.assertEqual(task.hard_filters[2].weight, 8)
-        # 校验结构化加分项专业值无多余冒号前缀且权重对齐
-        self.assertEqual(task.soft_preferences[0].field, "major")
-        self.assertEqual(task.soft_preferences[0].value, "计算机")
+        # 校验结构化加分项专业值自动归入目录大类且权重对齐
+        self.assertEqual(task.soft_preferences[0].field, "major_group")
+        self.assertEqual(task.soft_preferences[0].value, "计算机类")
         self.assertEqual(task.soft_preferences[0].source, "计算机专业优先")
         self.assertEqual(task.soft_preferences[0].weight, 5)
         # 校验含逗号的加分项整行保留在加分项中且权重对齐
