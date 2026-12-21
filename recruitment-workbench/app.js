@@ -694,16 +694,26 @@ function listCatalog() {
   if(state.catalogTab==="school")return listSchools(state.catalog.schools);
   if(!state.catalog) {$("#catalog-results").innerHTML='<p class="empty">专业目录尚未加载。</p>';return;}
   const data=state.catalog, input=state.query.trim().toLowerCase();
-  const rows=Object.entries(data.majors).filter(([code,name]) => {
-    const discipline=data.disciplines[code.slice(0,2)], group=data.groups[code.slice(0,4)];
-    return (!state.discipline || code.startsWith(state.discipline)) &&
-      [name,code,discipline,group,data.aliases[input]===name?input:""].some(item=>String(item || "").toLowerCase().includes(input));
-  });
+  // 合并教育部标准专业与无官方代码的补充专业，统一参与门类筛选和检索
+  const entries=[
+    ...Object.entries(data.majors).map(([code,name])=>({
+      code, name, disciplineCode:code.slice(0,2),
+      discipline:data.disciplines[code.slice(0,2)], group:data.groups[code.slice(0,4)],
+    })),
+    ...(data.custom_majors || []).map(item=>({
+      code:item.code, name:item.name, disciplineCode:item.discipline_code,
+      discipline:data.disciplines[item.discipline_code], group:data.groups[item.group_code],
+    })),
+  ];
+  const rows=entries.filter(({code,name,disciplineCode,discipline,group}) =>
+    (!state.discipline || disciplineCode===state.discipline) &&
+    [name,code,discipline,group,data.aliases[input]===name?input:""].some(item=>String(item || "").toLowerCase().includes(input))
+  );
   $("#catalog-count").textContent="2026 版 · "+rows.length+" 项匹配";
   const size=22, pages=Math.max(1, Math.ceil(rows.length/size));
-  const body=rows.slice(state.catalogPage*size,(state.catalogPage+1)*size).map(([code,name]) =>
-    "<tr><td>"+escape(name)+"</td><td>"+escape(data.groups[code.slice(0,4)] || "—")+"</td><td>"+
-    escape(data.disciplines[code.slice(0,2)])+"</td><td>"+escape(code)+"</td></tr>").join("");
+  const body=rows.slice(state.catalogPage*size,(state.catalogPage+1)*size).map(({code,name,discipline,group}) =>
+    "<tr><td>"+escape(name)+"</td><td>"+escape(group || "—")+"</td><td>"+
+    escape(discipline)+"</td><td>"+escape(code || "—")+"</td></tr>").join("");
   $("#catalog-results").innerHTML=body?'<div class="table-wrap"><table><thead><tr><th>标准专业名</th><th>专业类</th><th>学科门类</th><th>专业代码</th></tr></thead><tbody>'+
     body+'</tbody></table></div>'+catalogPager(pages):'<div class="empty">没有匹配的专业。</div>';
 }

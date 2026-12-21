@@ -14,7 +14,7 @@ def normalize_major_name(value: str) -> str:
 
 @dataclass(frozen=True)
 class Major:
-    code: str
+    code: str | None
     name: str
     discipline: str
     group: str | None
@@ -28,7 +28,17 @@ _BY_CODE = {
     code: Major(code, name, _CATALOG["disciplines"][code[:2]], _CATALOG["groups"].get(code[:4]))
     for code, name in _CATALOG["majors"].items()
 }
-_BY_NAME = {normalize_major_name(item.name): item for item in _BY_CODE.values()}
+# 补充专业可能无教育部官方代码（code 为 None），仅纳入名称索引与专业大类归属
+_CUSTOM_MAJORS = [
+    Major(
+        item["code"],
+        item["name"],
+        _CATALOG["disciplines"][item["discipline_code"]],
+        _CATALOG["groups"].get(item["group_code"]),
+    )
+    for item in _CATALOG["custom_majors"]
+]
+_BY_NAME = {normalize_major_name(item.name): item for item in (*_BY_CODE.values(), *_CUSTOM_MAJORS)}
 _ALIASES = {normalize_major_name(alias): _BY_NAME[normalize_major_name(name)]
             for alias, name in _CATALOG["aliases"].items()}
 _GROUPS = set(_CATALOG["groups"].values())

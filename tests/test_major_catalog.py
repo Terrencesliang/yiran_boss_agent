@@ -43,3 +43,14 @@ def test_combined_major_and_degree_line():
     result = evaluate_condition(rule, resume)
     assert result.status == "PASS"
     assert result.evidence[0].quote == "通信工程 • 本科"
+
+
+def test_custom_major_without_official_code_classifies_to_computer_group():
+    major = find_major("数据结构与大数据技术")
+    assert major is not None
+    assert (major.code, major.name, major.discipline, major.group) == (None, "数据结构与大数据技术", "工学", "计算机类")
+    resume = extract_resume_evidence({"dom": "教育经历\n大连理工大学城市学院 2022 - 2026\n数据结构与大数据技术 | 本科"})
+    result = evaluate_condition(Criterion("major_group", "equals", "计算机类", "计算机类"), resume)
+    assert result.status == "PASS"
+    assert result.evidence[0].quote == "数据结构与大数据技术 | 本科"
+    assert result.evidence[0].taxonomy_version == CATALOG_VERSION

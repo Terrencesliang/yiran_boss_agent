@@ -19,6 +19,7 @@ from boss_agent.work_timeline import extract_work_records, report_day_windows
     ("信息安全", "080904K", "计算机类", "exact_name"),
     ("网络工程", "080903", "计算机类", "exact_name"),
     ("数据科学与大数据技术", "080910T", "计算机类", "exact_name"),
+    ("数据结构与大数据技术", None, "计算机类", "exact_name"),
 ])
 def test_verified_major_mapping(raw, code, category, method):
     item = describe_major(raw)
