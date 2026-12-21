@@ -8359,14 +8359,20 @@ def build_advance_recommend_viewport_expression(*, to_top: bool = False) -> str:
   const doc = frame?.contentDocument || document;
   const hasChallenge = /验证码|安全验证|访问异常|访问过于频繁/.test((doc.body?.innerText || '').slice(0, 600));
   if (hasChallenge) return JSON.stringify({advanced: false, reason: 'page_challenge_detected'});
-  const card = [...doc.querySelectorAll('li.card-item[data-geekid], li.card-item[data-geek-id], .candidate-card-wrap[data-geekid], .candidate-card-wrap[data-geek-id], .card-inner[data-geekid], .card-inner[data-geek-id]')]
+  const card = [...doc.querySelectorAll('li.card-item[data-geekid], li.card-item[data-geek-id], .candidate-card-wrap[data-geekid], .candidate-card-wrap[data-geek-id], .card-inner[data-geekid], .card-inner[data-geek-id], [data-geekid], [data-geek-id]')]
     .find(el => el.getClientRects().length);
+  const toTop = __to_top__;
   let scroller = card?.parentElement;
+  let candidateContainer = null;
   // 标准模式下 body 的 scrollTop 赋值无效，向上遍历时跳过 body/html，交由 doc.scrollingElement 统一处理
-  while (scroller && scroller !== doc.body && scroller !== doc.documentElement && !(
-    /auto|scroll/.test(doc.defaultView.getComputedStyle(scroller).overflowY)
-    && scroller.scrollHeight > scroller.clientHeight
-  )) scroller = scroller.parentElement;
+  while (scroller && scroller !== doc.body && scroller !== doc.documentElement) {
+    const overflowY = doc.defaultView.getComputedStyle(scroller).overflowY;
+    if (/auto|scroll|overlay/.test(overflowY)) {
+      if (scroller.scrollHeight > scroller.clientHeight) break;
+      if (!candidateContainer && scroller.clientHeight > 0) candidateContainer = scroller;
+    }
+    scroller = scroller.parentElement;
+  }
   if ((!scroller || scroller === doc.body || scroller === doc.documentElement)
       && card && doc.scrollingElement?.contains(card)
       && doc.scrollingElement.scrollHeight > doc.scrollingElement.clientHeight) {
@@ -8374,9 +8380,19 @@ def build_advance_recommend_viewport_expression(*, to_top: bool = False) -> str:
   } else if (scroller === doc.body || scroller === doc.documentElement) {
     scroller = null;
   }
-  if (!scroller) return JSON.stringify({advanced: false, reason: 'scroll_container_unverified'});
+  if (!scroller) {
+    // 列表已有卡片但总高度不足一屏时，回顶视为已就位，向下翻页判为已见底而非容器校验失败
+    const fallback = candidateContainer || (
+      card && doc.scrollingElement?.contains(card) && doc.scrollingElement.clientHeight > 0
+        ? doc.scrollingElement : null
+    );
+    if (fallback) {
+      if (toTop && (fallback.scrollTop || 0) === 0) return JSON.stringify({advanced: true, reason: ''});
+      if (!toTop) return JSON.stringify({advanced: false, reason: 'end_of_list'});
+    }
+    return JSON.stringify({advanced: false, reason: 'scroll_container_unverified'});
+  }
   const before = scroller.scrollTop;
-  const toTop = __to_top__;
   scroller.scrollTop = toTop ? 0 : before + Math.max(1, Math.floor(scroller.clientHeight * 0.8));
   const advanced = toTop ? scroller.scrollTop === 0 : scroller.scrollTop > before;
   return JSON.stringify({advanced, reason: advanced ? '' : 'end_of_list'});

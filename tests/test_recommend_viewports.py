@@ -213,3 +213,41 @@ def test_ranking_phase_emits_per_candidate_heartbeats(tmp_path):
     ranking_candidates = [item.get("candidate") for item in heartbeats if item.get("phase") == "ranking" and item.get("candidate")]
     # 模型识别与排序评估两个循环均需按候选人刷新心跳
     assert ranking_candidates == ["c1", "c2", "c1", "c2"]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="需要 Node 执行模拟 DOM")
+def test_advance_recommend_viewport_supports_overlay_and_short_list():
+    overlay_expr = build_advance_recommend_viewport_expression(to_top=False)
+    short_down_expr = build_advance_recommend_viewport_expression(to_top=False)
+    short_top_expr = build_advance_recommend_viewport_expression(to_top=True)
+    script = f"""
+const html = {{ tagName: 'HTML', scrollTop: 0, clientHeight: 700, scrollHeight: 700, contains: () => true }};
+const body = {{ tagName: 'BODY', innerText: '', parentElement: html, scrollTop: 0, clientHeight: 700, scrollHeight: 700 }};
+const overlayWrap = {{ tagName: 'DIV', scrollTop: 0, clientHeight: 600, scrollHeight: 2400, parentElement: body }};
+const cardInOverlay = {{ parentElement: overlayWrap, getClientRects: () => [{{width: 100, height: 100}}] }};
+globalThis.document = {{
+  body,
+  documentElement: html,
+  scrollingElement: html,
+  defaultView: {{ getComputedStyle: el => ({{overflowY: el === overlayWrap ? 'overlay' : 'visible'}}) }},
+  querySelector: () => null,
+  querySelectorAll: () => [cardInOverlay]
+}};
+const overlayOut = JSON.parse({overlay_expr});
+const overlayScrollTop = overlayWrap.scrollTop;
+
+const shortWrap = {{ tagName: 'DIV', scrollTop: 0, clientHeight: 600, scrollHeight: 500, parentElement: body }};
+const cardInShort = {{ parentElement: shortWrap, getClientRects: () => [{{width: 100, height: 100}}] }};
+globalThis.document.defaultView = {{ getComputedStyle: el => ({{overflowY: el === shortWrap ? 'auto' : 'visible'}}) }};
+globalThis.document.querySelectorAll = () => [cardInShort];
+const shortDownOut = JSON.parse({short_down_expr});
+const shortTopOut = JSON.parse({short_top_expr});
+
+console.log(JSON.stringify({{overlayOut, overlayScrollTop, shortDownOut, shortTopOut}}));
+"""
+    result = subprocess.run(["node"], input=script, encoding="utf-8", capture_output=True, check=True)
+    payload = json.loads(result.stdout)
+    assert payload["overlayOut"] == {"advanced": True, "reason": ""}
+    assert payload["overlayScrollTop"] == 480
+    assert payload["shortDownOut"] == {"advanced": False, "reason": "end_of_list"}
+    assert payload["shortTopOut"] == {"advanced": True, "reason": ""}
