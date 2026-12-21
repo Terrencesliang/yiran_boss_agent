@@ -895,10 +895,10 @@ def evaluate_condition(
             any(rule.field == "school" and rule.value == DOUBLE_FIRST_CLASS for rule in leaves)
             and all(rule.field in EDUCATION_FIELDS | {"school"} for rule in leaves)
         )
-        # 含双一流豁免的教育条件组：院校由目录核验、学制与学历按同段核验，仅保留 AI 参考专业目录后对 major 的语义判定
+        # 含双一流豁免的教育条件组：院校由目录核验、学制与学历按同段核验，保留 AI 参考专业目录后对专业/专业大类的语义判定
         group_model_findings = (
             model_findings
-            if not double_first_class_group or any(rule.field == "major" for rule in leaves)
+            if not double_first_class_group or any(rule.field in {"major", "major_group"} for rule in leaves)
             else None
         )
         if condition.operator == "AND":
@@ -908,7 +908,7 @@ def evaluate_condition(
             if not double_first_class_group:
                 return model_findings
             child_leaves = list(iter_criteria(child))
-            if any(rule.field == "major" for rule in child_leaves):
+            if any(rule.field in {"major", "major_group"} for rule in child_leaves):
                 return model_findings
             return None
 
@@ -922,7 +922,7 @@ def evaluate_condition(
             for child in children:
                 if child.field == "education_level":
                     parts.append({"PASS": "学历符合", "FAIL": "学历不符", "UNKNOWN": "学历待核实"}[child.status])
-                elif child.field == "major_group":
+                elif child.field == "major_group" and child.method != "llm":
                     groups = "、".join(dict.fromkeys(str(ref.value) for ref in child.evidence if ref.value))
                     parts.append(f"专业归属{groups}" if groups else "专业类别待核实")
                 else:
@@ -958,12 +958,17 @@ def evaluate_condition(
             ]
             education_records = {item.record_id for item in resume.observations
                                  if item.field in EDUCATION_FIELDS and item.record_id}
-            # Keep the model's same-record judgment when several education histories are present.
+            # 目录直接命中目标大类时直接放行；归属其他大类（如人工智能→电子信息类）时不硬覆盖，交由参考目录的 AI 语义判定
             if catalog_facts and len(education_records) <= 1:
                 result = _deterministic(condition, replace(resume, facts={**resume.facts, "major_group": catalog_facts}))
                 groups = "、".join(sorted({str(fact.value) for fact in catalog_facts}))
-                reason = result.reason if result.status == "UNKNOWN" else f"简历专业经本科专业目录归入{groups}"
-                return replace(result, reason=reason, method="major_catalog")
+                if result.status == "PASS":
+                    return replace(result, reason=f"简历专业经本科专业目录归入{groups}", method="major_catalog")
+                ai_finding = model_findings.get(requirement_key(condition))
+                if ai_finding is None:
+                    reason = result.reason if result.status == "UNKNOWN" else f"简历专业经本科专业目录归入{groups}"
+                    return replace(result, reason=reason, method="major_catalog")
+                return ai_finding
         if condition.field == "education_mode" and condition.operator == "equals":
             # 模型判定须由同段事实支持，冲突时以明确标注和可复算的学制为准。
             checked = _evaluate_education_mode(condition, resume)

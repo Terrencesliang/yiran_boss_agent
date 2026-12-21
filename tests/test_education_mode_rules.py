@@ -347,9 +347,20 @@ def test_catalog_overrides_model_and_old_snapshot(school, major, expected):
     rules = [rule for condition in task.hard_filters for rule in iter_criteria(condition)]
 
     def model(payload):
-        decisions = [{"id": item["id"], "status": "PASS", "reason": "应判FAIL",
-                      "evidence": [{"source": "dom", "quote": "销售专员" if item["field"] == "job_related_requirement"
-                                    else education}]} for item in payload["requirements"]]
+        decisions = []
+        for item in payload["requirements"]:
+            if item["field"] == "major_group":
+                if major == "未收录专业":
+                    status, reason, evidence = "UNKNOWN", "专业未收录，待人工核实", []
+                elif major == "计算机科学与技术":
+                    status, reason, evidence = "PASS", "计算机科学与技术属于计算机类", [{"source": "dom", "quote": education}]
+                else:
+                    status, reason, evidence = "FAIL", f"{major}与计算机类无关", [{"source": "dom", "quote": education}]
+            else:
+                status, reason = "PASS", "应判FAIL"
+                evidence = [{"source": "dom", "quote": "销售专员" if item["field"] == "job_related_requirement"
+                             else education}]
+            decisions.append({"id": item["id"], "status": status, "reason": reason, "evidence": evidence})
         return json.dumps({"education": [{"source": "dom", "quote": education,
                             "fields": {"school": school, "education_level": "本科", "major": major}}],
                            "work": [], "decisions": decisions})
@@ -414,3 +425,45 @@ def test_ai_major_judgment_receives_catalog_reference_and_survives_school_or_gro
     finding = evaluate_condition(group, resume, model_findings=findings)
     assert finding.status == "PASS"
     assert finding.children[0].status == "PASS" and finding.children[1].status == "FAIL"
+
+
+def test_ai_can_pass_adjacent_major_like_artificial_intelligence_under_computer_group():
+    # 教育部目录将「人工智能」划在电子信息类，但 AI 参考目录后判定其满足计算机类要求时，规则层不得硬覆盖为 FAIL
+    task = parse_recruitment_task("岗位：AI电商运营助理，全日制本科，计算机专业或双一流院校")
+    dom = "教育经历\n广东石油化工学院\n2022 - 2026\n\n人工智能 • 本科"
+    rules = [rule for condition in task.hard_filters for rule in iter_criteria(condition)]
+    captured = {}
+
+    def model(payload):
+        captured.update(payload)
+        decisions = []
+        for item in payload["requirements"]:
+            if item["field"] == "major_group":
+                decisions.append({
+                    "id": item["id"], "status": "PASS",
+                    "reason": "人工智能在招聘业务上属于计算机相关专业，满足要求",
+                    "evidence": [{"source": "dom", "quote": "人工智能 • 本科"}],
+                })
+            else:
+                decisions.append({
+                    "id": item["id"], "status": "PASS", "reason": "满足条件",
+                    "evidence": [{"source": "dom", "quote": "广东石油化工学院\n2022 - 2026\n\n人工智能 • 本科"}],
+                })
+        return json.dumps({
+            "education": [{"source": "dom", "quote": "广东石油化工学院\n2022 - 2026\n\n人工智能 • 本科",
+                           "fields": {"school": "广东石油化工学院", "major": "人工智能", "education_level": "本科"}}],
+            "work": [], "decisions": decisions,
+        })
+
+    resume, findings, status = with_recognized_resume(extract_resume_evidence({"dom": dom}), "wjh", model, rules)
+    assert status == "completed"
+    ref = captured.get("catalog_reference") or {}
+    assert any(item["raw"] == "人工智能" and item["major_group"] == "电子信息类" for item in ref.get("majors", []))
+    result = rank_recruitment_preview(task, [{"candidate_id": "wjh", "sources": {"dom": dom},
+                                              "capture_status": "complete", "structured_evidence": resume,
+                                              "model_findings": findings}])
+    assert result["summary"]["qualified"] == 1
+    or_finding = next(item for item in result["ranked_candidates"][0]["hard_filters"] if item["field"] == "OR")
+    assert or_finding["status"] == "PASS"
+    assert "人工智能" in or_finding["reason"]
+    assert or_finding["children"][0]["status"] == "PASS" and or_finding["children"][1]["status"] == "FAIL"
