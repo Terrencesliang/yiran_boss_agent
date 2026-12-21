@@ -311,8 +311,10 @@ function newGreetingResults(rows, reasons, dryRun) {
     const conditions=decision?.conditions||[];
     const pending=conditions.length>0 && conditions.every(item=>item.status==="UNKNOWN");
     const score=pending?"待核实":percent===null?"未评估":percent+"%";
-    const status=row.sent?(row.reply_kind==="mismatch"?"已发不匹配回复":"已发匹配回复"):dryRun?"待筛选":"未发送";
-    const tone=row.sent?(row.reply_kind==="mismatch"?"notice":"pass"):(pending||row.reason==="criteria_low_confidence"?"notice":"neutral");
+    // 明确判定未满足要求且未发送回复时直接标为不匹配，与待核实/其他未发送状态区分
+    const notMet=!row.sent && !dryRun && row.reason==="criteria_not_met";
+    const status=row.sent?(row.reply_kind==="mismatch"?"已发不匹配回复":"已发匹配回复"):dryRun?"待筛选":notMet?"不匹配":"未发送";
+    const tone=row.sent?(row.reply_kind==="mismatch"?"notice":"pass"):notMet?"fail":(pending||row.reason==="criteria_low_confidence"?"notice":"neutral");
     const reason=row.sent?(row.reply_kind==="mismatch"?"按岗位规则判定不符合":"符合岗位规则，核心条件有简历证据"):
       reasons[row.reason]||"发送结果未确认";
     const blocking=conditions.filter(item=>item.kind==="core" && item.status!=="PASS");
