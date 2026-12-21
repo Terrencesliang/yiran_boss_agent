@@ -27,6 +27,7 @@ def connection(monkeypatch, tmp_path):
     client.list_pages = Mock(return_value=[])
     client.open_recommend_tab = Mock(return_value="new")
     client.focus_boss_tab = Mock(return_value=True)
+    client.switch_login_to_sms = Mock(return_value={"ready": True})
     clock = iter(i * 0.2 for i in range(300))
     monkeypatch.setattr(integration, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
     yield desk, client
@@ -168,3 +169,92 @@ def test_demo_does_not_access_real_chrome(connection):
         desk.connect_browser()
     client.list_pages.assert_not_called()
     desk.launch_browser.assert_not_called()
+
+
+def test_sms_login_switches_auth_page_and_waits_for_form_render(connection):
+    desk, client = connection
+    entry = page("/web/user/")
+    client.list_pages.return_value = [entry]
+    client.switch_login_to_sms.side_effect = [
+        {"ready": False, "clickedSwitch": True},
+        {"ready": True, "switchedRecruiter": True},
+    ]
+    result = desk.connect_browser(login_mode="sms")
+    assert result["opened"] and result["auth"] and result["login_mode"] == "sms" and result["sms_ready"]
+    assert client.switch_login_to_sms.call_count == 2
+    assert client.switch_login_to_sms.call_args_list[0].kwargs == {"allow_switch": True}
+    assert client.switch_login_to_sms.call_args_list[1].kwargs == {"allow_switch": False}
+
+
+def test_sms_login_skips_switch_when_already_on_recommend(connection):
+    desk, client = connection
+    entry = page("/web/chat/recommend", "rec")
+    client.list_pages.return_value = [entry]
+    result = desk.connect_browser(login_mode="sms")
+    assert result["opened"] and result["recommend"] and result["login_mode"] == "sms" and not result["sms_ready"]
+    client.focus_boss_tab.assert_called_once_with(entry)
+    client.switch_login_to_sms.assert_not_called()
+
+
+def test_sms_login_reports_failure_when_form_never_ready(connection):
+    desk, client = connection
+    entry = page("/web/user/")
+    client.list_pages.return_value = [entry]
+    client.switch_login_to_sms.return_value = {"ready": False, "clickedSwitch": False}
+    result = desk.connect_browser(login_mode="sms")
+    assert not result["opened"] and result["login_mode"] == "sms" and not result["sms_ready"]
+    assert "手机号验证码登录" in result["reason"]
+
+
+def test_connect_browser_rejects_unknown_login_mode(connection):
+    desk, client = connection
+    with pytest.raises(ValueError, match="不支持的登录方式"):
+        desk.connect_browser(login_mode="wechat")
+    client.list_pages.assert_not_called()
+
+
+def test_switch_login_to_sms_parses_cdp_result_and_handles_errors():
+    client = ChromeDebugClient("http://localhost:9445")
+    client._connect_cdp = Mock(return_value=Mock())
+    client._send_cdp_command = Mock(return_value={
+        "result": {"result": {"value": '{"ready": true, "clickedSwitch": true, "switchedRecruiter": true}'}}
+    })
+    result = client.switch_login_to_sms(page())
+    assert result == {"ready": True, "clickedSwitch": True, "switchedRecruiter": True}
+    assert client._send_cdp_command.call_args.args[1] == "Runtime.evaluate"
+    client._connect_cdp.return_value.close.assert_called_once()
+
+    client._send_cdp_command = Mock(return_value={"error": {"message": "detached"}})
+    assert client.switch_login_to_sms(page()) == {"ready": False, "reason": "cdp_error"}
+
+    non_boss = dict(page(), url="https://example.org/login")
+    assert client.switch_login_to_sms(non_boss) == {"ready": False, "reason": "not_zhipin_page"}
+
+
+def test_browser_connect_endpoint_forwards_login_mode(monkeypatch):
+    import io
+    import json
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "recruitment-workbench"))
+    import server as workbench_server
+
+    body = json.dumps({"login_mode": "sms"}).encode("utf-8")
+    handler = workbench_server.Handler.__new__(workbench_server.Handler)
+    handler.path = "/api/browser/connect"
+    handler.headers = {
+        "Host": "127.0.0.1:8766",
+        "Origin": "http://127.0.0.1:8766",
+        "Content-Length": str(len(body)),
+        "X-Workbench": "local-ui",
+    }
+    handler.rfile = io.BytesIO(body)
+    handler.local_host = lambda: True
+    handler.review_owner = lambda: "owner-1"
+    replies = []
+    handler.reply = lambda payload, status=200: replies.append((status, payload))
+    desk = SimpleNamespace(connect_browser=Mock(return_value={"opened": True, "login_mode": "sms", "sms_ready": True}))
+    handler.server = SimpleNamespace(workbench=desk)
+
+    handler.do_POST()
+    desk.connect_browser.assert_called_once_with(login_mode="sms")
+    assert replies == [(200, {"opened": True, "login_mode": "sms", "sms_ready": True})]

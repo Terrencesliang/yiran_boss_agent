@@ -215,6 +215,23 @@ class ChromeDebugClient:
             })
             return check.get("result", {}).get("result", {}).get("value") is True
 
+    def switch_login_to_sms(self, page: dict[str, Any], *, allow_switch: bool = True) -> dict[str, Any]:
+        """在 BOSS 登录页关闭遮挡提示并切换到手机号短信验证码登录。"""
+        if not self._is_zhipin_page(page) or not page.get("webSocketDebuggerUrl"):
+            return {"ready": False, "reason": "not_zhipin_page"}
+        with closing(self._connect_cdp(page["webSocketDebuggerUrl"], timeout=2)) as ws:
+            response = self._send_cdp_command(ws, "Runtime.evaluate", {
+                "expression": build_switch_login_to_sms_expression(allow_switch=allow_switch),
+                "returnByValue": True,
+            })
+        if "error" in response:
+            return {"ready": False, "reason": "cdp_error"}
+        raw = response.get("result", {}).get("result", {}).get("value")
+        if not isinstance(raw, str):
+            return {"ready": False, "reason": "invalid_payload"}
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {"ready": False, "reason": "invalid_payload"}
+
     def _chat_pages(self, pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # 同一任务始终操作同一个标签页，关闭后不能接管其他会话。
         if self._chat_page_id is None:
@@ -6602,6 +6619,150 @@ def build_return_to_job_search_expression(return_url: str) -> str:
     return expression.replace("__RETURN_URL__", json.dumps(return_url, ensure_ascii=False))
 
 
+def build_switch_login_to_sms_expression(*, allow_switch: bool = True) -> str:
+    expression = """
+(() => {
+  const allowSwitch = __ALLOW_SWITCH__;
+  const textOf = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\\s+/g, ' ').trim();
+  const isVisible = (el) => {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    return rect.width > 0
+      && rect.height > 0
+      && style.visibility !== 'hidden'
+      && style.display !== 'none'
+      && style.opacity !== '0';
+  };
+
+  // 先关闭「扫码失败，请重试」等模态提示，避免遮挡登录切换入口。
+  let dismissedModal = false;
+  const modalConfirm = Array.from(document.querySelectorAll('button, a, span, div')).find((el) => {
+    if (!isVisible(el)) return false;
+    const text = textOf(el);
+    if (text !== '我知道了') return false;
+    return el.children.length === 0 || el.tagName === 'BUTTON' || el.tagName === 'A';
+  });
+  if (modalConfirm) {
+    modalConfirm.click();
+    dismissedModal = true;
+  }
+
+  const findPhoneInput = () => Array.from(document.querySelectorAll('input')).find((el) => {
+    if (!isVisible(el) || el.disabled) return false;
+    const type = (el.getAttribute('type') || 'text').toLowerCase();
+    if (['hidden', 'checkbox', 'radio', 'submit', 'button', 'password'].includes(type)) return false;
+    const placeholder = (el.getAttribute('placeholder') || '').trim();
+    const name = (el.getAttribute('name') || '').toLowerCase();
+    const cls = (el.className || '').toString().toLowerCase();
+    return placeholder.includes('手机号') || name.includes('phone') || name.includes('account')
+      || type === 'tel' || cls.includes('ipt-phone');
+  });
+
+  const findCodeInput = () => Array.from(document.querySelectorAll('input')).find((el) => {
+    if (!isVisible(el) || el.disabled) return false;
+    const type = (el.getAttribute('type') || 'text').toLowerCase();
+    if (['hidden', 'checkbox', 'radio', 'submit', 'button', 'password'].includes(type)) return false;
+    const placeholder = (el.getAttribute('placeholder') || '').trim();
+    const name = (el.getAttribute('name') || '').toLowerCase();
+    const cls = (el.className || '').toString().toLowerCase();
+    return placeholder.includes('验证码') || name.includes('code') || cls.includes('ipt-sms');
+  });
+
+  const findSmsTrigger = () => Array.from(document.querySelectorAll('button, a, span, div')).find((el) => {
+    if (!isVisible(el)) return false;
+    const text = textOf(el);
+    if (!text || text.length > 16) return false;
+    return (text.includes('发送验证码') || text.includes('获取验证码'))
+      && (el.children.length === 0 || el.tagName === 'BUTTON' || el.tagName === 'A');
+  });
+
+  let phoneInput = findPhoneInput();
+  let codeInput = findCodeInput();
+  let smsTrigger = findSmsTrigger();
+  let clickedSwitch = false;
+
+  // 仅在尚未处于短信验证码表单时触发切换，避免重复点击切回扫码登录。
+  if (!(phoneInput && (codeInput || smsTrigger)) && allowSwitch) {
+    const switchCandidates = Array.from(document.querySelectorAll('button, a, span, div, i'));
+    const byText = switchCandidates.find((el) => {
+      if (!isVisible(el)) return false;
+      const text = textOf(el);
+      if (!text || text.length > 16) return false;
+      if (text.includes('扫码')) return false;
+      return (text.includes('验证码登录') || text.includes('短信登录') || text.includes('手机号登录'))
+        && (el.children.length === 0 || el.tagName === 'BUTTON' || el.tagName === 'A');
+    });
+    let switchTarget = byText
+      ? (byText.closest('.btn-switch, .btn-sign-switch, .switch-btn, .qr-switch, button, a') || byText)
+      : null;
+    // 密码登录页已存在手机号框时，不回退到通用角标，以免误切回扫码。
+    if (!switchTarget && !phoneInput) {
+      switchTarget = Array.from(document.querySelectorAll(
+        '.btn-switch, .btn-sign-switch, .switch-btn, .qr-switch, [ka*="sms"], [ka*="phone"]'
+      )).find((el) => isVisible(el) && !textOf(el).includes('扫码')) || null;
+    }
+    if (switchTarget) {
+      switchTarget.click();
+      // 若提示气泡自身无点击事件，补点同级角标切换按钮。
+      if (!findPhoneInput() && byText && switchTarget === byText) {
+        const tipBox = byText.closest('[class*="tip"]') || byText;
+        const container = tipBox.parentElement;
+        if (container) {
+          const siblingSwitch = Array.from(container.children).find(
+            (child) => child !== tipBox && isVisible(child) && !textOf(child).includes('扫码')
+          );
+          if (siblingSwitch) siblingSwitch.click();
+        }
+      }
+      clickedSwitch = true;
+    }
+    phoneInput = findPhoneInput();
+    codeInput = findCodeInput();
+    smsTrigger = findSmsTrigger();
+  }
+
+  // 表单出现后优先切到招聘者身份（「我要招人」）。
+  let switchedRecruiter = false;
+  if (phoneInput) {
+    const recruiterTab = Array.from(document.querySelectorAll('button, a, span, div, li')).find((el) => {
+      if (!isVisible(el)) return false;
+      const text = textOf(el);
+      if (!['我要招人', '我是Boss', '我要招聘'].includes(text)) return false;
+      return el.children.length === 0 || ['BUTTON', 'A', 'LI'].includes(el.tagName);
+    });
+    if (recruiterTab) {
+      const cls = ((recruiterTab.className || '') + ' ' + ((recruiterTab.parentElement && recruiterTab.parentElement.className) || '')).toLowerCase();
+      const selected = recruiterTab.getAttribute('aria-selected') === 'true'
+        || /\\b(active|cur|current|selected)\\b/.test(cls);
+      if (!selected) {
+        recruiterTab.click();
+        switchedRecruiter = true;
+        phoneInput = findPhoneInput();
+        codeInput = findCodeInput();
+        smsTrigger = findSmsTrigger();
+      }
+    }
+  }
+
+  const ready = Boolean(phoneInput && (codeInput || smsTrigger));
+  if (ready) {
+    phoneInput.focus();
+  }
+  return JSON.stringify({
+    ready,
+    dismissedModal,
+    clickedSwitch,
+    switchedRecruiter,
+    hasPhoneInput: Boolean(phoneInput),
+    hasCodeInput: Boolean(codeInput),
+    hasSmsTrigger: Boolean(smsTrigger),
+  });
+})()
+""".strip()
+    return expression.replace("__ALLOW_SWITCH__", "true" if allow_switch else "false")
+
+
 def build_chrome_launch_command(
     chrome_path: Path,
     user_data_dir: Path,
@@ -9538,3 +9699,7 @@ if __name__ == "__main__":
         {"result": {}}, {"result": {}}, {"result": {"result": {"value": True}}},
     ])
     print("恢复并置前", demo.focus_boss_tab(demo_tab), [call.args[1] for call in demo._send_cdp_command.call_args_list])
+    demo._send_cdp_command = Mock(return_value={
+        "result": {"result": {"value": json.dumps({"ready": True, "clickedSwitch": True, "switchedRecruiter": True})}}
+    })
+    print("切换验证码登录", demo.switch_login_to_sms(demo_tab))

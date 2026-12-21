@@ -1463,10 +1463,11 @@ document.addEventListener("click",async event=>{
     }
     if(data.launchPage)await queue("launch",{page:data.launchPage});
     if(data.op) await queue(data.op);
-    if(data.browserConnect && !workspace.browserConnecting){
-      workspace.browserConnecting=true;
+    if((data.browserConnect || data.browserSmsLogin) && !workspace.browserConnecting){
+      const loginMode=data.browserSmsLogin?"sms":"";
+      workspace.browserConnecting=loginMode || true;
       render();
-      try {workspace.browser=await post("/api/browser/connect",{});}
+      try {workspace.browser=await post("/api/browser/connect",loginMode?{login_mode:loginMode}:{});}
       finally {workspace.browserConnecting=false;render();}
     }
     if(data.useGreetingRequirements){

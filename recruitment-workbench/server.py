@@ -291,7 +291,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(workspace.edit_workbench_faq(payload))
                     return
                 if self.path == "/api/browser/connect":
-                    self.reply(workspace.connect_browser())
+                    if not isinstance(payload, dict):
+                        raise ValueError("连接请求必须是对象")
+                    self.reply(workspace.connect_browser(login_mode=payload.get("login_mode")))
                     return
                 result = {
                     "/api/brand-categories": lambda: workspace.save_brand_category(payload),

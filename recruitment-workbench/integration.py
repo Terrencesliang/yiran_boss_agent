@@ -926,9 +926,12 @@ class Workbench:
                 "auth": any(ChromeDebugClient._is_zhipin_auth_or_verify_path(path) for path in paths),
                 "chat": CHAT in paths, "tabs": tabs}
 
-    def connect_browser(self):
+    def connect_browser(self, login_mode=None):
         if self.demo or self.mock_dir:
             raise ValueError("离线演示无需连接 BOSS")
+        mode = str(login_mode).strip().lower() if login_mode is not None else ""
+        if mode not in {"", "qr", "sms"}:
+            raise ValueError("不支持的登录方式")
         endpoint = urlsplit(self.endpoint)
         if endpoint.scheme != "http" or endpoint.hostname not in {"localhost", "127.0.0.1", "::1"} or not endpoint.port:
             raise ValueError("一键启动需要配置本地 Chrome 调试端口")
@@ -939,6 +942,8 @@ class Workbench:
             attempts = 0
             pending = None
             retry_at = 0
+            sms_retry_at = 0
+            sms_result = None
             while True:
                 try:
                     pages = client.list_pages()
@@ -967,7 +972,19 @@ class Workbench:
                     try:
                         if entry:
                             if client.focus_boss_tab(entry):
-                                return {**status, "opened": True}
+                                if mode != "sms":
+                                    return {**status, "opened": True}
+                                if status["recommend"]:
+                                    return {**status, "opened": True, "login_mode": "sms", "sms_ready": False}
+                                if status["auth"]:
+                                    sms_result = client.switch_login_to_sms(
+                                        entry, allow_switch=time.monotonic() >= sms_retry_at
+                                    )
+                                    # 点击切换后等待前端视图渲染，避免连续点击切回扫码登录。
+                                    if sms_result.get("clickedSwitch"):
+                                        sms_retry_at = time.monotonic() + 1.5
+                                    if sms_result.get("ready"):
+                                        return {**status, "opened": True, "login_mode": "sms", "sms_ready": True}
                         # 新标签跳转中不再开第二个，创建失败或标签消失才重试。
                         elif (attempts < 2 and time.monotonic() >= retry_at
                               and not any(pending and page.get("id") == pending for page in pages)):
@@ -982,10 +999,14 @@ class Workbench:
                 time.sleep(0.3)
             if not status["connected"]:
                 reason = "未连接到专用 Chrome，请检查调试端口后重试。"
+            elif mode == "sms" and status["auth"] and sms_result is not None:
+                reason = "已将 BOSS 登录页置前，但未能切换到手机号验证码登录，请在 Chrome 中手动点击「验证码登录/注册」。"
             elif status["recommend"] or status["auth"]:
                 reason = "未能将 BOSS 页面置于前台，请检查 Chrome 窗口后重试。"
             else:
                 reason = "已连接 Chrome，但未打开 BOSS 登录页或推荐页，请检查网络后重试。"
+            if mode == "sms":
+                return {**status, "opened": False, "login_mode": "sms", "sms_ready": False, "reason": reason}
             return {**status, "opened": False, "reason": reason}
 
     def launch_browser(self, path):

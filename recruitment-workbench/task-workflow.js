@@ -292,10 +292,12 @@ operationPages.runs=()=>title("运行记录","查看岗位同步和筛选预览�
 operationPages.settings=()=>{
   const browser=workspace.browser, mock=workspace.mode==="mock";
   const connection=browser?.mode==="demo"?"本地服务已响应，离线演示无需连接 BOSS。":
-    mock?"离线演示无需连接 BOSS。":workspace.browserConnecting?"正在打开 Chrome 并检查连接…":
+    mock?"离线演示无需连接 BOSS。":
+    workspace.browserConnecting==="sms"?"正在打开 Chrome 并切换到手机号验证码登录…":
+    workspace.browserConnecting?"正在打开 Chrome 并检查连接…":
     browser?.opened===false?browser.reason:
     browser?.recommend?"已连接 Chrome，推荐牛人页面已打开。":
-    browser?.auth?"已检测到 BOSS 登录或验证页，请在 Chrome 完成登录或验证，再检查连接。":
+    browser?.auth?(browser?.login_mode==="sms" && browser?.sms_ready?"已切换到 BOSS 手机号验证码登录页，请在 Chrome 输入手机号与短信验证码完成登录，再检查连接。":"已检测到 BOSS 登录或验证页，请在 Chrome 完成登录或验证，再检查连接。"):
     browser?.connected?"已连接 Chrome，尚未检测到 BOSS 登录页或推荐页，请点击「一键打开并连接 BOSS」。":
     browser?"未检测到 Chrome 调试连接。":"浏览器连接待检查";
   return title("系统设置","查看岗位同步、解析方式和本地连接。")+
@@ -303,7 +305,7 @@ operationPages.settings=()=>{
     '</dd></div><div><dt>岗位</dt><dd>'+escape(syncStatus())+'</dd></div><div><dt>解析配置</dt><dd>'+
     (workspace.configured_parser==="ai"?"已启用 AI，失败时使用本地规则":"本地规则")+'</dd></div></dl>')+
     actionPanel("连接检查",'<p role="status">'+escape(connection)+'</p><div class="controls">'+
-    (!mock?button("一键打开并连接 BOSS","browser-connect","1"):"")+button("检查本地连接","browser-check","1")+
+    (!mock?button("一键打开并连接 BOSS","browser-connect","1")+button("手机号 + 验证码登录","browser-sms-login","1"):"")+button("检查本地连接","browser-check","1")+
     '</div><details><summary>高级配置与诊断</summary><p>'+escape(workspace.endpoint || "")+'</p>'+
     (!mock?'<div class="controls">'+
       button("检查页面","op","diagnose")+button("测试模型连接","op","model-test")+
