@@ -118,6 +118,78 @@ def test_collect_propagates_run_cancelled_from_ocr_heartbeat():
                               job_id=None, delay=0, on_progress=cancel_on_progress)
 
 
+def test_canvas_resumes_with_same_dom_shell_but_distinct_ocr_are_not_marked_repeated():
+    from boss_agent.recommend_preview import CaptureBatch, _collect_current_view
+
+    class TwoCanvasClient:
+        mock_dir = None
+
+        def capture_recommend_candidates(self, **kw):
+            return {"candidates": [
+                {"candidateId": "geek-1", "candidateName": "候选人甲"},
+                {"candidateId": "geek-2", "candidateName": "候选人乙"},
+            ]}
+
+        def close_recommend_detail(self, url_contains):
+            return {"closed": True, "verifiedClosed": True, "after": {"detailOpen": False}}
+
+        def open_recommend_candidate(self, candidate_id, **kw):
+            return {"opened": True, "candidateId": candidate_id}
+
+        def capture_candidate_resume(self, url_contains, *, expected_candidate_id=None, on_heartbeat=None):
+            ocr = (
+                "甲某 本科 计算机科学与技术 2021-2025 示例大学"
+                if expected_candidate_id == "geek-1"
+                else "乙某 本科 软件工程 2020-2024 另一大学"
+            )
+            return {
+                "detailOpen": True,
+                "captureStatus": "ready",
+                "detailCandidateId": expected_candidate_id,
+                "fullDomText": "收藏\n转发\n举报\n不合适\n打招呼",
+                "ocrText": ocr,
+            }
+
+    batch = CaptureBatch()
+    _collect_current_view(TwoCanvasClient(), batch, budget=2, url_contains="/web/chat/recommend", job_id=None, delay=0)
+    assert len(batch.observed) == 2
+    assert batch.failed == []
+
+
+def test_canvas_ocr_runs_with_vision_model_without_tesseract_and_circuits_on_429(monkeypatch):
+    from urllib.error import HTTPError
+
+    client = ChromeDebugClient("http://127.0.0.1:9222")
+    monkeypatch.setenv("BOSS_AGENT_LLM_MODEL", "deepseek-flash")
+    monkeypatch.setenv("BOSS_AGENT_LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("BOSS_AGENT_LLM_API_KEY", "test-key")
+    monkeypatch.setattr(client, "_find_tesseract", lambda: "")
+    monkeypatch.setattr(client, "_evaluate_json", lambda *args, **kw: {
+        "found": True,
+        "scrollContainer": {"positions": [0]},
+        "segments": [{"dataUrl": "data:image/png;base64,abc", "scrollTop": 0, "width": 10, "height": 10}],
+    })
+    monkeypatch.setattr(client, "_model_transcribe_image", lambda *args, **kw: "教育经历 某某大学 本科")
+    ok_res = client._capture_recommend_canvas_ocr("ws://mock")
+    assert ok_res["status"] == "ok"
+    assert "某某大学" in ok_res["text"]
+
+    # 验证 429 限流立即熔断，不再发起第二次 HTTP 请求
+    calls = []
+
+    def fake_urlopen(request, timeout=45):
+        calls.append(request.full_url)
+        raise HTTPError(request.full_url, 429, "Too Many Requests", {}, None)
+
+    client2 = ChromeDebugClient("http://127.0.0.1:9222")
+    client2._vision_budget = 8
+    monkeypatch.setattr("boss_agent.chrome_debug.urlopen", fake_urlopen)
+    assert client2._model_transcribe_image("data:image/png;base64,a") == ""
+    assert client2._model_transcribe_image("data:image/png;base64,b") == ""
+    assert len(calls) == 1
+    assert client2._vision_circuit_open is True
+
+
 @pytest.mark.skipif(not shutil.which("node"), reason="Node executes the browser identity transaction")
 def test_card_open_binds_unlabelled_detail_and_rejects_changed_identity(monkeypatch):
     # 生成定位与事务绑定表达式，验证点击由外部 CDP 拟人鼠标驱动、不触发 DOM .click()

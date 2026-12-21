@@ -201,7 +201,15 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
                 for key, value in (("dom", "fullDomText"), ("ocr", "ocrText"))
                 if isinstance(text := detail.get(value), str) and text.strip()
             }
-            stale = any(batch.previous_fingerprints.get(source) == digest for source, digest in fingerprints.items())
+            shared_sources = [source for source in fingerprints if source in batch.previous_fingerprints]
+            # 纯 Canvas 简历外层 DOM 模板文案可能相同，存在 OCR 时以 OCR 指纹为准避免误判串人
+            if "ocr" in shared_sources:
+                stale = batch.previous_fingerprints["ocr"] == fingerprints["ocr"]
+            else:
+                stale = bool(shared_sources) and all(
+                    batch.previous_fingerprints[source] == fingerprints[source]
+                    for source in shared_sources
+                )
             batch.previous_fingerprints = fingerprints
             if stale:
                 raise ValueError("repeated_detail_content_identity_unverified")

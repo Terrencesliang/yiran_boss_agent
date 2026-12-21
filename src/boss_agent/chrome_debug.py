@@ -22,6 +22,7 @@ from io import BytesIO
 from pathlib import Path
 import threading
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import quote, urljoin, urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -142,6 +143,8 @@ class ChromeDebugClient:
         # 记录上一次 CDP 鼠标停放坐标，用于生成连续的拟人移动轨迹
         self._cursor_position: tuple[float, float] | None = None
         self._vision_budget_lock = threading.Lock()
+        self._vision_failures = 0
+        self._vision_circuit_open = False
 
     @staticmethod
     def _connect_cdp(websocket_url: str, timeout: float = 5):
@@ -5220,9 +5223,12 @@ class ChromeDebugClient:
         *,
         on_heartbeat=None,
     ) -> dict[str, Any]:
-        self._vision_budget = 8
+        with self._vision_budget_lock:
+            self._vision_budget = 8
+            self._vision_failures = 0
+            self._vision_circuit_open = False
         tesseract = self._find_tesseract()
-        if not tesseract:
+        if not tesseract and not self._has_vision_model_config():
             return {"status": "ocr_tesseract_not_found"}
 
         # 通过真实鼠标滚轮 + CDP 视口区域截图分段采集简历，全程不调用 canvas.toDataURL
@@ -5430,9 +5436,12 @@ class ChromeDebugClient:
         return fallback
 
     def _capture_recommend_canvas_ocr_single(self, websocket_url: str, tesseract: str | None = None) -> dict[str, Any]:
-        self._vision_budget = 2
+        with self._vision_budget_lock:
+            self._vision_budget = 2
+            self._vision_failures = 0
+            self._vision_circuit_open = False
         tesseract = tesseract or self._find_tesseract()
-        if not tesseract:
+        if not tesseract and not self._has_vision_model_config():
             return {"status": "ocr_tesseract_not_found"}
 
         # 优先按 Canvas 视口裁剪框直接通过 CDP 截屏，避免调用 canvas.toDataURL
@@ -5693,16 +5702,24 @@ class ChromeDebugClient:
             + pack_chunk(b"IEND", b"")
         )
 
+    @staticmethod
+    def _has_vision_model_config() -> bool:
+        return bool(
+            os.environ.get("BOSS_AGENT_LLM_MODEL")
+            and (os.environ.get("BOSS_AGENT_LLM_BASE_URL") or "").rstrip("/")
+            and (os.environ.get("BOSS_AGENT_LLM_API_KEY") or "")
+        )
+
     def _model_transcribe_image(self, data_url: str, prompt: str | None = None) -> str:
-        """优先用多模态模型转写简历图片；失败或超额时返回空串，交给 Tesseract。"""
+        """优先用多模态模型转写简历图片；失败、熔断或超额时返回空串，交给 Tesseract。"""
         model = os.environ.get("BOSS_AGENT_LLM_MODEL")
         base = (os.environ.get("BOSS_AGENT_LLM_BASE_URL") or "").rstrip("/")
         key = os.environ.get("BOSS_AGENT_LLM_API_KEY") or ""
         if not (model and base and key):
             return ""
-        # 并发转写多屏截图时加锁扣减视觉调用预算，避免竞态超额
+        # 并发转写多屏截图时加锁扣减视觉预算并检查异常熔断状态
         with self._vision_budget_lock:
-            if getattr(self, "_vision_budget", 0) <= 0:
+            if self._vision_circuit_open or getattr(self, "_vision_budget", 0) <= 0:
                 return ""
             self._vision_budget -= 1
         payload = {
@@ -5721,8 +5738,27 @@ class ChromeDebugClient:
                               method="POST")
             with urlopen(request, timeout=45) as response:
                 body = json.loads(response.read().decode("utf-8"))
-            return str(body["choices"][0]["message"].get("content") or "").strip()
+            text = str(body["choices"][0]["message"].get("content") or "").strip()
+            with self._vision_budget_lock:
+                if text:
+                    self._vision_failures = 0
+                else:
+                    self._vision_failures += 1
+                    if self._vision_failures >= 2:
+                        self._vision_circuit_open = True
+            return text
+        except HTTPError as exc:
+            # 命中鉴权失败或限流时立即熔断本份简历剩余视觉调用，避免连续撞超时
+            with self._vision_budget_lock:
+                self._vision_failures += 1
+                if exc.code in {401, 403, 429} or self._vision_failures >= 2:
+                    self._vision_circuit_open = True
+            return ""
         except Exception:
+            with self._vision_budget_lock:
+                self._vision_failures += 1
+                if self._vision_failures >= 2:
+                    self._vision_circuit_open = True
             return ""
 
     def _ocr_canvas_data_url_segment(self, canvas: dict[str, Any], tesseract: str) -> dict[str, Any]:
@@ -5740,6 +5776,12 @@ class ChromeDebugClient:
                 "text": vision_text,
                 "stderr": "",
                 "vision": True,
+                "scrollTop": canvas.get("scrollTop"),
+                "canvas": {key: canvas.get(key) for key in ("width", "height", "cssWidth", "cssHeight")},
+            }
+        if not tesseract:
+            return {
+                "status": "ocr_tesseract_not_found",
                 "scrollTop": canvas.get("scrollTop"),
                 "canvas": {key: canvas.get(key) for key in ("width", "height", "cssWidth", "cssHeight")},
             }
