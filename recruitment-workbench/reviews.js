@@ -142,14 +142,22 @@ const captureDetailHints={
   candidate_card_changed:"滚动后卡片身份变化，未完成简历采集",
   detail_open_timeout:"点击卡片后简历弹窗超时未打开",
   detail_identity_unverified:"简历弹窗身份核验未通过",
+  detail_identity_mismatch_or_unverified:"简历弹窗身份核验未通过",
   detail_loading:"简历详情加载超时",
+  detail_not_ready:"简历详情加载超时",
+  detail_not_ready_or_identity_unverified:"简历详情未就绪或身份核验未通过",
+  detail_missing:"未读取到简历详情内容",
+  detail_changed_during_ocr:"简历识别期间弹窗已切换或关闭",
+  repeated_detail_content_identity_unverified:"简历内容与上一位重复，为防串人已跳过",
+  resume_evidence_missing:"简历内容为空或未识别出有效文本",
+  card_open_failed_or_identity_mismatch:"卡片打开失败或身份不一致",
   binding_failed:"简历弹窗防串人绑定失败",
 };
 function screeningReasons(row) {
   if(row.official_status==="CAPTURE_FAILED") {
     if(row.capture_reason==="candidate_id_required") return ["未能确认候选人身份，未完成简历采集"];
-    if(row.capture_detail_reason && captureDetailHints[row.capture_detail_reason])
-      return [captureDetailHints[row.capture_detail_reason]];
+    const detailHint=captureDetailHints[row.capture_detail_reason] || captureDetailHints[row.capture_reason];
+    if(detailHint) return [detailHint];
     return ["未能完成简历采集"];
   }
   const reasons=[];

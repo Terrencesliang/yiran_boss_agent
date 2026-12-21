@@ -16,9 +16,11 @@ import sys
 import tempfile
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from io import BytesIO
 from pathlib import Path
+import threading
 from typing import Any
 from urllib.parse import quote, urljoin, urlsplit
 from urllib.request import Request, urlopen
@@ -139,6 +141,7 @@ class ChromeDebugClient:
         self._recommend_focus_socket = None
         # 记录上一次 CDP 鼠标停放坐标，用于生成连续的拟人移动轨迹
         self._cursor_position: tuple[float, float] | None = None
+        self._vision_budget_lock = threading.Lock()
 
     @staticmethod
     def _connect_cdp(websocket_url: str, timeout: float = 5):
@@ -4995,9 +4998,12 @@ class ChromeDebugClient:
         self,
         url_contains: str | None = "/web/chat/recommend",
         *, expected_candidate_id: str | None = None,
+        on_heartbeat=None,
     ) -> dict[str, Any]:
         if expected_candidate_id is not None:
-            return self._capture_verified_recommend_resume(expected_candidate_id, url_contains)
+            return self._capture_verified_recommend_resume(
+                expected_candidate_id, url_contains, on_heartbeat=on_heartbeat,
+            )
         if self.mock_dir is not None:
             if self._mock_current_candidate_id:
                 candidates = json.loads((self.mock_dir / "recommend_candidates.json").read_text(encoding="utf-8"))
@@ -5057,7 +5063,13 @@ class ChromeDebugClient:
                 latest.setdefault("ocrStatus", "skipped_canvas_not_ready")
         return latest
 
-    def _capture_verified_recommend_resume(self, candidate_id: str, url_contains: str | None) -> dict[str, Any]:
+    def _capture_verified_recommend_resume(
+        self,
+        candidate_id: str,
+        url_contains: str | None,
+        *,
+        on_heartbeat=None,
+    ) -> dict[str, Any]:
         if self.mock_dir is not None:
             if self._mock_current_candidate_id != candidate_id:
                 return {"captureStatus": "detail_identity_mismatch"}
@@ -5071,6 +5083,8 @@ class ChromeDebugClient:
         latest: dict[str, Any] = {}
         previous_signature = None
         while time.monotonic() < deadline:
+            if on_heartbeat is not None:
+                on_heartbeat()
             latest = self._evaluate_json(websocket_url, expression)
             signature = (latest.get("fullDomText"), latest.get("resumeFrameSrc"))
             verified = latest.get("detailCandidateId") == candidate_id and latest.get("captureStatus") == "ready"
@@ -5078,8 +5092,13 @@ class ChromeDebugClient:
                 if not latest.get("canvasExpected"):
                     return latest
                 canvas = self._wait_recommend_resume_canvas_ready(websocket_url, timeout_seconds=12)
+                if on_heartbeat is not None:
+                    on_heartbeat()
                 if canvas.get("ready"):
-                    latest = self._augment_resume_with_canvas_ocr(websocket_url, latest)
+                    if on_heartbeat is not None:
+                        latest = self._augment_resume_with_canvas_ocr(websocket_url, latest, on_heartbeat=on_heartbeat)
+                    else:
+                        latest = self._augment_resume_with_canvas_ocr(websocket_url, latest)
                     ocr = latest.get("ocr") or {}
                     scroll = ocr.get("scrollContainer") or {}
                     positions = scroll.get("positions") or []
@@ -5090,11 +5109,14 @@ class ChromeDebugClient:
                         latest["ocrTruncated"] = True
                 else:
                     latest["ocrStatus"] = "canvas_not_ready"
-                # Never attribute OCR to a detail that changed during capture.
+                # 仅校验候选人身份、详情就绪状态与简历 iframe 未切换，避免侧栏异步动态文案变动误杀有效 OCR 结果
                 after = self._evaluate_json(websocket_url, expression)
-                if (after.get("detailCandidateId") == candidate_id and after.get("captureStatus") == "ready"
-                        and (after.get("fullDomText"), after.get("resumeFrameSrc")) == signature):
-                    return {**latest, "fullDomText": after.get("fullDomText", "")}
+                if (
+                    after.get("detailCandidateId") == candidate_id
+                    and after.get("captureStatus") == "ready"
+                    and after.get("resumeFrameSrc") == latest.get("resumeFrameSrc")
+                ):
+                    return {**latest, "fullDomText": after.get("fullDomText") or latest.get("fullDomText", "")}
                 return {"captureStatus": "detail_changed_during_ocr"}
             previous_signature = signature if verified else None
             time.sleep(0.4)
@@ -5165,10 +5187,19 @@ class ChromeDebugClient:
             time.sleep(0.45)
         return {**last, "stable": False, "timeout": True}
 
-    def _augment_resume_with_canvas_ocr(self, websocket_url: str, resume: dict[str, Any]) -> dict[str, Any]:
+    def _augment_resume_with_canvas_ocr(
+        self,
+        websocket_url: str,
+        resume: dict[str, Any],
+        *,
+        on_heartbeat=None,
+    ) -> dict[str, Any]:
         if not resume.get("detailOpen"):
             return resume
-        ocr = self._capture_recommend_canvas_ocr(websocket_url)
+        if on_heartbeat is not None:
+            ocr = self._capture_recommend_canvas_ocr(websocket_url, on_heartbeat=on_heartbeat)
+        else:
+            ocr = self._capture_recommend_canvas_ocr(websocket_url)
         resume = {**resume, "ocr": ocr, "ocrStatus": ocr.get("status", "")}
         text = str(ocr.get("text") or "").strip()
         if not text:
@@ -5183,7 +5214,12 @@ class ChromeDebugClient:
             "resumeSource": ocr.get("resumeSource") or "detail+canvas_ocr",
         }
 
-    def _capture_recommend_canvas_ocr(self, websocket_url: str) -> dict[str, Any]:
+    def _capture_recommend_canvas_ocr(
+        self,
+        websocket_url: str,
+        *,
+        on_heartbeat=None,
+    ) -> dict[str, Any]:
         self._vision_budget = 8
         tesseract = self._find_tesseract()
         if not tesseract:
@@ -5200,6 +5236,8 @@ class ChromeDebugClient:
         stalled_retries = 0
 
         for _ in range(max_segments):
+            if on_heartbeat is not None:
+                on_heartbeat()
             try:
                 view = self._evaluate_json(
                     websocket_url,
@@ -5312,12 +5350,36 @@ class ChromeDebugClient:
             time.sleep(random.uniform(0.9, 1.5))
 
         if segments:
-            ocr_segments = []
+            # 多屏简历并发转写（上限 4 并发），按原截图顺序合并并在每屏完成后上报心跳
+            if len(segments) == 1:
+                ocr_segments = [self._ocr_canvas_data_url_segment(segments[0], tesseract=tesseract)]
+                if on_heartbeat is not None:
+                    on_heartbeat()
+            else:
+                ocr_segments = [None] * len(segments)
+                max_workers = min(4, len(segments))
+                executor = ThreadPoolExecutor(max_workers=max_workers)
+                cancelled = False
+                try:
+                    future_to_index = {
+                        executor.submit(self._ocr_canvas_data_url_segment, segment, tesseract=tesseract): idx
+                        for idx, segment in enumerate(segments)
+                    }
+                    for future in as_completed(future_to_index):
+                        idx = future_to_index[future]
+                        ocr_segments[idx] = future.result()
+                        if on_heartbeat is not None:
+                            on_heartbeat()
+                except BaseException:
+                    cancelled = True
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    raise
+                finally:
+                    if not cancelled:
+                        executor.shutdown(wait=True)
             texts = []
             errors = []
-            for segment in segments:
-                segment_result = self._ocr_canvas_data_url_segment(segment, tesseract=tesseract)
-                ocr_segments.append(segment_result)
+            for segment_result in ocr_segments:
                 segment_text = str(segment_result.get("text") or "").strip()
                 if segment_text:
                     texts.append(segment_text)
@@ -5633,13 +5695,16 @@ class ChromeDebugClient:
 
     def _model_transcribe_image(self, data_url: str, prompt: str | None = None) -> str:
         """优先用多模态模型转写简历图片；失败或超额时返回空串，交给 Tesseract。"""
-        if getattr(self, "_vision_budget", 0) <= 0:
-            return ""
         model = os.environ.get("BOSS_AGENT_LLM_MODEL")
         base = (os.environ.get("BOSS_AGENT_LLM_BASE_URL") or "").rstrip("/")
         key = os.environ.get("BOSS_AGENT_LLM_API_KEY") or ""
         if not (model and base and key):
             return ""
+        # 并发转写多屏截图时加锁扣减视觉调用预算，避免竞态超额
+        with self._vision_budget_lock:
+            if getattr(self, "_vision_budget", 0) <= 0:
+                return ""
+            self._vision_budget -= 1
         payload = {
             "model": model, "temperature": 0, "max_tokens": 2000,
             "messages": [{"role": "user", "content": [
@@ -5650,7 +5715,6 @@ class ChromeDebugClient:
         }
         if (base + "/").startswith("https://api.deepseek.com/"):
             payload["thinking"] = {"type": "disabled"}
-        self._vision_budget = getattr(self, "_vision_budget", 0) - 1
         try:
             request = Request(base + "/chat/completions", data=json.dumps(payload).encode("utf-8"),
                               headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},

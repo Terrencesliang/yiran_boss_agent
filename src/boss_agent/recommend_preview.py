@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, fields, replace
 from datetime import date
 from hashlib import sha256
 from uuid import uuid4
+import inspect
 import json
 import os
 import random
@@ -182,7 +183,14 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
                 if isinstance(raw_reason, str) and re.fullmatch(r"[a-z0-9_]{1,64}", raw_reason):
                     detail_reason = raw_reason
             else:
-                detail = client.capture_candidate_resume(url_contains, expected_candidate_id=candidate_id)
+                capture_kwargs = {}
+                if on_progress is not None:
+                    params = inspect.signature(client.capture_candidate_resume).parameters
+                    if "on_heartbeat" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                        capture_kwargs["on_heartbeat"] = lambda cid=candidate_id: on_progress(batch, cid)
+                detail = client.capture_candidate_resume(
+                    url_contains, expected_candidate_id=candidate_id, **capture_kwargs,
+                )
                 if detail.get("captureStatus") != "ready":
                     raw_reason = detail.get("captureReason") or detail.get("captureStatus") or opened.get("bindingReason")
                     if isinstance(raw_reason, str) and re.fullmatch(r"[a-z0-9_]{1,64}", raw_reason):
@@ -212,7 +220,10 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
             if detail_reason:
                 failed_row["detail_reason"] = detail_reason
             _record_capture_failure(client, batch, failed_row, url_contains, max_consecutive_failures)
-        except Exception:
+        except Exception as exc:
+            # 任务取消/看门狗中断异常直接向上抛出，不能被单人采集兜底吞掉
+            if exc.__class__.__name__ == "RunCancelled":
+                raise
             failed_row = {"candidate_id": candidate_id, "capture_status": "failed", "reason": "candidate_capture_error"}
             if detail_reason:
                 failed_row["detail_reason"] = detail_reason
@@ -284,7 +295,9 @@ def _collect(client: ChromeDebugClient, budget: int, url_contains: str, job_titl
             if client.wait_for_recommend_results_stable(url_contains).get("stable") is not True:
                 batch.stop_reason = "recommend_results_unstable"
                 break
-        except Exception:
+        except Exception as exc:
+            if exc.__class__.__name__ == "RunCancelled":
+                raise
             batch.stop_reason = "recommend_viewport_capture_error"
             break
         # 每次滑屏后刷新进度心跳并响应手动中断，避免连续滑过大量已读简历时触发无进展超时

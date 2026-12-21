@@ -29,6 +29,95 @@ def test_ocr_is_discarded_when_verified_document_changes(monkeypatch):
     assert read.call_count == 3
 
 
+def test_ocr_succeeds_when_only_dynamic_dom_text_changes(monkeypatch):
+    client = ChromeDebugClient("http://127.0.0.1:9222")
+    monkeypatch.setattr(client, "list_pages", lambda: [{"webSocketDebuggerUrl": "mock"}])
+    before = {"detailCandidateId": "real-1", "captureStatus": "ready",
+              "fullDomText": "经历概览\n某大学 本科", "resumeFrameSrc": "/frame/one", "canvasExpected": True}
+    after = {**before, "fullDomText": "经历概览\n某大学 本科\n我的沟通进度\n牛人近期回复率低"}
+    read = Mock(side_effect=[before, before, after])
+    heartbeats = []
+    monkeypatch.setattr(client, "_evaluate_json", read)
+    monkeypatch.setattr(client, "_wait_recommend_resume_canvas_ready", lambda *args, **kw: {"ready": True})
+    monkeypatch.setattr(
+        client,
+        "_augment_resume_with_canvas_ocr",
+        lambda _, resume, on_heartbeat=None: (on_heartbeat and on_heartbeat(), {**resume, "ocrText": "OCR完整简历"})[1],
+    )
+    result = client.capture_candidate_resume(
+        expected_candidate_id="real-1",
+        on_heartbeat=lambda: heartbeats.append("beat"),
+    )
+    assert result["captureStatus"] == "ready"
+    assert result["ocrText"] == "OCR完整简历"
+    assert "我的沟通进度" in result["fullDomText"]
+    assert len(heartbeats) >= 3
+
+
+def test_capture_recommend_canvas_ocr_concurrent_preserves_order_and_heartbeats(monkeypatch):
+    import time
+
+    client = ChromeDebugClient("http://127.0.0.1:9222")
+    monkeypatch.setattr(client, "_find_tesseract", lambda: "tesseract")
+    monkeypatch.setattr(client, "_evaluate_json", lambda *args, **kw: {
+        "found": True,
+        "scrollContainer": {"positions": [0, 500, 1000]},
+        "segments": [
+            {"dataUrl": "data:image/png;base64,s0", "scrollTop": 0, "width": 10, "height": 10},
+            {"dataUrl": "data:image/png;base64,s1", "scrollTop": 500, "width": 10, "height": 10},
+            {"dataUrl": "data:image/png;base64,s2", "scrollTop": 1000, "width": 10, "height": 10},
+        ],
+    })
+
+    # 故意让第一屏最慢完成，验证并发执行且最终文本按原屏幕顺序拼接
+    delays = {0: 0.08, 500: 0.03, 1000: 0.01}
+
+    def fake_segment(canvas, tesseract):
+        top = canvas["scrollTop"]
+        time.sleep(delays[top])
+        return {"status": "ok", "scrollTop": top, "text": f"段落{top}"}
+
+    heartbeats = []
+    monkeypatch.setattr(client, "_ocr_canvas_data_url_segment", fake_segment)
+    result = client._capture_recommend_canvas_ocr("ws://mock", on_heartbeat=lambda: heartbeats.append("beat"))
+    assert result["status"] == "ok"
+    assert [seg["scrollTop"] for seg in result["segments"]] == [0, 500, 1000]
+    assert result["text"].index("段落0") < result["text"].index("段落500") < result["text"].index("段落1000")
+    assert len(heartbeats) >= 4
+
+
+def test_collect_propagates_run_cancelled_from_ocr_heartbeat():
+    from boss_agent.recommend_preview import CaptureBatch, _collect_current_view
+
+    class RunCancelled(Exception):
+        pass
+
+    class StubClient:
+        mock_dir = None
+
+        def capture_recommend_candidates(self, **kw):
+            return {"candidates": [{"candidateId": "geek-1", "candidateName": "张三"}]}
+
+        def close_recommend_detail(self, url_contains):
+            return {"closed": True, "verifiedClosed": True, "after": {"detailOpen": False}}
+
+        def open_recommend_candidate(self, candidate_id, **kw):
+            return {"opened": True, "candidateId": candidate_id}
+
+        def capture_candidate_resume(self, url_contains, *, expected_candidate_id=None, on_heartbeat=None):
+            if on_heartbeat is not None:
+                on_heartbeat()
+            return {"captureStatus": "ready"}
+
+    def cancel_on_progress(batch, candidate_id):
+        raise RunCancelled("stopped")
+
+    batch = CaptureBatch()
+    with pytest.raises(RunCancelled):
+        _collect_current_view(StubClient(), batch, budget=1, url_contains="/web/chat/recommend",
+                              job_id=None, delay=0, on_progress=cancel_on_progress)
+
+
 @pytest.mark.skipif(not shutil.which("node"), reason="Node executes the browser identity transaction")
 def test_card_open_binds_unlabelled_detail_and_rejects_changed_identity(monkeypatch):
     # 生成定位与事务绑定表达式，验证点击由外部 CDP 拟人鼠标驱动、不触发 DOM .click()
