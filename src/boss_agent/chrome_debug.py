@@ -179,6 +179,42 @@ class ChromeDebugClient:
         lowered = path.lower()
         return lowered.startswith("/web/user") or "/login" in lowered or "/verify" in lowered
 
+    def open_recommend_tab(self) -> str:
+        """在已连接的本机实例中新建入口，不改动用户的沟通页。"""
+        endpoint = urlsplit(self.endpoint)
+        if self.mock_dir or endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("打开 BOSS 需要本机 Chrome 调试连接")
+        request = Request(f"{self.endpoint}/json/new?https://www.zhipin.com/web/chat/recommend", method="PUT")
+        with urlopen(request, timeout=2) as response:
+            tab = json.load(response)
+        if not isinstance(tab, dict) or not isinstance(tab.get("id"), str) or not tab["id"]:
+            raise OSError("Chrome 未返回新标签页标识")
+        return tab["id"]
+
+    def focus_boss_tab(self, page: dict[str, Any]) -> bool:
+        """恢复最小化的目标窗口，核对置前后实际加载的页面。"""
+        if not self._is_zhipin_page(page) or not page.get("webSocketDebuggerUrl"):
+            return False
+        with closing(self._connect_cdp(page["webSocketDebuggerUrl"], timeout=2)) as ws:
+            window = self._send_cdp_command(ws, "Browser.getWindowForTarget", {}).get("result", {})
+            if window.get("bounds", {}).get("windowState") == "minimized":
+                restored = self._send_cdp_command(ws, "Browser.setWindowBounds", {
+                    "windowId": window["windowId"], "bounds": {"windowState": "normal"},
+                })
+                if "error" in restored:
+                    return False
+            if "error" in self._send_cdp_command(ws, "Page.bringToFront", {}):
+                return False
+            # 重定向期间标签可能仍显示推荐页地址，不能据此认定已打开。
+            url = urlsplit(page["url"])
+            expected = json.dumps(url.scheme + "://" + url.netloc + url.path)
+            check = self._send_cdp_command(ws, "Runtime.evaluate", {
+                "expression": "document.visibilityState === 'visible' && document.hasFocus() && "
+                              "document.readyState !== 'loading' && location.origin + location.pathname === " + expected,
+                "returnByValue": True,
+            })
+            return check.get("result", {}).get("result", {}).get("value") is True
+
     def _chat_pages(self, pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # 同一任务始终操作同一个标签页，关闭后不能接管其他会话。
         if self._chat_page_id is None:
@@ -9490,3 +9526,15 @@ if __name__ == "__main__":
         {"selected": "客服", "jobId": "B", "opened": False},
     ])
     print("推荐页回读", demo.switch_recommend_job_filter("客服", exact=True, expected_job_id="B"))
+
+    from unittest.mock import patch
+
+    with patch(__name__ + ".urlopen") as request:
+        request.return_value.__enter__.return_value.read.return_value = b'{"id":"demo"}'
+        print("新建入口", demo.open_recommend_tab(), request.call_args.args[0].full_url)
+    demo._connect_cdp = Mock(return_value=Mock())
+    demo._send_cdp_command = Mock(side_effect=[
+        {"result": {"windowId": 9, "bounds": {"windowState": "minimized"}}},
+        {"result": {}}, {"result": {}}, {"result": {"result": {"value": True}}},
+    ])
+    print("恢复并置前", demo.focus_boss_tab(demo_tab), [call.args[1] for call in demo._send_cdp_command.call_args_list])

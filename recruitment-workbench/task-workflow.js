@@ -293,8 +293,10 @@ operationPages.settings=()=>{
   const browser=workspace.browser, mock=workspace.mode==="mock";
   const connection=browser?.mode==="demo"?"本地服务已响应，离线演示无需连接 BOSS。":
     mock?"离线演示无需连接 BOSS。":workspace.browserConnecting?"正在打开 Chrome 并检查连接…":
+    browser?.opened===false?browser.reason:
     browser?.recommend?"已连接 Chrome，推荐牛人页面已打开。":
-    browser?.connected?"已连接 Chrome。请在打开的窗口登录 BOSS 或进入推荐牛人，再检查连接。":
+    browser?.auth?"已检测到 BOSS 登录或验证页，请在 Chrome 完成登录或验证，再检查连接。":
+    browser?.connected?"已连接 Chrome，尚未检测到 BOSS 登录页或推荐页，请点击「一键打开并连接 BOSS」。":
     browser?"未检测到 Chrome 调试连接。":"浏览器连接待检查";
   return title("系统设置","查看岗位同步、解析方式和本地连接。")+
     actionPanel("运行状态",'<dl class="review-meta"><div><dt>模式</dt><dd>'+(mock?"离线演示 · 模拟数据":"连接模式")+

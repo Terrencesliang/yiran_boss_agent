@@ -15,6 +15,8 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from websocket import WebSocketException
+
 from boss_agent.brand_resolver import delete_brand_entry, load_brand_cache, upsert_brand_entry
 from boss_agent.category_catalog import list_category_names, load_category_catalog, normalize_category_name
 from boss_agent.chrome_debug import (
@@ -51,6 +53,7 @@ from reviews import ReviewStore
 
 
 RECOMMEND = "/web/chat/recommend"
+RECOMMEND_PATHS = {RECOMMEND, "/web/boss/recommend"}
 CHAT = "/web/chat/index"
 KNOWLEDGE_REPLY_ACTIONS = {"knowledge-reply-preview", "knowledge-reply-send"}
 NEW_GREETING_ACTIONS = {"new-greeting-preview", "new-greeting-reply"}
@@ -908,41 +911,82 @@ class Workbench:
             self.persist()
         return {"id": key, "status": value}
 
-    def browser_status(self):
+    def browser_status(self, pages=None):
         if self.demo:
             return {"connected": False, "mode": "demo", "reason": "离线演示无需连接浏览器"}
-        try:
-            tabs = []
-            for page in self.client().list_pages():
-                url = urlsplit(page.get("url", ""))
-                if page.get("type") == "page" and url.hostname in {"www.zhipin.com","zhipin.com"}:
-                    tabs.append({"title":page.get("title",""),"path":url.path})
-            return {"connected":True,"recommend":any(t["path"]==RECOMMEND for t in tabs),
-                    "chat":any(t["path"]==CHAT for t in tabs),"tabs":tabs}
-        except Exception:
-            return {"connected":False,"recommend":False,"chat":False,"tabs":[]}
+        if pages is None:
+            try:
+                pages = self.client().list_pages()
+            except (OSError, ValueError, TypeError):
+                return {"connected": False, "recommend": False, "auth": False, "chat": False, "tabs": []}
+        tabs = [{"title": page.get("title", ""), "path": urlsplit(page["url"]).path}
+                for page in pages if ChromeDebugClient._is_zhipin_page(page)]
+        paths = [tab["path"].rstrip("/") for tab in tabs]
+        return {"connected": True, "recommend": any(path in RECOMMEND_PATHS for path in paths),
+                "auth": any(ChromeDebugClient._is_zhipin_auth_or_verify_path(path) for path in paths),
+                "chat": CHAT in paths, "tabs": tabs}
 
     def connect_browser(self):
         if self.demo or self.mock_dir:
             raise ValueError("离线演示无需连接 BOSS")
+        endpoint = urlsplit(self.endpoint)
+        if endpoint.scheme != "http" or endpoint.hostname not in {"localhost", "127.0.0.1", "::1"} or not endpoint.port:
+            raise ValueError("一键启动需要配置本地 Chrome 调试端口")
         with self.browser_launch_lock:
-            status = self.browser_status()
-            if status["recommend"]:
-                return status
-            endpoint = urlsplit(self.endpoint)
-            if endpoint.scheme != "http" or endpoint.hostname not in {"localhost", "127.0.0.1", "::1"} or not endpoint.port:
-                raise ValueError("一键启动需要配置本地 Chrome 调试端口")
-            try:
-                self.launch_browser(RECOMMEND)
-            except OSError as error:
-                raise ValueError("无法启动 Chrome，请确认已安装谷歌 Chrome 浏览器") from error
-            deadline = time.monotonic() + 8
-            while time.monotonic() < deadline:
-                time.sleep(0.3)
-                status = self.browser_status()
-                if status["recommend"] or any("/login" in tab["path"] for tab in status["tabs"]):
+            client = self.client()
+            deadline = time.monotonic() + 10
+            launched = False
+            attempts = 0
+            pending = None
+            retry_at = 0
+            while True:
+                try:
+                    pages = client.list_pages()
+                except (OSError, ValueError, TypeError):
+                    status = {"connected": False, "recommend": False, "auth": False, "chat": False, "tabs": []}
+                    if not launched:
+                        try:
+                            self.launch_browser(RECOMMEND)
+                        except OSError as error:
+                            raise ValueError("无法启动 Chrome，请确认已安装谷歌 Chrome 浏览器") from error
+                        launched = True
+                        retry_at = time.monotonic() + 2
+                else:
+                    status = self.browser_status(pages)
+                    # 优先复用推荐页，其次复用已打开的登录或验证页。
+                    entry = None
+                    for page in pages:
+                        if not client._is_zhipin_page(page):
+                            continue
+                        path = urlsplit(page["url"]).path.rstrip("/")
+                        if path in RECOMMEND_PATHS:
+                            entry = page
+                            break
+                        if entry is None and client._is_zhipin_auth_or_verify_path(path):
+                            entry = page
+                    try:
+                        if entry:
+                            if client.focus_boss_tab(entry):
+                                return {**status, "opened": True}
+                        # 新标签跳转中不再开第二个，创建失败或标签消失才重试。
+                        elif (attempts < 2 and time.monotonic() >= retry_at
+                              and not any(pending and page.get("id") == pending for page in pages)):
+                            attempts += 1
+                            retry_at = time.monotonic() + 2
+                            pending = client.open_recommend_tab()
+                    except (OSError, WebSocketException, json.JSONDecodeError):
+                        # 标签关闭或重定向会断开调试连接，下一轮重新读取目标。
+                        pending = None
+                if time.monotonic() >= deadline:
                     break
-            return status
+                time.sleep(0.3)
+            if not status["connected"]:
+                reason = "未连接到专用 Chrome，请检查调试端口后重试。"
+            elif status["recommend"] or status["auth"]:
+                reason = "未能将 BOSS 页面置于前台，请检查 Chrome 窗口后重试。"
+            else:
+                reason = "已连接 Chrome，但未打开 BOSS 登录页或推荐页，请检查网络后重试。"
+            return {**status, "opened": False, "reason": reason}
 
     def launch_browser(self, path):
         # 按当前操作系统组装本机谷歌 Chrome 可执行文件的候选路径列表
@@ -1617,3 +1661,14 @@ if __name__ == "__main__":
         demo = ChatFilterError({"reason": "job_filter_not_switched",
                                 "switchJobFilter": {"reason": failure, "attempts": 3, "options": ["模拟岗位"]}})
         print(demo, demo.diagnostics)
+
+    with TemporaryDirectory() as directory, patch("__main__.Thread"):
+        desk = Workbench(Path(directory), Path(directory), "http://127.0.0.1:9445")
+        with patch.object(desk, "client", return_value=desk.client()) as factory:
+            client = factory.return_value
+            login = {"type": "page", "id": "demo", "url": "https://www.zhipin.com/web/user/"}
+            with patch.object(client, "list_pages", side_effect=[[], [login]]), \
+                 patch.object(client, "open_recommend_tab", return_value="demo") as create, \
+                 patch.object(client, "focus_boss_tab", return_value=True):
+                print("空窗口恢复", desk.connect_browser(), "创建次数", create.call_count)
+        desk.executor.shutdown()
