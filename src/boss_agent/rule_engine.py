@@ -706,7 +706,7 @@ def _fact_tokens_compatible(quote_norm: str, candidate_norm: str) -> bool:
 
 
 def locate_quote_in_text(text: str, quote: str) -> tuple[int, int] | None:
-    """三级容错引文定位：精确子串 -> 忽略空白/标点/大小写映射回溯 -> 长句分段相似度回溯。"""
+    """三级容错引文定位：精确子串 -> 忽略空白/标点/大小写映射回溯 -> 省略号拆段 / 长句分段相似度回溯。"""
     if not text or not quote or not quote.strip():
         return None
     exact = text.find(quote)
@@ -722,6 +722,20 @@ def locate_quote_in_text(text: str, quote: str) -> tuple[int, int] | None:
         start = orig_positions[norm_pos]
         end = orig_positions[norm_pos + len(norm_quote) - 1] + 1
         return start, end
+
+    # 兼容模型用省略号截断 OCR/DOM 长句：优先定位最长的有效原文子段
+    if re.search(r"\.{2,}|…", quote):
+        parts = sorted(
+            (part.strip() for part in re.split(r"\.{2,}|…+", quote) if part.strip()),
+            key=lambda item: len(_normalize_with_map(item)[0]),
+            reverse=True,
+        )
+        for part in parts:
+            if len(_normalize_with_map(part)[0]) < 8:
+                continue
+            located = locate_quote_in_text(text, part)
+            if located is not None:
+                return located
 
     # 仅对较长句段启用相似度回溯，短引文必须满足严格文字一致以防事实篡改
     if len(norm_quote) < 10:
@@ -788,13 +802,23 @@ def _read_model_finding(raw: str, provided: dict[str, tuple[str, int, str]]) -> 
             raise ValueError("invalid_model_evidence")
         if key not in provided:
             raise ValueError("unknown_model_evidence_source")
-        source, offset, text = provided[key]
-        located = locate_quote_in_text(text, quote)
-        if located is None:
-            raise ValueError("unverifiable_model_evidence")
-        start, end = located
-        # 始终回写简历原文真实切片，确保下游字节级引文复核通过
-        evidence.append(Evidence(source, text[start:end], offset + start, offset + end))
+        # 优先在指定来源定位，未命中时跨本次简历的其他来源回查（如模型把 ocr 句误标为 dom）
+        candidates = [(key, provided[key])] + [
+            (alt_key, alt_value) for alt_key, alt_value in provided.items() if alt_key != key
+        ]
+        matched = None
+        for _, (source, offset, text) in candidates:
+            located = locate_quote_in_text(text, quote)
+            if located is not None:
+                start, end = located
+                # 始终回写实际命中来源与原文真实切片，确保下游字节级引文复核通过
+                matched = Evidence(source, text[start:end], offset + start, offset + end)
+                break
+        if matched is not None:
+            evidence.append(matched)
+    # 全部证据均无法在任何原文来源定位时才判不可核验；部分命中时保留已验证证据
+    if data["evidence"] and not evidence:
+        raise ValueError("unverifiable_model_evidence")
     if data["status"] != "UNKNOWN" and not evidence:
         raise ValueError("missing_model_evidence")
     return data["status"], evidence

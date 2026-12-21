@@ -1095,6 +1095,7 @@ class Workbench:
         if not model:
             raise ValueError("简历识别模型未配置")
         source_example = json.dumps(next(iter(payload['resume']), 'ocr_text'), ensure_ascii=False)
+        available_sources = json.dumps(list(payload['resume']), ensure_ascii=False)
         # 仅在智能矩阵权重模式（allow_partial=True）下开启 PARTIAL 语义判定，其余模式保持原三态口径
         allow_partial = bool(payload.get("allow_partial"))
         status_enum = "PASS/PARTIAL/FAIL/UNKNOWN" if allow_partial else "PASS/FAIL/UNKNOWN"
@@ -1163,8 +1164,8 @@ class Workbench:
             '仅当简历专业与要求属于明显无关的跨学科领域（如要求计算机类而简历为英语、工商管理、会计学、汉语言文学等）才判 FAIL。'
             '双一流资格由系统查教育部名单，不推测院校层次，不因学校名称放宽专业、学历或学制要求。'
             + status_rule +
-            '先完成全部 decisions，再输出提取字段。source 必须逐字复制 resume 对象里的实际键名，包括下划线。'
-            'evidence.quote 优先直接摘取简历中简短连续的单行原句，不要自行改写数字或学历。'
+            f'先完成全部 decisions，再输出提取字段。本次可用 source 键为 {available_sources}，必须按实际摘录位置逐字填写对应键名（如从 ocr 摘录须填 "ocr"）。'
+            'evidence.quote 优先直接摘取简历中简短连续的单行原句，不要用省略号截断，也不要自行改写数字或学历。'
         ).replace("SOURCE_KEY", source_example)
         return _request_json_completion(
             prompt,

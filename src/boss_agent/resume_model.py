@@ -197,9 +197,11 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
             for ref in refs:
                 fragments = list(source_fragments(ref.source, ref.start, ref.end))
                 if not fragments:
-                    raise ValueError("unverifiable_model_evidence")
+                    continue
                 evidence.extend(replace(ref, quote=quote, start=start, end=start + len(quote))
                                 for quote, start in fragments)
+            if refs and not evidence:
+                raise ValueError("unverifiable_model_evidence")
         except (ValueError, TypeError, KeyError) as error:
             reason = {
                 "unknown_model_evidence_source": "模型返回的证据来源与本次简历来源不一致",

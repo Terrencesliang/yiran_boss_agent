@@ -467,3 +467,45 @@ def test_ai_can_pass_adjacent_major_like_artificial_intelligence_under_computer_
     assert or_finding["status"] == "PASS"
     assert "人工智能" in or_finding["reason"]
     assert or_finding["children"][0]["status"] == "PASS" and or_finding["children"][1]["status"] == "FAIL"
+
+
+def test_model_evidence_cross_source_partial_and_ellipsis_recovery():
+    dom = "经历概览\n智能客服差评自动回复与补救 Agent\n南昌职业大学 2022 - 2026 软件工程技术 • 本科"
+    ocr = (
+        "1、RPA 自动化开发：熟练使用影刀 RPA 进行流程设计、元素定位与控件识别，具备跨平台电商后台自动化的实际落地经验。\n"
+        "个人职责：\n"
+        "1. 搭建影刀 RPA 多平台差评自动抓取流程，每 2 小时自动登录天猫/京东评价管理后台，筛选差评/中评列表。"
+    )
+    rule = Criterion("hands_on_tools", "has_any", ["具备电商AI自动化"], "具备电商AI自动化实操经验")
+    sources = {"dom": dom, "ocr": ocr}
+
+    # 模型把 ocr 里的句子误标成 dom，并附带一条省略号句和一条不可定位句，应跨来源定位并保留有效证据
+    response = {
+        "education": [], "work": [],
+        "decisions": [{
+            "id": 0, "status": "PASS", "reason": "具备影刀 RPA 与天猫/京东电商自动化落地经验",
+            "evidence": [
+                {"source": "dom", "quote": "搭建影刀 RPA 多平台差评自动抓取流程，每 2 小时自动登录天猫/京东评价管理后台"},
+                {"source": "dom", "quote": "熟练使用影刀 RPA 进行流程设计...具备跨平台电商后台自动化的实际落地经验"},
+                {"source": "dom", "quote": "这是一段完全不存在的编造总结"},
+            ],
+        }],
+    }
+    resume, findings, status = with_recognized_resume(extract_resume_evidence(sources), "ctm",
+                                                      lambda _: json.dumps(response), [rule])
+    assert status == "completed"
+    finding = evaluate_condition(rule, resume, model_findings=findings)
+    assert finding.status == "PASS"
+    assert len(finding.evidence) == 2
+    assert all(ref.source == "ocr" for ref in finding.evidence)
+    assert all(ocr[ref.start:ref.end] == ref.quote for ref in finding.evidence)
+
+    # 若全部证据均为编造文字，仍必须拦截为 UNKNOWN
+    fabricated = {
+        "education": [], "work": [],
+        "decisions": [{"id": 0, "status": "PASS", "reason": "编造通过",
+                       "evidence": [{"source": "dom", "quote": "完全不存在于任何来源的编造证据"}]}],
+    }
+    resume2, findings2, _ = with_recognized_resume(extract_resume_evidence(sources), "ctm",
+                                                   lambda _: json.dumps(fabricated), [rule])
+    assert evaluate_condition(rule, resume2, model_findings=findings2).status == "UNKNOWN"
