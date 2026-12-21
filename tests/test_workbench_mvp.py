@@ -1,5 +1,9 @@
 """Demo isolation and authenticated snapshot restoration contracts."""
 
+import sys
+
+import pytest
+
 from test_workbench_reviews import expect_http, http, load_server
 
 
@@ -220,3 +224,17 @@ def test_preview_login_expired_while_waiting_for_menu(tmp_path, monkeypatch):
     desk.perform(run, {"request": "岗位：运营，本科"})
     assert run["status"] == "interrupted" and run["status_label"] == "等待处理"
     assert run["result"]["reason"] == "session_expired" and run["result"]["summary"]["checked"] == 0
+
+
+def test_sweep_stalled_marks_cancelled_and_stops_abandoned_worker(tmp_path, monkeypatch):
+    module = load_server(monkeypatch)
+    desk = module.Workbench(tmp_path / "state", tmp_path, "mock://test", tmp_path)
+    run = {"id": "stalled-1", "action": "preview", "status": "running", "heartbeat": 100.0}
+    desk.state["runs"].append(run)
+    assert desk.sweep_stalled(now=100.0 + desk.RUN_STALL_SECONDS + 5) is True
+    assert run["status"] == "interrupted"
+    assert run.get("_cancelled") is True and run.get("_abandoned") is True
+    integration_mod = sys.modules[module.Workbench.__module__]
+    with pytest.raises(integration_mod.RunCancelled):
+        desk.report_progress(run, phase="ranking", checked=20)
+    assert "没有进展" in run["error"]

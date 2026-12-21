@@ -118,6 +118,7 @@ def test_model_configuration_and_b2_cache(monkeypatch, cache_path):
     search = Mock()
     entry = brands.resolve_brand_category("新锐甲", web_search=search, cache_path=cache_path)
     assert client.call_args.args[2] == "task-model"
+    assert client.call_args.kwargs.get("disable_deepseek_thinking") is True
     assert entry["source"] == "llm" and entry["category"] == "美妆个护"
     assert entry == brands.lookup_brand("新锐甲", cache_path)
     monkeypatch.setenv("BOSS_AGENT_LLM_MODEL", "agent-model")

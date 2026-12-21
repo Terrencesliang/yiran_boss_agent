@@ -193,3 +193,23 @@ console.log(JSON.stringify({{out, htmlScrollTop: html.scrollTop}}));
     payload = json.loads(result.stdout)
     assert payload["out"] == {"advanced": True, "reason": ""}
     assert payload["htmlScrollTop"] == expected_top
+
+
+def test_ranking_phase_emits_per_candidate_heartbeats(tmp_path):
+    cards = [{"candidateId": "c1", "cardIndex": 0}, {"candidateId": "c2", "cardIndex": 1}]
+    write_mock_data(tmp_path, cards, {
+        "c1": detail("c1", "学历：本科\n工作经历：负责天猫运营"),
+        "c2": detail("c2", "学历：本科\n工作经历：负责淘宝运营"),
+    })
+    client = ChromeDebugClient("http://localhost:9222", tmp_path)
+    heartbeats = []
+    resume_model = Mock(return_value=json.dumps({"education": [], "work": [], "decisions": []}))
+    run_recommend_preview(
+        client,
+        parse_recruitment_task("岗位：运营，本科，最多检查2份简历"),
+        resume_model=resume_model,
+        progress=lambda **update: heartbeats.append(update),
+    )
+    ranking_candidates = [item.get("candidate") for item in heartbeats if item.get("phase") == "ranking" and item.get("candidate")]
+    # 模型识别与排序评估两个循环均需按候选人刷新心跳
+    assert ranking_candidates == ["c1", "c2", "c1", "c2"]

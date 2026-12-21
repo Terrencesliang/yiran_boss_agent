@@ -107,11 +107,16 @@ def _web_search(brand: str) -> list[str]:
 
 
 def _completion(system: str, payload: dict, llm_client) -> dict:
-    client = llm_client or resume_agent._request_json_completion
     model = os.getenv("BOSS_AGENT_LLM_MODEL") or os.getenv("BOSS_TASK_AI_MODEL") or "gpt-4.1-mini"
     prompt = json.dumps({"categories": list_category_names(), **payload}, ensure_ascii=False)
     try:
-        raw = client(system, prompt, model)
+        if llm_client is None:
+            # 默认大模型调用关闭 DeepSeek 思考模式，降低品牌类目解析耗时
+            raw = resume_agent._request_json_completion(
+                system, prompt, model, disable_deepseek_thinking=True
+            )
+        else:
+            raw = llm_client(system, prompt, model)
         result = json.loads(raw) if isinstance(raw, str) else raw
     except (OSError, HTTPException, json.JSONDecodeError, KeyError, IndexError):
         return {}

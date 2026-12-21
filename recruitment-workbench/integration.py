@@ -804,10 +804,10 @@ class Workbench:
             self.persist()
 
     def report_progress(self, run, **update):
-        if run.get("_cancelled"):
-            raise RunCancelled()
         now = time.time()
         with self.lock:
+            if run.get("_cancelled") or run.get("_abandoned"):
+                raise RunCancelled()
             previous = run.get("progress") or {}
             progress = {**previous, **{key: value for key, value in update.items() if value is not None},
                         "updated": now}
@@ -833,6 +833,8 @@ class Workbench:
                     continue
                 run.update(status="interrupted", finished=stamp(),
                            error="运行 %d 秒没有进展，已自动中断。请检查 BOSS 页面后重试。" % int(now - last))
+                # 同步置位取消标记，让已放弃的工作线程在下一次心跳点退出并释放单线程执行池
+                run["_cancelled"] = True
                 run["_abandoned"] = True
                 run.pop("progress", None)
                 self._release_snapshot(run)

@@ -531,6 +531,7 @@ def rank_recruitment_preview(
     judge: SemanticJudge | None = None,
     default_max_checks: int = 200,
     as_of: date | None = None,
+    on_progress=None,
 ) -> dict:
     """Evaluate a bounded candidate list without involving a browser or sending."""
     task, configured_dimensions = prepare_recruitment_preview(task, profile, template)
@@ -553,6 +554,9 @@ def rank_recruitment_preview(
         if candidate_id in seen:
             continue
         seen.add(candidate_id)
+        # 逐份评估前刷新心跳并响应中断，避免批量类目或语义模型调用触发看门狗超时
+        if on_progress is not None:
+            on_progress(candidate_id)
         capture_status = candidate.get("capture_status")
         if capture_status in {"failed", "CAPTURE_FAILED"}:
             capture_failed.append({"candidate_id": candidate_id, "capture_status": "failed",

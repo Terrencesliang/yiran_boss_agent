@@ -458,10 +458,19 @@ def run_recommend_preview(
         if resume_model is not None:
             for candidate in batch.observed:
                 if "model_findings" not in candidate:
+                    # 批量大模型识别期间逐人上报心跳，防止看门狗误判并及时响应取消
+                    if progress is not None:
+                        progress(phase="ranking", checked=batch.checked, budget=budget,
+                                 candidate=candidate.get("candidate_id"))
                     apply_model(candidate)
+        on_rank_progress = (
+            (lambda candidate_id: progress(phase="ranking", checked=batch.checked, budget=budget,
+                                           candidate=candidate_id))
+            if progress is not None else None
+        )
         result = rank_recruitment_preview(
             requested, batch.observed, profile=profile, template=template, judge=judge,
-            default_max_checks=default_max_checks, as_of=started_on,
+            default_max_checks=default_max_checks, as_of=started_on, on_progress=on_rank_progress,
         )
         for rank, row in enumerate(result["ranked_candidates"], 1):
             row["rank"] = rank
@@ -469,6 +478,8 @@ def run_recommend_preview(
         observed = {candidate["candidate_id"]: candidate for candidate in batch.observed}
         for key in ("ranked_candidates", "rejected_candidates", "review_candidates"):
             for row in result[key]:
+                if progress is not None and education_model is not None:
+                    progress(phase="ranking", checked=batch.checked, budget=budget, candidate=row["candidate_id"])
                 row["job"] = planned_task.job
                 candidate = observed[row["candidate_id"]]
                 row["candidate_evidence"] = evidence_report(candidate, capture_batch_id, started_on, task=planned_task,
