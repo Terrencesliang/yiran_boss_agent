@@ -2786,10 +2786,12 @@ def test_capture_job_management_detail_extracts_jd_and_closes_tab() -> None:
     # 记录测试期间打开、点击与关闭的交互痕迹
     events: list[tuple] = []
     client = ChromeDebugClient("http://127.0.0.1:9445")
+    client.list_pages = lambda: []
     client._open_zhipin_tab = lambda path: (events.append(("open", path)), "tab-jd-1")[1]
     client._close_debug_tab = lambda tab_id: events.append(("close", tab_id))
     client._find_zhipin_tab = lambda fragment, tab_id=None: {
         "id": tab_id or "tab-jd-1",
+        "url": "https://www.zhipin.com/web/chat/job/list" if "list" in fragment else "https://www.zhipin.com/web/chat/job/edit",
         "webSocketDebuggerUrl": "ws://127.0.0.1:9445/devtools/page/tab-jd-1",
     }
     client._job_management_list_state = lambda ws: {
@@ -3724,5 +3726,271 @@ def test_workbench_persists_only_job_filter_diagnostics(tmp_path, monkeypatch):
         client.switch_job_filter.assert_called_once()
         client.switch_message_filter.assert_not_called()
         client.capture_unread_inbox_scrolled.assert_not_called()
+    finally:
+        desk.executor.shutdown()
+
+
+def test_sync_reuses_single_boss_tab_and_consolidates_only_workspace_tabs(monkeypatch):
+    """验证岗位同步全流程复用唯一 BOSS 标签页跳转 job/list -> recommend，且只收敛互踢工作页。"""
+    import boss_agent.chrome_debug as chrome_debug_module
+
+    monkeypatch.setattr(chrome_debug_module.time, "sleep", lambda _: None)
+    client = ChromeDebugClient("http://127.0.0.1:9445")
+    closed: list[str] = []
+    navigated: list[tuple[str, str]] = []
+
+    rec_tab = {"id": "tab-rec", "type": "page", "url": "https://www.zhipin.com/web/chat/recommend",
+               "webSocketDebuggerUrl": "ws://rec"}
+    extra_chat = {"id": "tab-chat", "type": "page", "url": "https://www.zhipin.com/web/chat/index",
+                  "webSocketDebuggerUrl": "ws://chat"}
+    job_edit = {"id": "tab-edit", "type": "page", "url": "https://www.zhipin.com/web/chat/job/edit?id=1",
+                "webSocketDebuggerUrl": "ws://edit"}
+    login_tab = {"id": "tab-login", "type": "page", "url": "https://www.zhipin.com/web/user/login",
+                 "webSocketDebuggerUrl": "ws://login"}
+    other_site = {"id": "tab-ext", "type": "page", "url": "https://example.com/docs",
+                  "webSocketDebuggerUrl": "ws://ext"}
+    live_tabs = [rec_tab, extra_chat, job_edit, login_tab, other_site]
+
+    def fake_close(tab_id):
+        closed.append(tab_id)
+        live_tabs[:] = [item for item in live_tabs if item["id"] != tab_id]
+
+    def fake_navigate(ws_url, target_url, *, bring_to_front=False):
+        navigated.append((ws_url, target_url))
+        for item in live_tabs:
+            if item["webSocketDebuggerUrl"] == ws_url:
+                item["url"] = target_url
+
+    monkeypatch.setattr(client, "list_pages", lambda: [dict(item) for item in live_tabs])
+    monkeypatch.setattr(client, "_close_debug_tab", fake_close)
+    monkeypatch.setattr(client, "_navigate_tab", fake_navigate)
+    monkeypatch.setattr(client, "_open_zhipin_tab", lambda path: (_ for _ in ()).throw(AssertionError("不应新开标签")))
+    nav_state_calls = {"list": 0, "recommend": 0}
+
+    def fake_job_list_state(ws):
+        nav_state_calls["list"] += 1
+        if nav_state_calls["list"] == 1:
+            raise RuntimeError("Chrome Runtime.evaluate failed: Execution context was destroyed")
+        return {
+            "hasFilter": True,
+            "loading": False,
+            "empty": False,
+            "activeTab": "全部",
+            "items": [{"title": "电商运营", "city": "深圳", "salary": "10-15K", "statusText": "开放中", "statusClass": ""}],
+        }
+
+    def fake_recommend_state(ws):
+        nav_state_calls["recommend"] += 1
+        if nav_state_calls["recommend"] == 1:
+            raise RuntimeError("Chrome Runtime.evaluate failed: Execution context was destroyed")
+        return {
+            "selected": "电商运营 _ 深圳 10-15K", "opened": True, "trigger": {"x": 10, "y": 10},
+        }
+
+    monkeypatch.setattr(client, "_job_management_list_state", fake_job_list_state)
+    monkeypatch.setattr(client, "_recommend_job_filter_state", fake_recommend_state)
+    monkeypatch.setattr(client, "_open_chat_job_menu", lambda ws, recommend=True: {
+        "selected": "电商运营 _ 深圳 10-15K",
+        "opened": True,
+        "options": [{"text": "电商运营 _ 深圳 10-15K", "jobId": "job-1"}],
+    })
+
+    management = client.capture_job_management_list(timeout=3.0)
+    assert management["loaded"] is True and management["total"] == 1
+    # 仅关闭多余互踢工作页 tab-chat，不误关编辑页、登录页和非 BOSS 页面
+    assert closed == ["tab-chat"]
+    assert rec_tab["url"] == "https://www.zhipin.com/web/chat/job/list"
+
+    recommend = client.capture_recommend_job_filter_options(open_if_missing=True, timeout=3.0)
+    assert recommend["options"] == ["电商运营 _ 深圳 10-15K"]
+    assert rec_tab["url"] == "https://www.zhipin.com/web/chat/recommend"
+    assert navigated == [
+        ("ws://rec", "https://www.zhipin.com/web/chat/job/list"),
+        ("ws://rec", "https://www.zhipin.com/web/chat/recommend"),
+    ]
+    assert {item["id"] for item in live_tabs} == {"tab-rec", "tab-edit", "tab-login", "tab-ext"}
+
+
+def test_capture_job_management_detail_reuses_existing_tab_and_restores_workspace(monkeypatch):
+    """验证 JD 抓取复用已有推荐页标签不新开第二标签，并在读完后退出编辑页切回原工作页。"""
+    import boss_agent.chrome_debug as chrome_debug_module
+
+    monkeypatch.setattr(chrome_debug_module.time, "sleep", lambda _: None)
+    client = ChromeDebugClient("http://127.0.0.1:9445")
+    navigated: list[str] = []
+    tab = {"id": "tab-rec", "type": "page", "url": "https://www.zhipin.com/web/chat/recommend",
+           "webSocketDebuggerUrl": "ws://rec"}
+
+    def fake_navigate(ws_url, target_url, *, bring_to_front=False):
+        navigated.append(target_url)
+        tab["url"] = target_url
+
+    monkeypatch.setattr(client, "list_pages", lambda: [dict(tab)])
+    monkeypatch.setattr(client, "_navigate_tab", fake_navigate)
+    monkeypatch.setattr(client, "_open_zhipin_tab", lambda path: (_ for _ in ()).throw(AssertionError("不应新开标签")))
+    monkeypatch.setattr(client, "_close_debug_tab", lambda tab_id: (_ for _ in ()).throw(AssertionError("不应关闭复用标签")))
+    monkeypatch.setattr(client, "_job_management_list_state", lambda ws: {
+        "hasFilter": True,
+        "loading": False,
+        "empty": False,
+        "activeTab": "全部",
+        "items": [{"title": "天猫运营", "city": "深圳", "salary": "13-18K", "labels": ["深圳", "3-5年"],
+                   "statusText": "开放中", "statusClass": ""}],
+    })
+    monkeypatch.setattr(client, "_locate_job_management_edit_button", lambda ws, idx: {"found": True, "x": 100, "y": 200})
+
+    def fake_click(ws, x, y):
+        tab["url"] = "https://www.zhipin.com/web/chat/job/edit?id=99"
+
+    monkeypatch.setattr(client, "_dispatch_mouse_click", fake_click)
+    monkeypatch.setattr(client, "_job_management_edit_state", lambda ws: {
+        "isEditPage": True, "loading": False, "jobName": "天猫运营", "description": "负责天猫店铺运营",
+    })
+
+    detail = client.capture_job_management_detail("天猫运营 _ 深圳 13-18K", timeout=3.0)
+    assert detail["loaded"] is True and "负责天猫店铺运营" in detail["description"]
+    assert navigated == [
+        "https://www.zhipin.com/web/chat/job/list",
+        "https://www.zhipin.com/web/chat/recommend",
+    ]
+    assert tab["url"] == "https://www.zhipin.com/web/chat/recommend"
+
+
+def test_capture_job_management_list_fails_fast_on_auth_redirect(monkeypatch):
+    """验证职位管理采集遇到登录或验证跳转时立即抛出 session_expired。"""
+    import pytest
+    import boss_agent.chrome_debug as chrome_debug_module
+
+    monkeypatch.setattr(chrome_debug_module.time, "sleep", lambda _: None)
+    client = ChromeDebugClient("http://127.0.0.1:9445")
+    tab = {"id": "tab-1", "type": "page", "url": "https://www.zhipin.com/web/chat/recommend",
+           "webSocketDebuggerUrl": "ws://tab-1"}
+
+    def fake_navigate(ws_url, target_url, *, bring_to_front=False):
+        tab["url"] = "https://www.zhipin.com/web/user/?ka=header-login"
+
+    monkeypatch.setattr(client, "list_pages", lambda: [dict(tab)])
+    monkeypatch.setattr(client, "_navigate_tab", fake_navigate)
+    with pytest.raises(ValueError, match="session_expired"):
+        client.capture_job_management_list(timeout=15.0)
+
+
+def test_pin_recommend_page_and_ensure_chat_page_consolidate_duplicate_workspace_tabs(monkeypatch):
+    """验证推荐页与沟通页入口自动收敛多余 BOSS 工作页，避免 unique_recommendation_tab_required 与双页互踢。"""
+    import boss_agent.chrome_debug as chrome_debug_module
+
+    monkeypatch.setattr(chrome_debug_module.time, "sleep", lambda _: None)
+    client = ChromeDebugClient("http://127.0.0.1:9445")
+    closed: list[str] = []
+    live_tabs = [
+        {"id": "rec-1", "type": "page", "url": "https://www.zhipin.com/web/chat/recommend", "webSocketDebuggerUrl": "ws://rec-1"},
+        {"id": "rec-2", "type": "page", "url": "https://www.zhipin.com/web/chat/recommend", "webSocketDebuggerUrl": "ws://rec-2"},
+        {"id": "chat-1", "type": "page", "url": "https://www.zhipin.com/web/chat/index", "webSocketDebuggerUrl": "ws://chat-1"},
+        {"id": "edit-1", "type": "page", "url": "https://www.zhipin.com/web/chat/job/edit?id=2", "webSocketDebuggerUrl": "ws://edit-1"},
+    ]
+
+    def fake_close(tab_id):
+        closed.append(tab_id)
+        live_tabs[:] = [item for item in live_tabs if item["id"] != tab_id]
+
+    monkeypatch.setattr(client, "list_pages", lambda: [dict(item) for item in live_tabs])
+    monkeypatch.setattr(client, "_close_debug_tab", fake_close)
+    client.pin_recommend_page("/web/chat/recommend")
+    assert client._recommend_page_id == "rec-1"
+    assert set(closed) == {"rec-2", "chat-1"}
+    assert {item["id"] for item in live_tabs} == {"rec-1", "edit-1"}
+
+    # 切到沟通页时，如果同时存在 recommend 和 chat，保留 chat 并关闭多余 recommend
+    closed.clear()
+    live_tabs.append({"id": "chat-2", "type": "page", "url": "https://www.zhipin.com/web/chat/index",
+                      "webSocketDebuggerUrl": "ws://chat-2"})
+    monkeypatch.setattr(client, "_connect_cdp", lambda *a, **kw: type("Ws", (), {"close": lambda self: None})())
+    monkeypatch.setattr(client, "_send_cdp_command", lambda *a, **kw: {})
+    monkeypatch.setattr(client, "_chat_job_filter_state", lambda ws: {"trigger": True, "selected": "全部职位"})
+    assert client.ensure_chat_page(timeout=3.0) is True
+    assert closed == ["rec-1"]
+    assert {item["id"] for item in live_tabs} == {"chat-2", "edit-1"}
+
+
+def test_workbench_sync_retry_friendly_error_launch_reuse_and_browser_lock(tmp_path, monkeypatch):
+    """验证工作台同步单次重试、错误码中文转译、launch 单标签复用以及 browser_lock 跨线程防抢页。"""
+    from unittest.mock import Mock
+    import pytest
+
+    monkeypatch.syspath_prepend(str(FIXTURES.parents[1] / "recruitment-workbench"))
+    from integration import Workbench
+
+    desk = Workbench(tmp_path, FIXTURES.parents[1], "http://127.0.0.1:9445")
+    try:
+        # 1) 同步第 2 步偶发推荐页切走时自动切回推荐页重试 1 次并成功
+        attempts = {"recommend": 0, "ensure": 0}
+
+        class RetryClient:
+            def capture_job_management_list(self):
+                return {"loaded": True, "jobs": [{"title": "运营", "city": "深圳", "displayName": "运营 _ 深圳 10K", "state": "open"}]}
+
+            def ensure_recommend_page(self, path):
+                attempts["ensure"] += 1
+                return True
+
+            def capture_recommend_job_filter_options(self, *, open_if_missing=False):
+                attempts["recommend"] += 1
+                if attempts["recommend"] == 1:
+                    raise ValueError("pinned_recommendation_tab_unavailable")
+                return {
+                    "selected": "运营 _ 深圳 10K",
+                    "opened": True,
+                    "options": ["运营 _ 深圳 10K"],
+                    "jobRecords": [{"text": "运营 _ 深圳 10K", "jobId": "job-retry-1"}],
+                }
+
+        monkeypatch.setattr(desk, "client", lambda: RetryClient())
+        sync_res = desk.operation("sync-retry", "sync", {})
+        assert sync_res["job_names"] == ["运营 _ 深圳 10K"]
+        assert attempts == {"recommend": 2, "ensure": 1}
+
+        # 2) 重试仍失败时 perform 写入中文错误而非原始英文错误码
+        class AlwaysFailClient(RetryClient):
+            def capture_recommend_job_filter_options(self, *, open_if_missing=False):
+                raise ValueError("pinned_recommendation_tab_unavailable")
+
+        monkeypatch.setattr(desk, "client", lambda: AlwaysFailClient())
+        fail_run = {"id": "sync-fail", "action": "sync"}
+        desk.state["runs"].append(fail_run)
+        desk.perform(fail_run, {})
+        assert fail_run["status"] == "failed"
+        assert "pinned_recommendation_tab_unavailable" not in fail_run["error"]
+        assert "推荐牛人页面" in fail_run["error"]
+
+        # 3) Chrome 已连接时 action=launch 复用单标签跳转而不重复 launch_browser
+        launch_client = Mock()
+        launch_client.ensure_recommend_page.return_value = True
+        launch_client.ensure_chat_page.return_value = True
+        monkeypatch.setattr(desk, "client", lambda: launch_client)
+        monkeypatch.setattr(desk, "browser_status", lambda pages=None: {"connected": True})
+        launch_browser = Mock()
+        monkeypatch.setattr(desk, "launch_browser", launch_browser)
+        desk.operation("launch-rec", "launch", {"page": "recommend"})
+        desk.operation("launch-chat", "launch", {"page": "chat"})
+        launch_browser.assert_not_called()
+        launch_client.ensure_recommend_page.assert_called_once_with("/web/chat/recommend")
+        launch_client.ensure_chat_page.assert_called_once()
+
+        # 4) 后台任务持有 browser_lock 时：未缓存岗位抓 JD 快速拦截，已缓存岗位正常返回
+        desk.state["job_requirements"]["已缓存岗位"] = {
+            "core_requirements": [{"text": "本科", "weight": 5, "must_pass": True}],
+            "bonus_items": [],
+            "criteria": "本科",
+            "preferences": "",
+        }
+        assert desk.browser_lock.acquire(blocking=False)
+        try:
+            cached = desk.sync_job_requirements({"job": "已缓存岗位"})
+            assert cached["cached"] is True
+            with pytest.raises(ValueError, match="当前有 BOSS 任务正在运行"):
+                desk.sync_job_requirements({"job": "未缓存岗位"})
+            launch_client.capture_job_management_detail.assert_not_called()
+        finally:
+            desk.browser_lock.release()
     finally:
         desk.executor.shutdown()

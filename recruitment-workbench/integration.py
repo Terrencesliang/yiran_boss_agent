@@ -10,7 +10,7 @@ import re
 # 导入系统平台信息，用于区分 macOS 与 Windows 的 Chrome 路径
 import sys
 from pathlib import Path
-from threading import RLock, Thread
+from threading import Lock, RLock, Thread
 import time
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -58,6 +58,12 @@ CHAT = "/web/chat/index"
 KNOWLEDGE_REPLY_ACTIONS = {"knowledge-reply-preview", "knowledge-reply-send"}
 NEW_GREETING_ACTIONS = {"new-greeting-preview", "new-greeting-reply"}
 WRITE_ACTIONS = {"greet", "send", "request-resume", "new-greeting-reply", "knowledge-reply-send"}
+# 仅调用模型 API、不操作本机 Chrome 标签页的后台任务
+NON_BROWSER_ACTIONS = {"jd", "model-test"}
+FRIENDLY_BROWSER_ERRORS = {
+    "pinned_recommendation_tab_unavailable": "BOSS 推荐牛人页面已切换或被关闭，请重新操作。",
+    "unique_recommendation_tab_required": "未找到可用的唯一 BOSS 推荐牛人标签页，请重试。",
+}
 DEMO_REQUEST = "本科及以上，计算机类专业，人力资源经验不超过一年，最多检查30份简历"
 
 
@@ -175,6 +181,8 @@ class Workbench:
         self.browser_launch_lock = RLock()
         # 序列化 BOSS 职位管理 JD 抓取，避免并发请求互相干扰标签页
         self.job_sync_lock = RLock()
+        # 统一串行保护本机 Chrome 会话，防止 HTTP 同步/连接接口打断运行中的后台任务
+        self.browser_lock = Lock()
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.file = directory / "state.json"
         self.snapshots = TaskSnapshots(directory / "task-snapshots.sqlite3")
@@ -400,8 +408,16 @@ class Workbench:
                     if cached and (cached.get("core_requirements") or cached.get("bonus_items")):
                         return {"job": job_name, "cached": True, **dict(cached)}
 
-            # 从 BOSS 职位管理页抓取目标岗位的完整 JD 文本
-            detail = self.client().capture_job_management_detail(job_name)
+            # 从 BOSS 职位管理页抓取目标岗位的完整 JD 文本；实时模式下避免与运行中任务抢占浏览器
+            if self.mock_dir is None:
+                if not self.browser_lock.acquire(blocking=False):
+                    raise ValueError("当前有 BOSS 任务正在运行，请等待完成后再同步岗位要求")
+                try:
+                    detail = self.client().capture_job_management_detail(job_name)
+                finally:
+                    self.browser_lock.release()
+            else:
+                detail = self.client().capture_job_management_detail(job_name)
             if not detail.get("loaded"):
                 reason = str(detail.get("reason") or "")
                 if reason == "job_not_found":
@@ -773,9 +789,15 @@ class Workbench:
             run.update(status="running", started=stamp(), heartbeat=time.time(),
                        progress={"phase": "starting", "checked": 0})
             self.persist()
+        uses_browser = self.mock_dir is None and run["action"] not in NON_BROWSER_ACTIONS
         try:
-            result = self.operation(run["id"], run["action"], payload,
-                                    progress=lambda **update: self.report_progress(run, **update))
+            if uses_browser:
+                with self.browser_lock:
+                    result = self.operation(run["id"], run["action"], payload,
+                                            progress=lambda **update: self.report_progress(run, **update))
+            else:
+                result = self.operation(run["id"], run["action"], payload,
+                                        progress=lambda **update: self.report_progress(run, **update))
         except RunCancelled:
             with self.lock:
                 if not run.get("_abandoned"):
@@ -787,8 +809,10 @@ class Workbench:
             with self.lock:
                 if run.get("_abandoned"):
                     return
-                run.update(status="failed", error=str(error), finished=stamp())
-                if run["action"] in {"preview", "sync"} and str(error) == "session_expired":
+                raw_error = str(error)
+                display_error = FRIENDLY_BROWSER_ERRORS.get(raw_error, raw_error)
+                run.update(status="failed", error=display_error, finished=stamp())
+                if run["action"] in {"preview", "sync"} and raw_error == "session_expired":
                     run.update(preview_outcome({"reason": "session_expired"}))
                 if isinstance(error, ChatFilterError) and error.diagnostics:
                     run["job_filter_diagnostics"] = error.diagnostics
@@ -926,7 +950,9 @@ class Workbench:
         paths = [tab["path"].rstrip("/") for tab in tabs]
         return {"connected": True, "recommend": any(path in RECOMMEND_PATHS for path in paths),
                 "auth": any(ChromeDebugClient._is_zhipin_auth_or_verify_path(path) for path in paths),
-                "chat": CHAT in paths, "tabs": tabs}
+                "chat": CHAT in paths,
+                "boss_workspace": any(ChromeDebugClient._is_zhipin_workspace_path(path) for path in paths),
+                "tabs": tabs}
 
     def connect_browser(self, login_mode=None):
         if self.demo or self.mock_dir:
@@ -939,77 +965,105 @@ class Workbench:
             raise ValueError("一键启动需要配置本地 Chrome 调试端口")
         with self.browser_launch_lock:
             client = self.client()
-            deadline = time.monotonic() + 10
-            launched = False
-            attempts = 0
-            pending = None
-            retry_at = 0
-            sms_retry_at = 0
-            sms_result = None
-            while True:
+            # 后台任务正在操作 BOSS 页面时，仅允许将现有 BOSS 窗口置前，禁止跳页或新建标签打断任务
+            if not self.browser_lock.acquire(blocking=False):
                 try:
                     pages = client.list_pages()
                 except (OSError, ValueError, TypeError):
-                    status = {"connected": False, "recommend": False, "auth": False, "chat": False, "tabs": []}
-                    if not launched:
-                        try:
-                            self.launch_browser(RECOMMEND)
-                        except OSError as error:
-                            raise ValueError("无法启动 Chrome，请确认已安装谷歌 Chrome 浏览器") from error
-                        launched = True
-                        retry_at = time.monotonic() + 2
-                else:
-                    status = self.browser_status(pages)
-                    # 优先复用推荐页，其次复用已打开的登录或验证页。
-                    entry = None
-                    for page in pages:
-                        if not client._is_zhipin_page(page):
-                            continue
-                        path = urlsplit(page["url"]).path.rstrip("/")
-                        if path in RECOMMEND_PATHS:
-                            entry = page
-                            break
-                        if entry is None and client._is_zhipin_auth_or_verify_path(path):
-                            entry = page
+                    return {
+                        "connected": False, "recommend": False, "auth": False, "chat": False, "tabs": [],
+                        "opened": False, "reason": "当前有 BOSS 任务正在运行，请等待完成后重试。",
+                    }
+                status = self.browser_status(pages)
+                target = client._pick_reusable_zhipin_tab(pages, RECOMMEND_PATHS)
+                focused = bool(target and client.focus_boss_tab(target))
+                payload = {**status, "opened": focused}
+                if mode == "sms":
+                    payload.update(login_mode="sms", sms_ready=False)
+                if not focused:
+                    payload["reason"] = "当前有 BOSS 任务正在运行，请等待完成后再切换页面。"
+                return payload
+            try:
+                deadline = time.monotonic() + 10
+                launched = False
+                attempts = 0
+                pending = None
+                retry_at = 0
+                sms_retry_at = 0
+                sms_result = None
+                while True:
                     try:
-                        if entry:
-                            if client.focus_boss_tab(entry):
-                                if mode != "sms":
-                                    return {**status, "opened": True}
-                                if status["recommend"]:
-                                    return {**status, "opened": True, "login_mode": "sms", "sms_ready": False}
-                                if status["auth"]:
-                                    sms_result = client.switch_login_to_sms(
-                                        entry, allow_switch=time.monotonic() >= sms_retry_at
-                                    )
-                                    # 点击切换后等待前端视图渲染，避免连续点击切回扫码登录。
-                                    if sms_result.get("clickedSwitch"):
-                                        sms_retry_at = time.monotonic() + 1.5
-                                    if sms_result.get("ready"):
-                                        return {**status, "opened": True, "login_mode": "sms", "sms_ready": True}
-                        # 新标签跳转中不再开第二个，创建失败或标签消失才重试。
-                        elif (attempts < 2 and time.monotonic() >= retry_at
-                              and not any(pending and page.get("id") == pending for page in pages)):
-                            attempts += 1
+                        pages = client.list_pages()
+                    except (OSError, ValueError, TypeError):
+                        status = {"connected": False, "recommend": False, "auth": False, "chat": False, "tabs": []}
+                        if not launched:
+                            try:
+                                self.launch_browser(RECOMMEND)
+                            except OSError as error:
+                                raise ValueError("无法启动 Chrome，请确认已安装谷歌 Chrome 浏览器") from error
+                            launched = True
                             retry_at = time.monotonic() + 2
-                            pending = client.open_recommend_tab()
-                    except (OSError, WebSocketException, json.JSONDecodeError):
-                        # 标签关闭或重定向会断开调试连接，下一轮重新读取目标。
-                        pending = None
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.3)
-            if not status["connected"]:
-                reason = "未连接到专用 Chrome，请检查调试端口后重试。"
-            elif mode == "sms" and status["auth"] and sms_result is not None:
-                reason = "已将 BOSS 登录页置前，但未能切换到手机号验证码登录，请在 Chrome 中手动点击「验证码登录/注册」。"
-            elif status["recommend"] or status["auth"]:
-                reason = "未能将 BOSS 页面置于前台，请检查 Chrome 窗口后重试。"
-            else:
-                reason = "已连接 Chrome，但未打开 BOSS 登录页或推荐页，请检查网络后重试。"
-            if mode == "sms":
-                return {**status, "opened": False, "login_mode": "sms", "sms_ready": False, "reason": reason}
-            return {**status, "opened": False, "reason": reason}
+                    else:
+                        status = self.browser_status(pages)
+                        # 优先复用推荐页，其次复用已打开的登录或验证页。
+                        entry = None
+                        for page in pages:
+                            if not client._is_zhipin_page(page):
+                                continue
+                            path = urlsplit(page["url"]).path.rstrip("/")
+                            if path in RECOMMEND_PATHS:
+                                entry = page
+                                break
+                            if entry is None and client._is_zhipin_auth_or_verify_path(path):
+                                entry = page
+                        try:
+                            if entry:
+                                entry_path = urlsplit(entry["url"]).path.rstrip("/")
+                                if entry_path in RECOMMEND_PATHS:
+                                    client._consolidate_zhipin_workspace_tabs(entry.get("id"), pages)
+                                if client.focus_boss_tab(entry):
+                                    if mode != "sms":
+                                        return {**status, "opened": True}
+                                    if status["recommend"]:
+                                        return {**status, "opened": True, "login_mode": "sms", "sms_ready": False}
+                                    if status["auth"]:
+                                        sms_result = client.switch_login_to_sms(
+                                            entry, allow_switch=time.monotonic() >= sms_retry_at
+                                        )
+                                        # 点击切换后等待前端视图渲染，避免连续点击切回扫码登录。
+                                        if sms_result.get("clickedSwitch"):
+                                            sms_retry_at = time.monotonic() + 1.5
+                                        if sms_result.get("ready"):
+                                            return {**status, "opened": True, "login_mode": "sms", "sms_ready": True}
+                            # 已有其他 BOSS 标签页时原地跳转到推荐页，避免双标签互踢；无 BOSS 标签页时才新建。
+                            elif (attempts < 2 and time.monotonic() >= retry_at
+                                  and not any(pending and page.get("id") == pending for page in pages)):
+                                attempts += 1
+                                retry_at = time.monotonic() + 2
+                                reusable = client._pick_reusable_zhipin_tab(pages, RECOMMEND_PATHS)
+                                if reusable is not None:
+                                    pending = client.navigate_boss_tab(reusable, RECOMMEND, pages=pages)
+                                else:
+                                    pending = client.open_recommend_tab()
+                        except (OSError, WebSocketException, json.JSONDecodeError):
+                            # 标签关闭或重定向会断开调试连接，下一轮重新读取目标。
+                            pending = None
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.3)
+                if not status["connected"]:
+                    reason = "未连接到专用 Chrome，请检查调试端口后重试。"
+                elif mode == "sms" and status["auth"] and sms_result is not None:
+                    reason = "已将 BOSS 登录页置前，但未能切换到手机号验证码登录，请在 Chrome 中手动点击「验证码登录/注册」。"
+                elif status["recommend"] or status["auth"]:
+                    reason = "未能将 BOSS 页面置于前台，请检查 Chrome 窗口后重试。"
+                else:
+                    reason = "已连接 Chrome，但未打开 BOSS 登录页或推荐页，请检查网络后重试。"
+                if mode == "sms":
+                    return {**status, "opened": False, "login_mode": "sms", "sms_ready": False, "reason": reason}
+                return {**status, "opened": False, "reason": reason}
+            finally:
+                self.browser_lock.release()
 
     def launch_browser(self, path):
         # 按当前操作系统组装本机谷歌 Chrome 可执行文件的候选路径列表
@@ -1458,9 +1512,15 @@ class Workbench:
 
             # 存放通过开放中白名单校验的推荐页可核验岗位记录
             open_job_records: list[dict] = []
-            # 仅在存在开放中岗位时读取推荐牛人岗位下拉以获取可核验 jobId
+            # 仅在存在开放中岗位时读取推荐牛人岗位下拉以获取可核验 jobId；偶发页面切走时单次重试兜底
             if open_management_jobs:
-                snapshot = client.capture_recommend_job_filter_options(open_if_missing=True)
+                try:
+                    snapshot = client.capture_recommend_job_filter_options(open_if_missing=True)
+                except ValueError as error:
+                    if str(error) != "pinned_recommendation_tab_unavailable":
+                        raise
+                    client.ensure_recommend_page(RECOMMEND)
+                    snapshot = client.capture_recommend_job_filter_options(open_if_missing=True)
                 if not snapshot.get("mock") and not (snapshot.get("opened") and snapshot.get("options")):
                     detail = JOB_SWITCH_ERRORS.get(snapshot.get("reason"), "岗位下拉列表未成功读取")
                     raise ValueError(f"{detail}。请打开 BOSS「推荐牛人」后重试。")
@@ -1646,7 +1706,14 @@ class Workbench:
                 self.prepare_knowledge_chat(client)
                 return {"started": True, "path": CHAT, "category": "沟通中"}
             path = CHAT if payload.get("page")=="chat" else RECOMMEND
-            self.launch_browser(path)
+            # Chrome 已连接时复用唯一 BOSS 标签页跳转，避免重复拉起命令行多开 BOSS 标签
+            if self.browser_status()["connected"]:
+                if path == CHAT:
+                    client.ensure_chat_page()
+                else:
+                    client.ensure_recommend_page(RECOMMEND)
+            else:
+                self.launch_browser(path)
             return {"started":True,"path":path}
         if self.mock_dir:
             return {"simulated":True,"task":parse_recruitment_task(payload.get("request") or "本科").to_dict()}

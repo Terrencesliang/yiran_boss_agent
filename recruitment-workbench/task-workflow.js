@@ -11,11 +11,16 @@ function updateWorkspaceStatus() {
   if(state.page==="tasks")updateTaskStatus();
 
 }
+const syncErrorLabels={
+  pinned_recommendation_tab_unavailable:"BOSS 推荐牛人页面已切换或被关闭，请重新同步。",
+  unique_recommendation_tab_required:"未找到可用的唯一 BOSS 推荐牛人标签页，请重试。",
+  session_expired:"BOSS 登录状态已失效或需要安全验证，请处理后重新同步。",
+};
 function syncStatus() {
   if(workspace.connection==="offline")return "本地服务未连接，恢复后可重新同步。";
   const sync=workspace.runs.find(run=>run.action==="sync");
   if(state.syncSubmitting || ["queued","running"].includes(sync?.status))return "正在同步岗位…";
-  if(sync?.status==="failed")return "最近一次同步失败："+(sync.error || "请重试。");
+  if(sync?.status==="failed")return "最近一次同步失败："+(syncErrorLabels[sync.error] || sync.error || "请重试。");
   if(sync?.status==="interrupted")return "最近一次同步已中断，请重新同步。";
   if(sync?.status==="completed"){
     const available=workspace.job_records.length;
@@ -298,6 +303,7 @@ operationPages.settings=()=>{
     browser?.opened===false?browser.reason:
     browser?.recommend?"已连接 Chrome，推荐牛人页面已打开。":
     browser?.auth?(browser?.login_mode==="sms" && browser?.sms_ready?"已切换到 BOSS 手机号验证码登录页，请在 Chrome 输入手机号与短信验证码完成登录，再检查连接。":"已检测到 BOSS 登录或验证页，请在 Chrome 完成登录或验证，再检查连接。"):
+    browser?.boss_workspace?"已连接 Chrome，当前停留在 BOSS 工作页。":
     browser?.connected?"已连接 Chrome，尚未检测到 BOSS 登录页或推荐页，请点击「一键打开并连接 BOSS」。":
     browser?"未检测到 Chrome 调试连接。":"浏览器连接待检查";
   return title("系统设置","查看岗位同步、解析方式和本地连接。")+

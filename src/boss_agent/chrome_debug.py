@@ -26,7 +26,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urljoin, urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
-from websocket import create_connection
+from websocket import WebSocketException, create_connection
 
 from boss_agent.contact_policy import CONFIRMED_CONTACT_STATES, blocked_contact
 from boss_agent.job_agent import analyze_job_for_communication
@@ -162,6 +162,13 @@ class ChromeDebugClient:
 
     _CHAT_PAGE_RETRY_SECONDS = 3.0
     _CHAT_PAGE_RETRY_INTERVAL = 0.3
+    # BOSS 招聘者端同账号下会互相踢出的工作页路径
+    _BOSS_WORKSPACE_PATHS = frozenset({
+        "/web/chat/recommend",
+        "/web/boss/recommend",
+        "/web/chat/index",
+        "/web/chat/job/list",
+    })
 
     @staticmethod
     def _is_zhipin_page(page: dict[str, Any]) -> bool:
@@ -171,6 +178,15 @@ class ChromeDebugClient:
             and url.scheme == "https"
             and url.hostname in {"www.zhipin.com", "zhipin.com"}
         )
+
+    @classmethod
+    def _is_zhipin_workspace_path(cls, path: str) -> bool:
+        return path.rstrip("/") in cls._BOSS_WORKSPACE_PATHS
+
+    @staticmethod
+    def _is_zhipin_job_editor_path(path: str) -> bool:
+        normalized = path.rstrip("/").lower()
+        return normalized.startswith("/web/chat/job/edit") or normalized.startswith("/web/chat/job/add")
 
     @classmethod
     def _zhipin_page_paths(cls, pages: list[dict[str, Any]]) -> list[str]:
@@ -185,8 +201,132 @@ class ChromeDebugClient:
         lowered = path.lower()
         return lowered.startswith("/web/user") or "/login" in lowered or "/verify" in lowered
 
+    def _consolidate_zhipin_workspace_tabs(
+        self,
+        keep_tab_id: str | None,
+        pages: list[dict[str, Any]] | None = None,
+    ) -> list[str]:
+        """仅关闭多余的 BOSS 工作页标签，避免互踢且不误关编辑页、登录页或非 BOSS 页面。"""
+        if self.mock_dir is not None or not keep_tab_id:
+            return []
+        current_pages = pages if pages is not None else self.list_pages()
+        closed: list[str] = []
+        for page in current_pages:
+            if not self._is_zhipin_page(page):
+                continue
+            tab_id = page.get("id")
+            if not tab_id or tab_id == keep_tab_id:
+                continue
+            path = urlsplit(page.get("url", "")).path.rstrip("/")
+            if self._is_zhipin_workspace_path(path):
+                self._close_debug_tab(tab_id)
+                closed.append(tab_id)
+        return closed
+
+    def _navigate_tab(self, websocket_url: str, target_url: str, *, bring_to_front: bool = False) -> None:
+        with closing(self._connect_cdp(websocket_url, timeout=10)) as ws:
+            if bring_to_front:
+                self._send_cdp_command(ws, "Page.bringToFront", {})
+            self._send_cdp_command(ws, "Page.navigate", {"url": target_url})
+
+    def _pick_reusable_zhipin_tab(
+        self,
+        pages: list[dict[str, Any]],
+        accept_paths: set[str],
+    ) -> dict[str, Any] | None:
+        """按“已在目标页 > 其他工作页 > 普通 BOSS 页 > 登录页”顺序挑选单标签复用目标，避开职位编辑页。"""
+        zhipin_pages = [
+            page for page in pages
+            if self._is_zhipin_page(page) and page.get("webSocketDebuggerUrl")
+        ]
+        if not zhipin_pages:
+            return None
+        for page in zhipin_pages:
+            if urlsplit(page.get("url", "")).path.rstrip("/") in accept_paths:
+                return page
+        for page in zhipin_pages:
+            if self._is_zhipin_workspace_path(urlsplit(page.get("url", "")).path):
+                return page
+        for page in zhipin_pages:
+            path = urlsplit(page.get("url", "")).path.rstrip("/")
+            if not self._is_zhipin_auth_or_verify_path(path) and not self._is_zhipin_job_editor_path(path):
+                return page
+        for page in zhipin_pages:
+            path = urlsplit(page.get("url", "")).path.rstrip("/")
+            if not self._is_zhipin_job_editor_path(path):
+                return page
+        return None
+
+    def _ensure_single_zhipin_tab(
+        self,
+        target_path: str,
+        *,
+        accept_paths: set[str] | None = None,
+        bring_to_front: bool = False,
+    ) -> dict[str, Any]:
+        """复用唯一 BOSS 标签页跳转到目标路径并收敛多余工作页；无可用 BOSS 标签时才新建。"""
+        endpoint = urlsplit(self.endpoint)
+        if endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("自动打开 BOSS 页面需要本机 Chrome 调试连接")
+
+        accepted = {path.rstrip("/") for path in (accept_paths or {target_path}) if path}
+        pages = self.list_pages()
+        chosen = self._pick_reusable_zhipin_tab(pages, accepted)
+        if chosen is not None:
+            tab_id = chosen.get("id")
+            previous_url = chosen.get("url", "")
+            previous_path = urlsplit(previous_url).path.rstrip("/")
+            self._consolidate_zhipin_workspace_tabs(tab_id, pages)
+            navigated = previous_path not in accepted
+            if navigated:
+                self._navigate_tab(
+                    chosen["webSocketDebuggerUrl"],
+                    "https://www.zhipin.com" + target_path,
+                    bring_to_front=bring_to_front,
+                )
+            elif bring_to_front:
+                with closing(self._connect_cdp(chosen["webSocketDebuggerUrl"], timeout=10)) as ws:
+                    self._send_cdp_command(ws, "Page.bringToFront", {})
+            return {
+                "tab_id": tab_id,
+                "page": chosen,
+                "previous_url": previous_url,
+                "previous_path": previous_path,
+                "navigated": navigated,
+                "created": False,
+            }
+
+        created_tab_id = self._open_zhipin_tab(target_path)
+        return {
+            "tab_id": created_tab_id,
+            "page": None,
+            "previous_url": "",
+            "previous_path": "",
+            "navigated": False,
+            "created": True,
+        }
+
+    def navigate_boss_tab(
+        self,
+        page: dict[str, Any],
+        path: str = "/web/chat/recommend",
+        *,
+        pages: list[dict[str, Any]] | None = None,
+    ) -> str | None:
+        """在已有的 BOSS 标签页上原地跳转到目标工作页并收敛多余工作页。"""
+        endpoint = urlsplit(self.endpoint)
+        if self.mock_dir or endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("打开 BOSS 需要本机 Chrome 调试连接")
+        ws_url = page.get("webSocketDebuggerUrl")
+        if not self._is_zhipin_page(page) or not ws_url:
+            raise ValueError("当前标签页不支持跳转到 BOSS 页面")
+        tab_id = page.get("id")
+        self._consolidate_zhipin_workspace_tabs(tab_id, pages)
+        self._navigate_tab(ws_url, "https://www.zhipin.com" + path, bring_to_front=True)
+        return tab_id
+
     def open_recommend_tab(self) -> str:
-        """在已连接的本机实例中新建入口，不改动用户的沟通页。"""
+        """在当前没有可复用 BOSS 标签页时，在本机实例中新建推荐页入口。"""
         endpoint = urlsplit(self.endpoint)
         if self.mock_dir or endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("打开 BOSS 需要本机 Chrome 调试连接")
@@ -255,15 +395,18 @@ class ChromeDebugClient:
             raise ValueError("自动打开沟通页需要本机 Chrome 调试连接")
         path = "/web/chat/index"
         target = "https://www.zhipin.com" + path
-        pages = [page for page in self._chat_pages(self.list_pages()) if page.get("webSocketDebuggerUrl")]
+        all_pages = self.list_pages()
+        pages = [page for page in self._chat_pages(all_pages) if page.get("webSocketDebuggerUrl")]
         if self._chat_page_id and not pages:
             raise ValueError("当前任务使用的 BOSS 沟通标签页已关闭或不可用")
         chat = next((page for page in pages if self._is_zhipin_page(page)
                      and urlsplit(page["url"]).path.rstrip("/") == path), None)
         # 避免误用其他标签页上的登录或验证页面。
         existing = chat or next((page for page in pages if self._is_zhipin_page(page)
-                                 and not self._is_zhipin_auth_or_verify_path(urlsplit(page["url"]).path)), None)
+                                 and not self._is_zhipin_auth_or_verify_path(urlsplit(page["url"]).path)
+                                 and not self._is_zhipin_job_editor_path(urlsplit(page["url"]).path)), None)
         if existing:
+            self._consolidate_zhipin_workspace_tabs(existing.get("id"), all_pages)
             with closing(self._connect_cdp(existing["webSocketDebuggerUrl"], timeout=10)) as connection:
                 self._send_cdp_command(connection, "Page.bringToFront", {})
                 if chat is None:
@@ -309,28 +452,27 @@ class ChromeDebugClient:
         if endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("自动跳转推荐页需要本机 Chrome 调试连接")
 
-        def recommend_tabs():
-            return [page for page in self.list_pages()
+        def recommend_tabs(current_pages=None):
+            source = self.list_pages() if current_pages is None else current_pages
+            return [page for page in source
                     if page.get("type") == "page"
                     and (url := urlsplit(page.get("url", ""))).scheme == "https"
                     and url.hostname in {"www.zhipin.com", "zhipin.com"}
                     and url.path.rstrip("/") in {"/web/chat/recommend", "/web/boss/recommend"}]
 
-        tabs = recommend_tabs()
+        pages = self.list_pages()
+        tabs = recommend_tabs(pages)
         target = "https://www.zhipin.com" + url_contains
-        if not tabs:
-            # 优先复用已有的 zhipin 标签页做导航，避免堆积过多标签；否则新开一个标签
-            existing = [page for page in self.list_pages()
-                        if page.get("type") == "page"
-                        and (url := urlsplit(page.get("url", ""))).scheme == "https"
-                        and url.hostname in {"www.zhipin.com", "zhipin.com"}]
-            ws_url = (existing[0] if existing else {}).get("webSocketDebuggerUrl")
-            if ws_url:
-                ws = self._connect_cdp(ws_url, timeout=10)
-                try:
-                    self._send_cdp_command(ws, "Page.navigate", {"url": target})
-                finally:
-                    ws.close()
+        if tabs:
+            # 已有推荐页时仍收敛重复推荐页及其他互踢工作页，避免 pin_recommend_page 报错或双页互踢
+            self._consolidate_zhipin_workspace_tabs(tabs[0].get("id"), pages)
+        else:
+            # 优先复用已有 BOSS 标签页原地导航并收敛多余工作页，避免并存多标签触发互踢
+            existing = self._pick_reusable_zhipin_tab(pages, {"/web/chat/recommend", "/web/boss/recommend"})
+            ws_url = existing.get("webSocketDebuggerUrl") if existing else None
+            if existing and ws_url:
+                self._consolidate_zhipin_workspace_tabs(existing.get("id"), pages)
+                self._navigate_tab(ws_url, target)
             else:
                 with urlopen(Request(f"{self.endpoint}/json/new?{quote(target, safe=':/')}", method="PUT"), timeout=5):
                     pass
@@ -1979,49 +2121,44 @@ class ChromeDebugClient:
                 "mock": True,
             }
 
-        # 确定职位管理页路径片段
         path_fragment = url_contains or "/web/chat/job/list"
-        # 先查找是否已有打开的职位管理标签页
-        existing_page = self._find_zhipin_tab(path_fragment)
-        # 若未打开则临时新建职位管理标签页
-        created_tab_id = None if existing_page is not None else self._open_zhipin_tab("/web/chat/job/list")
-        # 记录本次切换「全部」标签的标志避免重复点击
+        # 复用唯一 BOSS 标签页跳转到职位管理页，避免新开第二个工作页触发 BOSS 互踢
+        tab_info = self._ensure_single_zhipin_tab("/web/chat/job/list", accept_paths={path_fragment})
+        target_tab_id = tab_info["tab_id"]
         switched_to_all = False
-        # 记录最近一次页面读取状态
         state: dict[str, Any] = {}
-        try:
-            # 计算轮询截止时间
-            deadline = time.monotonic() + timeout
-            # 轮询等待职位管理页加载完成并切到「全部」标签
-            while time.monotonic() < deadline:
-                # 定位当前职位管理标签页
-                page = self._find_zhipin_tab(path_fragment, tab_id=created_tab_id)
-                # 尚未出现可用调试套接字时稍作等待
-                if page is None or not page.get("webSocketDebuggerUrl"):
-                    time.sleep(0.3)
-                    continue
-                # 提取页面调试地址并读取当前 DOM 状态
-                websocket_url = page["webSocketDebuggerUrl"]
-                state = self._job_management_list_state(websocket_url)
-                # 筛选栏尚未渲染或正在加载时继续等待
-                if not state.get("hasFilter") or state.get("loading"):
-                    time.sleep(0.3)
-                    continue
-                # 当前不在「全部」标签时主动点击切换到「全部」
-                if state.get("activeTab") and not state["activeTab"].startswith("全部"):
-                    if not switched_to_all and state.get("allTab"):
-                        self._dispatch_mouse_click(websocket_url, state["allTab"]["x"], state["allTab"]["y"])
-                        switched_to_all = True
-                    time.sleep(0.4)
-                    continue
-                # 已采集到岗位卡片或确认列表为空时结束轮询
-                if state.get("items") or state.get("empty"):
-                    break
-                # 列表内容尚未稳定时短暂等待后重试
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            page = self._find_zhipin_tab(path_fragment, tab_id=target_tab_id)
+            if page is None or not page.get("webSocketDebuggerUrl"):
                 time.sleep(0.3)
-        finally:
-            # 若为临时打开的标签页则在读取完成后关闭
-            self._close_debug_tab(created_tab_id)
+                continue
+            current_path = urlsplit(page.get("url", "")).path.rstrip("/")
+            if self._is_zhipin_page(page) and self._is_zhipin_auth_or_verify_path(current_path):
+                raise ValueError("session_expired")
+            # 等待 Page.navigate 实际切到职位管理页后再采集 DOM，避免读到旧页面内容
+            if page.get("url") and path_fragment not in current_path:
+                time.sleep(0.3)
+                continue
+            websocket_url = page["webSocketDebuggerUrl"]
+            try:
+                state = self._job_management_list_state(websocket_url)
+            except (RuntimeError, WebSocketException, OSError):
+                # Page.navigate 切换文档期间执行上下文会短暂重建，等待下一轮重读
+                time.sleep(0.3)
+                continue
+            if not state.get("hasFilter") or state.get("loading"):
+                time.sleep(0.3)
+                continue
+            if state.get("activeTab") and not state["activeTab"].startswith("全部"):
+                if not switched_to_all and state.get("allTab"):
+                    self._dispatch_mouse_click(websocket_url, state["allTab"]["x"], state["allTab"]["y"])
+                    switched_to_all = True
+                time.sleep(0.4)
+                continue
+            if state.get("items") or state.get("empty"):
+                break
+            time.sleep(0.3)
 
         # 未能加载出职位管理筛选栏时返回失败结果
         if not state.get("hasFilter") or state.get("loading"):
@@ -2149,35 +2286,36 @@ class ChromeDebugClient:
                 "mock": True,
             }
 
-        # 确定职位管理页路径片段
         path_fragment = url_contains or "/web/chat/job/list"
-        # 始终临时打开独立职位管理标签页，避免跳转编辑页打断用户当前页面
-        created_tab_id = self._open_zhipin_tab("/web/chat/job/list")
-        # 记录是否已切换到「全部」标签页以查找非默认标签中的岗位
+        # 复用唯一 BOSS 标签页跳转到职位管理页，避免双标签把原工作页踢回首页
+        tab_info = self._ensure_single_zhipin_tab("/web/chat/job/list", accept_paths={path_fragment})
+        target_tab_id = tab_info["tab_id"]
         switched_to_all = False
-        # 保存匹配到的岗位卡片与编辑页采集结果
         matched_card: dict[str, Any] | None = None
         edit_state: dict[str, Any] = {}
         try:
-            # 计算列表定位阶段的超时截止时间
             list_deadline = time.monotonic() + timeout
             websocket_url = ""
-            # 轮询等待职位管理列表渲染并查找目标岗位卡片
             while time.monotonic() < list_deadline:
-                # 定位临时打开的职位管理标签页
-                page = self._find_zhipin_tab(path_fragment, tab_id=created_tab_id)
-                # 页面套接字未就绪时短暂等待
+                page = self._find_zhipin_tab(path_fragment, tab_id=target_tab_id)
                 if page is None or not page.get("webSocketDebuggerUrl"):
                     time.sleep(0.3)
                     continue
-                # 读取当前职位管理列表状态
+                current_path = urlsplit(page.get("url", "")).path.rstrip("/")
+                if self._is_zhipin_page(page) and self._is_zhipin_auth_or_verify_path(current_path):
+                    raise ValueError("session_expired")
+                if page.get("url") and path_fragment not in current_path:
+                    time.sleep(0.3)
+                    continue
                 websocket_url = page["webSocketDebuggerUrl"]
-                list_state = self._job_management_list_state(websocket_url)
-                # 列表仍在加载或未渲染筛选区时继续等待
+                try:
+                    list_state = self._job_management_list_state(websocket_url)
+                except (RuntimeError, WebSocketException, OSError):
+                    time.sleep(0.3)
+                    continue
                 if not list_state.get("hasFilter") or list_state.get("loading"):
                     time.sleep(0.3)
                     continue
-                # 为当前列表卡片构建带序号的归一化记录
                 normalized_cards: list[dict[str, Any]] = []
                 for card_index, raw in enumerate(list_state.get("items", [])):
                     title = " ".join(str(raw.get("title") or "").split())
@@ -2195,25 +2333,19 @@ class ChromeDebugClient:
                         "displayName": display_name,
                         "state": job_state,
                     })
-                # 复用推荐页与职位管理页的统一匹配规则定位目标岗位
                 matched_card = match_recommend_job_to_management(target_job, normalized_cards)
-                # 找到目标岗位卡片时退出列表轮询
                 if matched_card is not None:
                     break
-                # 若当前非「全部」标签且未命中，则切到「全部」标签重试
                 if list_state.get("activeTab") and not list_state["activeTab"].startswith("全部"):
                     if not switched_to_all and list_state.get("allTab"):
                         self._dispatch_mouse_click(websocket_url, list_state["allTab"]["x"], list_state["allTab"]["y"])
                         switched_to_all = True
                         time.sleep(0.5)
                         continue
-                # 列表已加载出卡片或确认为空但仍未命中时结束查找
                 if list_state.get("items") or list_state.get("empty"):
                     break
-                # 列表尚未稳定时短暂等待后重试
                 time.sleep(0.3)
 
-            # 未在职位管理页找到目标岗位时返回失败结果
             if matched_card is None or not websocket_url:
                 return {
                     "loaded": False,
@@ -2223,9 +2355,7 @@ class ChromeDebugClient:
                     "jdText": "",
                 }
 
-            # 滚动目标卡片至视口并获取其「编辑」按钮坐标
             edit_btn = self._locate_job_management_edit_button(websocket_url, matched_card["cardIndex"])
-            # 找不到可点击的编辑按钮时返回失败结果
             if not edit_btn.get("found"):
                 return {
                     "loaded": False,
@@ -2235,25 +2365,42 @@ class ChromeDebugClient:
                     "jdText": "",
                 }
 
-            # 点击「编辑」进入只读读取职位描述的编辑页
             self._dispatch_mouse_click(websocket_url, edit_btn["x"], edit_btn["y"])
-            # 计算编辑页加载等待截止时间
             edit_deadline = time.monotonic() + timeout
-            # 轮询等待编辑页中的职位描述文本框填充完成
             while time.monotonic() < edit_deadline:
-                # 重新获取临时标签页句柄以兼容页面跳转
-                page = self._find_zhipin_tab("/web/chat/job", tab_id=created_tab_id)
+                page = self._find_zhipin_tab("/web/chat/job", tab_id=target_tab_id)
                 if page is None or not page.get("webSocketDebuggerUrl"):
                     time.sleep(0.3)
                     continue
-                # 读取编辑页岗位名与职位描述文本
-                edit_state = self._job_management_edit_state(page["webSocketDebuggerUrl"])
+                current_path = urlsplit(page.get("url", "")).path.rstrip("/")
+                if self._is_zhipin_page(page) and self._is_zhipin_auth_or_verify_path(current_path):
+                    raise ValueError("session_expired")
+                try:
+                    edit_state = self._job_management_edit_state(page["webSocketDebuggerUrl"])
+                except (RuntimeError, WebSocketException, OSError):
+                    time.sleep(0.3)
+                    continue
                 if edit_state.get("isEditPage") and not edit_state.get("loading") and edit_state.get("description"):
                     break
                 time.sleep(0.3)
         finally:
-            # 读取结束后关闭临时新建的标签页，不修改 BOSS 任何内容
-            self._close_debug_tab(created_tab_id)
+            if tab_info["created"]:
+                self._close_debug_tab(target_tab_id)
+            else:
+                # 离开职位编辑页避免残留可编辑表单；仅在原页面为有效工作页时切回原页，否则退回职位列表页
+                restore_url = (
+                    tab_info["previous_url"]
+                    if self._is_zhipin_workspace_path(tab_info["previous_path"])
+                    else "https://www.zhipin.com/web/chat/job/list"
+                )
+                try:
+                    current_page = self._find_zhipin_tab("/web/chat/job", tab_id=target_tab_id)
+                    if current_page and current_page.get("webSocketDebuggerUrl"):
+                        current_path = urlsplit(current_page.get("url", "")).path.rstrip("/")
+                        if not self._is_zhipin_auth_or_verify_path(current_path) and current_page.get("url") != restore_url:
+                            self._navigate_tab(current_page["webSocketDebuggerUrl"], restore_url)
+                except (OSError, WebSocketException):
+                    pass
 
         # 提取职位描述正文并校验非空
         description = str(edit_state.get("description") or "").strip()
@@ -2303,41 +2450,49 @@ class ChromeDebugClient:
                 "mock": True,
             }
 
-        # 记录本次是否临时打开了推荐牛人标签页
-        created_tab_id = None
-        # 允许缺页自动打开时检查并按需新建推荐牛人标签页
-        if open_if_missing and self._find_zhipin_tab(url_contains or "/web/chat/recommend") is None:
-            created_tab_id = self._open_zhipin_tab("/web/chat/recommend")
-
-        try:
-            # 若刚打开临时标签页则轮询等待推荐页岗位下拉触发器就绪
-            if created_tab_id is not None:
+        state: dict[str, Any] = {}
+        websocket_url = ""
+        if open_if_missing:
+            # 复用唯一 BOSS 标签页跳转到推荐牛人页并收敛多余工作页，同步结束后保持停留在推荐页
+            accept_paths = {"/web/chat/recommend", "/web/boss/recommend"}
+            if url_contains and url_contains.startswith("/"):
+                accept_paths.add(url_contains.rstrip("/"))
+            tab_info = self._ensure_single_zhipin_tab("/web/chat/recommend", accept_paths=accept_paths)
+            target_tab_id = tab_info["tab_id"]
+            if tab_info["navigated"] or tab_info["created"]:
                 deadline = time.monotonic() + timeout
-                websocket_url = ""
-                state: dict[str, Any] = {}
                 while time.monotonic() < deadline:
-                    page = self._find_zhipin_tab(url_contains or "/web/chat/recommend", tab_id=created_tab_id)
+                    page = self._find_zhipin_tab(url_contains or "/web/chat/recommend", tab_id=target_tab_id)
                     if page and page.get("webSocketDebuggerUrl"):
+                        current_path = urlsplit(page.get("url", "")).path.rstrip("/")
+                        if self._is_zhipin_page(page) and self._is_zhipin_auth_or_verify_path(current_path):
+                            raise ValueError("session_expired")
+                        if page.get("url") and current_path not in accept_paths:
+                            time.sleep(0.3)
+                            continue
                         websocket_url = page["webSocketDebuggerUrl"]
-                        state = self._recommend_job_filter_state(websocket_url)
+                        try:
+                            state = self._recommend_job_filter_state(websocket_url)
+                        except (RuntimeError, WebSocketException, OSError):
+                            time.sleep(0.3)
+                            continue
                         if state.get("opened") or state.get("trigger") or state.get("selected"):
                             break
                     time.sleep(0.3)
-            else:
-                pages = self.list_pages()
-                page = self._select_page(pages, url_contains=url_contains)
-                websocket_url = page.get("webSocketDebuggerUrl")
-                if not websocket_url:
-                    raise ValueError("Selected page does not have webSocketDebuggerUrl")
+            elif tab_info["page"] is not None:
+                websocket_url = tab_info["page"].get("webSocketDebuggerUrl") or ""
+        else:
+            pages = self.list_pages()
+            page = self._select_page(pages, url_contains=url_contains)
+            websocket_url = page.get("webSocketDebuggerUrl") or ""
+            if not websocket_url:
+                raise ValueError("Selected page does not have webSocketDebuggerUrl")
 
-            if websocket_url:
-                self._check_recommend_tab(websocket_url)
-                state = self._open_chat_job_menu(websocket_url, recommend=True)
-            if state.get("reason"):
-                state["options"] = []
-        finally:
-            # 关闭本次临时新建的推荐牛人标签页
-            self._close_debug_tab(created_tab_id)
+        if websocket_url:
+            self._check_recommend_tab(websocket_url)
+            state = self._open_chat_job_menu(websocket_url, recommend=True)
+        if state.get("reason"):
+            state["options"] = []
 
         return {
             "selected": state.get("selected", ""),

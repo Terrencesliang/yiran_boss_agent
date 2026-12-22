@@ -26,6 +26,8 @@ def connection(monkeypatch, tmp_path):
     desk.launch_browser = Mock()
     client.list_pages = Mock(return_value=[])
     client.open_recommend_tab = Mock(return_value="new")
+    client.navigate_boss_tab = Mock(side_effect=lambda tab, *a, **kw: tab.get("id"))
+    client._consolidate_zhipin_workspace_tabs = Mock(return_value=[])
     client.focus_boss_tab = Mock(return_value=True)
     client.switch_login_to_sms = Mock(return_value={"ready": True})
     clock = iter(i * 0.2 for i in range(300))
@@ -49,16 +51,41 @@ def test_existing_entry_is_focused_without_relaunch(connection, path, field):
     desk.launch_browser.assert_not_called()
 
 
-def test_background_process_opens_one_tab_and_waits_for_redirect(connection):
+def test_background_process_reuses_existing_boss_tab_without_opening_second(connection):
     desk, client = connection
-    tabs = [page("/web/chat/index", "chat"), dict(page(), url="https://example.org/login")]
+    chat_tab = page("/web/chat/index", "chat")
+    tabs = [chat_tab, dict(page(), url="https://example.org/login")]
+    entry = page(key="chat")
+    client.list_pages.side_effect = [
+        tabs,
+        [dict(chat_tab, url="about:blank"), tabs[1]],
+        [page("/web/chat/recommend", "chat"), tabs[1]],
+        [entry, tabs[1]],
+    ]
+    client.focus_boss_tab.side_effect = [False, True]
+    result = desk.connect_browser()
+    assert result["opened"] and result["auth"] and not result["recommend"]
+    client.navigate_boss_tab.assert_called_once_with(chat_tab, "/web/chat/recommend", pages=tabs)
+    client.open_recommend_tab.assert_not_called()
+    assert client.focus_boss_tab.call_args.args == (entry,)
+    desk.launch_browser.assert_not_called()
+
+
+def test_background_process_opens_one_tab_when_only_non_boss_tabs_exist(connection):
+    desk, client = connection
+    other = dict(page(), url="https://example.org/login")
     entry = page(key="new")
-    client.list_pages.side_effect = [tabs, tabs + [dict(entry, url="about:blank")],
-                                     tabs + [page("/web/chat/recommend", "new")], tabs + [entry]]
+    client.list_pages.side_effect = [
+        [other],
+        [other, dict(entry, url="about:blank")],
+        [other, page("/web/chat/recommend", "new")],
+        [other, entry],
+    ]
     client.focus_boss_tab.side_effect = [False, True]
     result = desk.connect_browser()
     assert result["opened"] and result["auth"] and not result["recommend"]
     client.open_recommend_tab.assert_called_once()
+    client.navigate_boss_tab.assert_not_called()
     assert client.focus_boss_tab.call_args.args == (entry,)
     desk.launch_browser.assert_not_called()
 
@@ -258,3 +285,31 @@ def test_browser_connect_endpoint_forwards_login_mode(monkeypatch):
     handler.do_POST()
     desk.connect_browser.assert_called_once_with(login_mode="sms")
     assert replies == [(200, {"opened": True, "login_mode": "sms", "sms_ready": True})]
+
+
+def test_connect_browser_consolidates_duplicate_workspace_tabs(connection):
+    desk, client = connection
+    rec = page("/web/chat/recommend", "rec")
+    chat = page("/web/chat/index", "chat")
+    client.list_pages.return_value = [rec, chat]
+    result = desk.connect_browser()
+    assert result["opened"] and result["recommend"]
+    client._consolidate_zhipin_workspace_tabs.assert_called_once_with("rec", [rec, chat])
+    client.open_recommend_tab.assert_not_called()
+    client.navigate_boss_tab.assert_not_called()
+
+
+def test_connect_browser_only_focuses_while_background_task_holds_browser_lock(connection):
+    desk, client = connection
+    chat = page("/web/chat/index", "chat")
+    client.list_pages.return_value = [chat]
+    assert desk.browser_lock.acquire(blocking=False)
+    try:
+        result = desk.connect_browser()
+    finally:
+        desk.browser_lock.release()
+    assert result["opened"] and result["chat"] and result["boss_workspace"]
+    client.focus_boss_tab.assert_called_once_with(chat)
+    client.navigate_boss_tab.assert_not_called()
+    client.open_recommend_tab.assert_not_called()
+    desk.launch_browser.assert_not_called()
