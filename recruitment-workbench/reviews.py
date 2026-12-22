@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from boss_agent.task_snapshot import digest, serialize
 from boss_agent.education_pipeline import FIELDS as EDUCATION_FIELDS, validate_value
+from boss_agent.school_catalog import describe_school
 
 
 STATUSES = {"PENDING", "IN_REVIEW", "CONFIRMED_MATCH", "CONFIRMED_NON_MATCH",
@@ -42,7 +43,10 @@ def latest_education_summary(raw, events=()):
         for field in ("graduation_year", "education_start_year"):
             candidates = values(record_id, facts, field)
             dates.append(max((int(year) for year in candidates if re.fullmatch(r"(?:19|20)\d{2}", year)), default=0))
-        return (dates[0] or dates[1], dates[1], any(source_is_dom(fact) for fact in facts))
+        schools = values(record_id, facts, "school")
+        # 同毕业年份存在多条记录时，优先选择带有效院校名的记录，避免校名栏误填专业名的条目覆盖真实学校
+        has_known_school = any(describe_school(name)["name"] is not None for name in schools)
+        return (dates[0] or dates[1], dates[1], has_known_school, bool(schools), any(source_is_dom(fact) for fact in facts))
 
     record_id, facts = max(groups.items(), key=order, default=(None, []))
     summary = {field: values(record_id, facts, field) for field in EDUCATION_SUMMARY_FIELDS}

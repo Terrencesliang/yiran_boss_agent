@@ -205,6 +205,62 @@ def _fuse_education(index, records, facts):
             target["school"] = None
         target["fusion"] = "aligned_school_education" if same_school else "same_program_degree_and_graduation"
         del records[other["record_id"]]
+
+    # 将同起止年、同学历且专业不冲突的无校名残缺记录并入唯一匹配的带校名完整记录（处理校名栏误填专业后在下方另建正确记录的情形）
+    def _record_field_sets(record):
+        field_sets = {}
+        for key in record["fact_ids"]:
+            fact = facts[key]
+            value = fact["normalized_value"] or fact["raw_value"]
+            if value is not None:
+                field_sets.setdefault(fact["field"], set()).add(value)
+        return field_sets
+
+    for record_id in list(records):
+        if record_id not in records:
+            continue
+        incomplete = records[record_id]
+        if incomplete.get("school"):
+            continue
+        inc_fields = _record_field_sets(incomplete)
+        inc_degrees = inc_fields.get("education_level", set())
+        inc_ends = inc_fields.get("graduation_year", set())
+        inc_starts = inc_fields.get("education_start_year", set())
+        inc_majors = inc_fields.get("major", set())
+        if len(inc_degrees) != 1 or len(inc_ends) != 1:
+            continue
+        candidates = []
+        for other_id, complete in records.items():
+            if other_id == record_id or not complete.get("school"):
+                continue
+            comp_fields = _record_field_sets(complete)
+            if comp_fields.get("education_level") != inc_degrees or comp_fields.get("graduation_year") != inc_ends:
+                continue
+            comp_starts = comp_fields.get("education_start_year", set())
+            if inc_starts and comp_starts and inc_starts != comp_starts:
+                continue
+            comp_majors = comp_fields.get("major", set())
+            if inc_majors and comp_majors and inc_majors.isdisjoint(comp_majors):
+                continue
+            candidates.append(complete)
+        if len(candidates) != 1:
+            continue
+        target = candidates[0]
+        fact_keys = {(facts[key]["field"], facts[key]["normalized_value"] or facts[key]["raw_value"]): key
+                     for key in target["fact_ids"]}
+        for key in list(incomplete["fact_ids"]):
+            fact = facts[key]
+            signature = (fact["field"], fact["normalized_value"] or fact["raw_value"])
+            existing = fact_keys.get(signature)
+            if existing is not None:
+                retained = facts[existing]
+                retained["evidence_ids"] = list(dict.fromkeys(retained["evidence_ids"] + fact["evidence_ids"]))
+                del facts[key]
+            else:
+                target["fact_ids"].append(key)
+                fact["record_id"] = target["record_id"]
+        target["fusion"] = target.get("fusion") or "merged_incomplete_duplicate"
+        del records[record_id]
     return list(records.values()), list(facts.values())
 
 

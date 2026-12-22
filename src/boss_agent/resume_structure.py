@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass, replace
 import re
 
 from boss_agent.major_catalog import find_major, known_major_group, normalize_major_name
+from boss_agent.school_catalog import describe_school, school_in_text
 
 
 HEADINGS = {
@@ -53,10 +54,71 @@ EDUCATION_FIELDS = {"education_level", "education_mode", "major", "major_group",
 EDUCATION_RANGE = re.compile(r"\b(?:19|20)\d{2}(?:[./年-]\d{1,2}月?)?\s*(?:至|到|[-–—~～])\s*((?:19|20)\d{2})([./年-]\d{1,2}月?)?\b")
 SCHOOL = re.compile(r"大学|学院|university", re.I)
 SCHOOL_KEY = re.compile(r"[\u3400-\u9fff]{1,40}(?:大学|学院)")
+SCHOOL_HEADER_PATTERN = re.compile(r"[\u3400-\u9fff·（）()]{2,38}(?:大学|学院|学校)")
 SCHOOL_ACTIVITY = re.compile(r"^(?:在校期间|社团经历|校内活动|校园活动)|(?:大学|学院)\s*(?:红十字会|学生会|志愿者协会)")
-DOM_EDUCATION_VALUE = re.compile(r"\s*(?P<major>[^•·・\r\n]{2,40}?)\s*[•·・]\s*(?P<degree>专升本|博士|硕士|本科|大专|中专)\s*")
+DOM_EDUCATION_VALUE = re.compile(
+    r"\s*(?P<major>[^•·・|｜\r\n]{2,40}?)\s*(?:[•·・|｜]|\s+)\s*(?P<degree>专升本|博士|硕士|本科|大专|中专)\s*"
+)
+DOM_DEGREE_ONLY = re.compile(r"\s*(?P<degree>专升本|博士|硕士|本科|大专|中专)\s*")
 KNOWN_SCHOOLS = ("湖南工业大学科技学院", "广州科技职业技术大学", "广东药科大学", "广东海洋大学",
                  "广东科技学院", "广州华立学院", "湖南工业大学", "武汉工程大学")
+
+
+def _is_school_header(text: str) -> bool:
+    cleaned = text.strip()
+    return bool(cleaned and (SCHOOL_HEADER_PATTERN.fullmatch(cleaned) or describe_school(cleaned)["name"] is not None))
+
+
+def _line_school_header(line: str) -> str | None:
+    stripped = line.strip()
+    if not stripped or SCHOOL_ACTIVITY.search(stripped):
+        return None
+    head = re.split(r"\s*(?:[|｜•·・/]|\t|\s{2,}|(?:19|20)\d{2})", stripped, maxsplit=1)[0].strip()
+    if head and describe_school(head)["name"] is not None and school_in_text(head, stripped, 0, len(stripped)):
+        return head
+    candidate = school_name(stripped)
+    if candidate and school_in_text(candidate, stripped, 0, len(stripped)):
+        return candidate
+    return None
+
+
+def _reenters_education(raw_lines: list[re.Match], index: int, section: str, seen_education: bool) -> bool:
+    # 教育经历内嵌“在校经历”等子项后，后续再出现正规教育记录头时切回 education，避免漏掉下方学校
+    if not seen_education or section not in {"activities", "awards"}:
+        return False
+    raw = raw_lines[index][0].strip()
+    school = _line_school_header(raw)
+    if not school:
+        return False
+    if EDUCATION_RANGE.search(raw) or re.search(DEGREE, raw, re.I):
+        return True
+    if raw == school:
+        # 兼容校名与年份/学历之间夹杂“省部共建”“双一流”等标签行的多行排版
+        for follow in raw_lines[index + 1:index + 3]:
+            follow_text = follow[0].strip()
+            if HEADINGS.get(follow_text.strip(" #：:").casefold()) in NON_EDUCATION_SECTIONS:
+                break
+            if EDUCATION_RANGE.fullmatch(follow_text) or re.search(DEGREE, follow_text, re.I):
+                return True
+    return False
+
+
+def _clean_dom_major(raw_major: str) -> tuple[str, str] | None:
+    cleaned = raw_major.strip()
+    if not cleaned:
+        return None
+    truncated = bool(re.search(r"(?:\.{2,}|…+)$", cleaned))
+    cleaned = re.sub(r"(?:\.{2,}|…+)$", "", cleaned).strip()
+    if not cleaned:
+        return None
+    if known_major_group(cleaned):
+        return ("major_group", normalize_major_name(cleaned))
+    if find_major(cleaned):
+        return ("major", cleaned)
+    # 右侧概览被省略号截断且无法匹配标准专业时，不写入残缺专业名，避免与完整专业产生假冲突
+    if truncated:
+        return None
+    return ("major", cleaned)
 
 
 def school_name(text):
@@ -101,31 +163,47 @@ class ResumeObservation:
 
 def section_lines(text: str, extra_headings: dict[str, str] | None = None):
     section = "other"
+    seen_education = False
     headings = HEADINGS if extra_headings is None else {**HEADINGS, **extra_headings}
-    for line in re.finditer(r"[^\r\n]+", text):
+    raw_lines = list(re.finditer(r"[^\r\n]+", text))
+    for idx, line in enumerate(raw_lines):
         heading = line[0].strip(" #：:").casefold()
         if heading in headings:
             section = headings[heading]
+            if section == "education":
+                seen_education = True
+            elif section in {"work", "projects", "skills", "intent", "overview", "other_meta"}:
+                seen_education = False
         else:
             # 兼容 OCR 将“社团经历”等标题与首条内容拼在同一行的排版
             inline = _INLINE_NON_EDUCATION_PATTERN.match(line[0])
             if inline:
                 section = _INLINE_NON_EDUCATION_HEADINGS[inline[1].casefold()]
+            elif _reenters_education(raw_lines, idx, section, seen_education):
+                section = "education"
             yield section, line
 
 
 def section_at_offset(text: str, offset: int) -> str:
     section = "other"
-    for line in re.finditer(r"[^\r\n]+", text):
+    seen_education = False
+    raw_lines = list(re.finditer(r"[^\r\n]+", text))
+    for idx, line in enumerate(raw_lines):
         if line.start() > offset:
             break
         heading = line[0].strip(" #：:").casefold()
         if heading in HEADINGS:
             section = HEADINGS[heading]
+            if section == "education":
+                seen_education = True
+            elif section in {"work", "projects", "skills", "intent", "overview", "other_meta"}:
+                seen_education = False
         else:
             inline = _INLINE_NON_EDUCATION_PATTERN.match(line[0])
             if inline:
                 section = _INLINE_NON_EDUCATION_HEADINGS[inline[1].casefold()]
+            elif _reenters_education(raw_lines, idx, section, seen_education):
+                section = "education"
         if offset < line.end():
             break
     return section
@@ -195,7 +273,8 @@ def _education_observations(line: str, section: str) -> list[tuple[str, str]]:
         values.append(("education_mode", "非全日制"))
     elif EXPLICIT_FULL_TIME_PATTERN.search(line):
         values.append(("education_mode", "全日制"))
-    major = re.search(r"(?:专业\s*[:：]\s*|主修\s*)([^，。；、:：]{2,28})", line)
+    # 排除“主修课程：”被误提取为专业名“课程”，避免与同一教育段的真实专业产生假冲突
+    major = re.search(r"(?:专业\s*[:：]\s*|主修(?!课程|科目)(?:专业)?(?:\s*[:：]\s*|\s*))([^，。；、:：]{2,28})", line)
     if major:
         values.append(("major", major[1].strip()))
     elif section == "education" and find_major(line):
@@ -233,32 +312,106 @@ def extract_resume_observations(sources: dict[str, str]) -> list[ResumeObservati
         lines = list(section_lines(text))
         handled = set()
         if source == "dom":
-            for index in range(2, len(lines)):
-                _, fields_line = lines[index]
-                _, years_line = lines[index-1]
-                _, school_line = lines[index-2]
-                fields_match = DOM_EDUCATION_VALUE.fullmatch(fields_line[0])
-                years = EDUCATION_RANGE.fullmatch(years_line[0].strip())
-                school = school_line[0].strip()
-                if not fields_match or not years or not re.fullmatch(r"[\u3400-\u9fff·（）()]{2,38}(?:大学|学院|学校)", school):
-                    continue
-                if text[school_line.end():years_line.start()].strip() or text[years_line.end():fields_line.start()].strip():
-                    continue
-                record = f"{source}:{school_line.start()}"
-                major = fields_match["major"].strip()
-                dom_items = [
-                    ("major_group" if known_major_group(major) else "major", major, fields_line),
-                    ("education_level", DEGREE_NAME[fields_match["degree"]], fields_line),
+            def _append_dom_record(record, school, school_line, years, years_line, degree_token, degree_line,
+                                   major_raw=None, major_line=None):
+                dom_items = []
+                if major_raw and major_line is not None:
+                    major_pair = _clean_dom_major(major_raw)
+                    if major_pair:
+                        dom_items.append((*major_pair, major_line))
+                dom_items.extend([
+                    ("education_level", DEGREE_NAME[degree_token], degree_line),
                     ("education_start_year", years[0][:4], years_line),
                     ("graduation_year", years[1], years_line),
-                ]
+                ])
                 # 学校名命中开放大学/广播电视大学等非全日制关键词时，直接绑定到同一教育记录
                 if NON_FULL_TIME_PATTERN.search(school):
                     dom_items.append(("education_mode", "非全日制", school_line))
-                for field, value, line in dom_items:
-                    observations.append(ResumeObservation(field, value, source, line[0], line.start(), line.end(),
-                                                          quality, record_id=record, record_school=school))
-                handled.update((index-2,index-1,index))
+                for field, value, item_line in dom_items:
+                    observations.append(ResumeObservation(field, value, source, item_line[0], item_line.start(),
+                                                          item_line.end(), quality, record_id=record,
+                                                          record_school=school))
+
+            for index in range(len(lines)):
+                if index in handled:
+                    continue
+                sec_i, line_i = lines[index]
+                text_i = line_i[0].strip()
+                # 形态 1/2：校名单独占一行 + 下一行年份 + 后续专业与学历（同行或分行）
+                if _is_school_header(text_i) and index + 2 < len(lines):
+                    _, years_line = lines[index + 1]
+                    _, third_line = lines[index + 2]
+                    years = EDUCATION_RANGE.fullmatch(years_line[0].strip())
+                    if (years and not text[line_i.end():years_line.start()].strip()
+                            and not text[years_line.end():third_line.start()].strip()):
+                        fields_match = DOM_EDUCATION_VALUE.fullmatch(third_line[0])
+                        degree_only = DOM_DEGREE_ONLY.fullmatch(third_line[0])
+                        if fields_match:
+                            _append_dom_record(f"{source}:{line_i.start()}", text_i, line_i, years, years_line,
+                                               fields_match["degree"], third_line, fields_match["major"], third_line)
+                            handled.update((index, index + 1, index + 2))
+                            continue
+                        if degree_only:
+                            _append_dom_record(f"{source}:{line_i.start()}", text_i, line_i, years, years_line,
+                                               degree_only["degree"], third_line)
+                            handled.update((index, index + 1, index + 2))
+                            continue
+                        if index + 3 < len(lines):
+                            _, fourth_line = lines[index + 3]
+                            fourth_degree = DOM_DEGREE_ONLY.fullmatch(fourth_line[0])
+                            third_text = third_line[0].strip()
+                            if (fourth_degree and not text[third_line.end():fourth_line.start()].strip()
+                                    and not _is_school_header(third_text) and not EDUCATION_RANGE.search(third_text)):
+                                _append_dom_record(f"{source}:{line_i.start()}", text_i, line_i, years, years_line,
+                                                   fourth_degree["degree"], fourth_line, third_text, third_line)
+                                handled.update((index, index + 1, index + 2, index + 3))
+                                continue
+                # 形态 3：右侧经历概览中“校名 + 年份”同行（单行含专业学历，或下一行跟专业学历）
+                if sec_i == "overview":
+                    years = EDUCATION_RANGE.search(text_i)
+                    if not years:
+                        continue
+                    head_school = text_i[:years.start()].strip(" \t|｜•·・")
+                    if not _is_school_header(head_school):
+                        continue
+                    tail = text_i[years.end():].strip()
+                    tail_fields = DOM_EDUCATION_VALUE.fullmatch(tail) if tail else None
+                    tail_degree = DOM_DEGREE_ONLY.fullmatch(tail) if tail else None
+                    if tail_fields:
+                        _append_dom_record(f"{source}:{line_i.start()}", head_school, line_i, years, line_i,
+                                           tail_fields["degree"], line_i, tail_fields["major"], line_i)
+                        handled.add(index)
+                        continue
+                    if tail_degree:
+                        _append_dom_record(f"{source}:{line_i.start()}", head_school, line_i, years, line_i,
+                                           tail_degree["degree"], line_i)
+                        handled.add(index)
+                        continue
+                    if not tail and index + 1 < len(lines):
+                        _, next_line = lines[index + 1]
+                        if not text[line_i.end():next_line.start()].strip():
+                            next_fields = DOM_EDUCATION_VALUE.fullmatch(next_line[0])
+                            next_degree = DOM_DEGREE_ONLY.fullmatch(next_line[0])
+                            if next_fields:
+                                _append_dom_record(f"{source}:{line_i.start()}", head_school, line_i, years, line_i,
+                                                   next_fields["degree"], next_line, next_fields["major"], next_line)
+                                handled.update((index, index + 1))
+                                continue
+                            if next_degree:
+                                _append_dom_record(f"{source}:{line_i.start()}", head_school, line_i, years, line_i,
+                                                   next_degree["degree"], next_line)
+                                handled.update((index, index + 1))
+                                continue
+                            if index + 2 < len(lines):
+                                _, third_line = lines[index + 2]
+                                third_degree = DOM_DEGREE_ONLY.fullmatch(third_line[0])
+                                next_text = next_line[0].strip()
+                                if (third_degree and not text[next_line.end():third_line.start()].strip()
+                                        and not _is_school_header(next_text) and not EDUCATION_RANGE.search(next_text)):
+                                    _append_dom_record(f"{source}:{line_i.start()}", head_school, line_i, years, line_i,
+                                                       third_degree["degree"], third_line, next_text, next_line)
+                                    handled.update((index, index + 1, index + 2))
+                                    continue
         for index, (section, line) in enumerate(lines):
             if index in handled:
                 continue

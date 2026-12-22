@@ -681,3 +681,131 @@ def test_recognize_resume_keeps_concise_short_reason_and_filters_templates():
     assert f1.short_reason is None and "short_reason" not in f1.to_dict()
     assert f2.short_reason is None and "short_reason" not in f2.to_dict()
     assert f3.short_reason is None and "short_reason" not in f3.to_dict()
+
+
+def test_second_education_entry_after_campus_activities_is_preserved_and_merged():
+    import sys
+
+    workbench_dir = str(Path(__file__).resolve().parents[1] / "recruitment-workbench")
+    if workbench_dir not in sys.path:
+        sys.path.insert(0, workbench_dir)
+    from reviews import latest_education_summary
+
+    # 还原 BOSS 常见错填：第一条教育经历校名栏误填成专业并附带大段“在校经历”，下方第二条才写真正学校
+    ocr = (
+        "教育经历\n"
+        "数据科学与大数据技术 | 数据科学与大数据技术 | 本科 2022 - 2026\n"
+        "专业排名：\n专业前5%\n"
+        "主修课程：\n数据结构、机器学习、Python、深度学习\n"
+        "在校经历：\n"
+        "西南林业大学标本馆-讲解员\n"
+        "昆明机器人大赛 2023.04 - 2024.06\n"
+        "毕设/论文：\n基于深度学习的单株遮阳网智能识别算法设计与开发\n"
+        "西南林业大学 | 数据科学与大数据技术 | 本科 2022 - 2026\n"
+        "省部共建\n"
+        "主修课程：\n数据结构、机器学习、数据库\n"
+    )
+    dom = (
+        "经历概览\n"
+        "昆明宇辰科技有限公司\n2025.12 - 2026.08\n产品经理\n8个月\n\n"
+        "数据科学与大数据技术\n2022 - 2026\n\n数据科学与大数据技术...\n本科\n\n"
+        "西南林业大学\n2022 - 2026\n\n数据科学与大数据技术...\n本科"
+    )
+    sources = {"dom": dom, "ocr": ocr}
+
+    # 1. 本地提取能够重入 education 并解析右侧概览，不把活动年份混入入学年份
+    resume = extract_resume_evidence(sources, candidate_id="swfu-1", capture_status="complete")
+    assert {fact.value for fact in resume.facts.get("school", [])} == {"西南林业大学"}
+    assert {fact.value for fact in resume.facts.get("education_start_year", [])} == {"2022"}
+    assert {fact.value for fact in resume.facts.get("graduation_year", [])} == {2026}
+    assert evaluate_condition(FULL_TIME_RULE, resume).status == "PASS"
+
+    # 2. 双一流核验必须基于真实学校判 FAIL，而不是被无校名第一条拖成 UNKNOWN
+    school_rule = Criterion("school", "verify", "双一流院校", "双一流院校")
+    school_finding = evaluate_condition(school_rule, resume)
+    assert school_finding.status == "FAIL"
+    assert "西南林业大学" in school_finding.reason
+
+    # 3. 组合条件（全日制本科 + 计算机相关专业或双一流院校）应正常 PASS
+    task = parse_recruitment_task("岗位：AI产品助理，全日制本科，计算机相关专业或双一流院校")
+    preview = rank_recruitment_preview(task, [{"candidate_id": "swfu-1", "sources": sources}])
+    assert preview["summary"]["qualified"] == 1
+
+    # 4. AI 同时返回无校名第一条和下方真实学校第二条时，后校验不误杀第二条，且双一流核验与证据融合均保留真实学校
+    ai_payload = {
+        "education": [
+            {
+                "source": "ocr",
+                "quote": "数据科学与大数据技术 | 数据科学与大数据技术 | 本科 2022 - 2026",
+                "fields": {
+                    "major": "数据科学与大数据技术",
+                    "education_level": "本科",
+                    "education_start_year": "2022",
+                    "graduation_year": "2026",
+                },
+            },
+            {
+                "source": "ocr",
+                "quote": "西南林业大学 | 数据科学与大数据技术 | 本科 2022 - 2026",
+                "fields": {
+                    "school": "西南林业大学",
+                    "major": "数据科学与大数据技术",
+                    "education_level": "本科",
+                    "education_start_year": "2022",
+                    "graduation_year": "2026",
+                },
+            },
+        ],
+        "work": [],
+        "decisions": [],
+    }
+    recognized, findings, status = with_recognized_resume(
+        resume, "swfu-1", lambda _: json.dumps(ai_payload, ensure_ascii=False), [FULL_TIME_RULE, school_rule]
+    )
+    assert status == "completed"
+    assert {fact.value for fact in recognized.facts.get("school", [])} == {"西南林业大学"}
+    assert evaluate_condition(school_rule, recognized, model_findings=findings).status == "FAIL"
+
+    candidate = {
+        "candidate_id": "swfu-1",
+        "sources": sources,
+        "structured_evidence": recognized,
+        "capture_status": "complete",
+        "capture_warnings": [],
+        "resume_model_status": status,
+    }
+    report = evidence_report(candidate, "batch-swfu", date(2026, 12, 22))
+    assert len(report["education_records"]) == 1
+    assert report["education_records"][0]["school"] == "西南林业大学"
+    assert latest_education_summary(report)["school"] == ["西南林业大学"]
+
+    # 5. 工作台列表摘要遇到同年份无校名与有校名两条记录时，优先展示真实院校
+    raw_summary = latest_education_summary({
+        "facts": [
+            {"record_id": "ocr:1", "field": "education_level", "raw_value": "本科", "evidence_ids": ["e1"]},
+            {"record_id": "ocr:1", "field": "graduation_year", "raw_value": "2026", "evidence_ids": ["e1"]},
+            {"record_id": "ocr:1", "field": "education_start_year", "raw_value": "2022", "evidence_ids": ["e1"]},
+            {"record_id": "ocr:2", "field": "school", "raw_value": "西南林业大学", "evidence_ids": ["e2"]},
+            {"record_id": "ocr:2", "field": "education_level", "raw_value": "本科", "evidence_ids": ["e2"]},
+            {"record_id": "ocr:2", "field": "graduation_year", "raw_value": "2026", "evidence_ids": ["e2"]},
+            {"record_id": "ocr:2", "field": "education_start_year", "raw_value": "2022", "evidence_ids": ["e2"]},
+        ],
+        "evidence": {
+            "e1": {"source_type": "OCR"},
+            "e2": {"source_type": "OCR"},
+        },
+    })
+    assert raw_summary["school"] == ["西南林业大学"]
+
+
+def test_overview_dom_truncated_major_avoids_false_conflict_with_ocr():
+    # 右侧经历概览专业名被省略号截断且非完整标准名时，不与左侧完整专业名制造冲突，同时保留学校与起止年份
+    sources = {
+        "dom": "经历概览\n西南林业大学 2022 - 2026\n机械设计制造及其自动...\n本科",
+        "ocr": "教育经历\n西南林业大学 | 机械设计制造及其自动化 | 本科 2022 - 2026",
+    }
+    resume = extract_resume_evidence(sources, candidate_id="trunc-1", capture_status="complete")
+    assert {fact.value for fact in resume.facts.get("school", [])} == {"西南林业大学"}
+    majors = resume.facts.get("major", [])
+    assert majors and all(not fact.evidence.conflict for fact in majors)
+    assert {fact.value for fact in majors} == {"机械设计制造及其自动化"}

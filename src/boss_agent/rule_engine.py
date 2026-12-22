@@ -184,7 +184,12 @@ def _local_school_observations(sources, observations):
             line = previous[start:]
         header = re.split(r"\s*(?:19|20)\d{2}", line, maxsplit=1)[0].strip()
         header = re.sub(r"^(?:学校|院校|毕业院校)\s*[:：]\s*", "", header)
-        name = header if describe_school(header)["name"] else item.record_school
+        first_token = re.split(r"\s*[|｜•·・]\s*", header, maxsplit=1)[0].strip()
+        name = (
+            header if describe_school(header)["name"]
+            else first_token if describe_school(first_token)["name"]
+            else item.record_school
+        )
         if name and school_in_text(name, text, start, start + len(line)):
             start += line.index(name)
             yield ResumeObservation("school", name, source, name, start, start + len(name), item.quality,
@@ -471,7 +476,42 @@ def _group_education_record_ids(resume: ResumeEvidence) -> list[set[str]]:
             key = school if school and all(list(group.values()).count(school) <= 1
                                            for group in records_by_source.values()) else record_id
             record_groups.setdefault(key, set()).add(record_id)
-    return [record_groups[key] for key in sorted(record_groups)]
+    groups = [record_groups[key] for key in sorted(record_groups)]
+
+    # 同起止年、同学历且专业不冲突的无校名残缺组，并入唯一匹配的带校名完整组，避免无校名条目干扰双一流或学历判定
+    def _group_values(group: set[str], field: str) -> set:
+        return {
+            fact.value for fact in resume.facts.get(field, [])
+            if fact.evidence.record_id in group and fact.value is not None
+        }
+
+    merged_indices: set[int] = set()
+    for idx, group in enumerate(groups):
+        if _group_values(group, "school"):
+            continue
+        levels = _group_values(group, "education_level")
+        ends = _group_values(group, "graduation_year")
+        starts = _group_values(group, "education_start_year")
+        majors = _group_values(group, "major")
+        if len(levels) != 1 or len(ends) != 1:
+            continue
+        targets = []
+        for other_idx, other in enumerate(groups):
+            if other_idx == idx or not _group_values(other, "school"):
+                continue
+            if _group_values(other, "education_level") != levels or _group_values(other, "graduation_year") != ends:
+                continue
+            other_starts = _group_values(other, "education_start_year")
+            if starts and other_starts and starts != other_starts:
+                continue
+            other_majors = _group_values(other, "major")
+            if majors and other_majors and majors.isdisjoint(other_majors):
+                continue
+            targets.append(other_idx)
+        if len(targets) == 1:
+            groups[targets[0]].update(group)
+            merged_indices.add(idx)
+    return [group for idx, group in enumerate(groups) if idx not in merged_indices]
 
 
 def education_modes_by_record(resume: ResumeEvidence, rule: Criterion) -> dict[str, Finding]:
@@ -704,7 +744,8 @@ def scope_education_evidence(resume: ResumeEvidence, conditions: list[Condition]
     def priority(projected):
         statuses = [evaluate_condition(condition, projected, model_findings=model_findings).status for condition in relevant]
         overall = combine_status("AND", statuses)
-        return {"FAIL": 0, "UNKNOWN": 1, "PASS": 2}[overall], statuses.count("PASS")
+        has_school = 1 if projected.facts.get("school") else 0
+        return {"FAIL": 0, "UNKNOWN": 1, "PASS": 2}[overall], statuses.count("PASS"), has_school
 
     return max(projections, key=priority)
 

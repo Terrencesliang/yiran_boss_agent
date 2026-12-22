@@ -167,8 +167,21 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
             continue
         source, quote, start = anchor
         # 过滤落在社团/项目/工作等非教育章节的条目，并截断跨入非教育章节的尾部文本
-        if section_at_offset(sources[source], start) in NON_EDUCATION_SECTIONS:
-            continue
+        section = section_at_offset(sources[source], start)
+        if section in NON_EDUCATION_SECTIONS:
+            # 即使 OCR 漏掉“教育经历”标题，位于在校/社团子区后的正规“校名+学历”教育头仍允许放行
+            school_raw = item["fields"].get("school")
+            level_raw = item["fields"].get("education_level")
+            is_valid_edu_header = (
+                section in {"activities", "awards"}
+                and isinstance(school_raw, str) and school_raw in quote
+                and isinstance(level_raw, str) and level_raw in quote
+                and validate_value("education_level", level_raw) is not None
+                and (validate_value("school", school_raw) is not None or describe_school(school_raw)["name"] is not None)
+                and school_in_text(school_raw, sources[source], start, start + len(quote))
+            )
+            if not is_valid_edu_header:
+                continue
         quote = trim_before_non_education_heading(quote)
         if not quote or SCHOOL_ACTIVITY.search(quote.strip()):
             continue
