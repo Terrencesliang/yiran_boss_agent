@@ -354,7 +354,7 @@ function newGreetingResults(rows, reasons, dryRun) {
       escape(item.requirement)+'</strong><span class="greeting-state" data-tone="'+
       (item.status==="PASS"?"pass":item.status==="FAIL"?"fail":"notice")+'">'+escape(statusText[item.status]||statusText.UNKNOWN)+
       '</span></div><small>'+(item.kind==="core"?"核心要求":"加分项")+'</small>'+
-      (item.reason?'<p>'+escape(item.reason)+'</p>':'')+
+      (item.reason?'<p>'+escape(item.reason).replace(/\n/g,"<br>")+'</p>':'')+
       (item.evidence||[]).map(quote=>'<blockquote>'+escape(quote)+'</blockquote>').join("")+'</article>').join("");
     const scoreBar=!pending && Number.isFinite(percent)?
       '<meter min="0" max="100" value="'+Math.max(0,Math.min(100,percent))+'" aria-label="匹配度"></meter>':"";

@@ -91,6 +91,36 @@ LABELS = {
     **FIELDS, "毕业届别": "graduation_year", "学历": "education_level", "学习形式": "education_mode",
     "应届资格": "graduate_status", "实操工具": "hands_on_tools", "工作经验": "experience_months",
 }
+_FIELD_LABELS = {
+    "education_level": "学历",
+    "education_mode": "是否全日制",
+    "major": "专业",
+    "major_group": "专业类别",
+    "school": "院校",
+    "graduation_year": "毕业年份",
+    "education_start_year": "入学年份",
+    "graduate_status": "应届身份",
+    "industry_experience": "行业经验",
+    "product_category": "类目经验",
+    "tools": "工具",
+    "hands_on_tools": "实操工具",
+    "skills": "技能",
+    "certificates": "证书",
+    "project_outcomes": "项目成果",
+    "project_experience": "项目经历",
+    "custom_ability": "岗位能力",
+    "experience_months": "工作经验",
+    "city": "城市",
+    "age": "年龄",
+}
+
+
+def _field_label(field: str) -> str:
+    if field in _FIELD_LABELS:
+        return _FIELD_LABELS[field]
+    if field.startswith("experience_months:"):
+        return f"{field.split(':', 1)[1]}经验"
+    return "该项信息"
 
 
 def _normalize(field: str, value: str) -> str | int | None:
@@ -385,15 +415,15 @@ def _evaluate_single_education_mode(
     full_evidence = list(dict.fromkeys(full_evidence))
     if (part_evidence and full_evidence) or any(item.evidence.conflict for item in explicit):
         combined = list(dict.fromkeys([*part_evidence, *full_evidence]))
-        return Finding(rule.field, rule.value, "UNKNOWN", "来源之间存在冲突，需要核实", combined)
+        return Finding(rule.field, rule.value, "UNKNOWN", "全日制信息存在冲突", combined)
     if part_evidence:
         matched = _matches(rule, "part_time")
         return Finding(rule.field, rule.value, "PASS" if matched else "FAIL",
-                       "简历显式标注为非全日制" if not matched else "明确观测值满足条件", part_evidence)
+                       "简历标注为非全日制", part_evidence)
     if full_evidence:
         matched = _matches(rule, "full_time")
         return Finding(rule.field, rule.value, "PASS" if matched else "FAIL",
-                       "明确观测值满足条件" if matched else "明确观测值不满足条件", full_evidence)
+                       "已标注全日制" if matched else "简历标注为全日制", full_evidence)
 
     # 2. 无显式标注时，按同一教育记录的学历与就读起止年限默认判定（大专满3年、本科满4年默认全日制）
     levels = facts_by_field.get("education_level", [])
@@ -410,13 +440,17 @@ def _evaluate_single_education_mode(
             if level == "associate" and span >= 3:
                 matched = _matches(rule, "full_time")
                 return Finding(rule.field, rule.value, "PASS" if matched else "FAIL",
-                               f"大专学历且就读起止满{span}年，默认判定为全日制", evidence, method="study_duration")
+                               f"大专满{span}年，默认判定为全日制", evidence, method="study_duration")
             if level == "bachelor" and span >= 4:
                 matched = _matches(rule, "full_time")
                 return Finding(rule.field, rule.value, "PASS" if matched else "FAIL",
-                               f"本科学历且就读起止满{span}年，默认判定为全日制", evidence, method="study_duration")
+                               f"本科满{span}年，默认判定为全日制", evidence, method="study_duration")
+            if level == "bachelor" and 0 <= span < 4:
+                return Finding(rule.field, rule.value, "UNKNOWN", f"本科未满4年（{span}年），待核实是否全日制", [])
+            if level == "associate" and 0 <= span < 3:
+                return Finding(rule.field, rule.value, "UNKNOWN", f"大专未满3年（{span}年），待核实是否全日制", [])
 
-    return Finding(rule.field, rule.value, "UNKNOWN", "缺少可核实的明确观测值", [])
+    return Finding(rule.field, rule.value, "UNKNOWN", "未注明是否全日制", [])
 
 
 def _group_education_record_ids(resume: ResumeEvidence) -> list[set[str]]:
@@ -620,28 +654,29 @@ def _deterministic(rule: Criterion, resume: ResumeEvidence, judge: SemanticJudge
     if duration is not None:
         return duration
     field = rule.field
+    label = _field_label(field)
     facts = resume.facts.get(field, [])
     evidence = list(dict.fromkeys(item.evidence for item in facts))
     if any(item.conflict for item in evidence):
-        return Finding(field, rule.value, "UNKNOWN", "来源之间存在冲突，需要核实", evidence)
+        return Finding(field, rule.value, "UNKNOWN", f"{label}信息存在冲突", evidence)
     results = {_matches(rule, item.value) for item in facts if item.value is not None}
     explicit_absence = any(item.value is None for item in facts)
     if field in MULTI_VALUE_FIELDS:
         if explicit_absence and any(item.value is not None for item in facts):
-            return Finding(rule.field, rule.value, "UNKNOWN", "简历同时声明有和无该类经历或资质", evidence)
+            return Finding(rule.field, rule.value, "UNKNOWN", f"{label}描述前后冲突", evidence)
         if explicit_absence:
-            return Finding(rule.field, rule.value, "FAIL", "简历明确声明无该项信息", evidence)
+            return Finding(rule.field, rule.value, "FAIL", f"简历说明无此{label}", evidence)
         if True in results:
-            return Finding(rule.field, rule.value, "PASS", "简历明确列出匹配项", evidence)
-        return Finding(rule.field, rule.value, "UNKNOWN", "已列信息不足以证明具备或缺失该项", evidence)
+            return Finding(rule.field, rule.value, "PASS", f"已列出匹配{label}", evidence)
+        return Finding(rule.field, rule.value, "UNKNOWN", f"现有{label}不足以确认", evidence)
     observed = {item.value for item in facts}
     if len(observed) > 1:
-        return Finding(rule.field, rule.value, "UNKNOWN", "存在不同观测值，需要核实", evidence)
+        return Finding(rule.field, rule.value, "UNKNOWN", f"存在多个不同{label}", evidence)
     if results == {True}:
-        return Finding(rule.field, rule.value, "PASS", "明确观测值满足条件", evidence)
+        return Finding(rule.field, rule.value, "PASS", f"{label}符合", evidence)
     if results == {False}:
-        return Finding(rule.field, rule.value, "FAIL", "明确观测值不满足条件", evidence)
-    return Finding(rule.field, rule.value, "UNKNOWN", "缺少可核实的明确观测值", evidence)
+        return Finding(rule.field, rule.value, "FAIL", f"{label}不符", evidence)
+    return Finding(rule.field, rule.value, "UNKNOWN", f"未写明{label}", evidence)
 
 
 def scope_education_evidence(resume: ResumeEvidence, conditions: list[Condition], *, model_findings=None) -> ResumeEvidence:
@@ -826,7 +861,7 @@ def _read_model_finding(raw: str, provided: dict[str, tuple[str, int, str]]) -> 
 
 def _semantic(rule: Criterion, resume: ResumeEvidence, judge: SemanticJudge | None) -> Finding:
     if judge is None or not any(resume.sources.values()):
-        return Finding(rule.field, rule.value, "UNKNOWN", "缺少语义判断或简历证据")
+        return Finding(rule.field, rule.value, "UNKNOWN", "简历缺少相关依据")
     provided_batches = []
     for source, text in resume.sources.items():
         if not text.strip():
@@ -839,14 +874,14 @@ def _semantic(rule: Criterion, resume: ResumeEvidence, judge: SemanticJudge | No
                      for index, block in enumerate(blocks)]
             provided_batches.extend(dict(items[index:index + 2]) for index in range(0, len(items), 2))
     if len(provided_batches) > 12:
-        return Finding(rule.field, rule.value, "UNKNOWN", "语义评估超过分块预算，需人工复核", method="llm")
+        return Finding(rule.field, rule.value, "UNKNOWN", "简历较长，未能完整评估", method="llm")
     try:
         observations = [
             _read_model_finding(judge(rule, {key: value[2] for key, value in batch.items()}), batch)
             for batch in provided_batches
         ]
     except Exception:
-        return Finding(rule.field, rule.value, "UNKNOWN", "模型失败、格式错误或引文无法核实", method="llm")
+        return Finding(rule.field, rule.value, "UNKNOWN", "未能提取可核实依据", method="llm")
     evidence = list(dict.fromkeys(
         replace(item, anonymous_candidate_id=resume.anonymous_candidate_id, field=rule.field,
                 capture_status=resume.capture_status)
@@ -854,11 +889,11 @@ def _semantic(rule: Criterion, resume: ResumeEvidence, judge: SemanticJudge | No
     ))
     decisions = {status for status, _ in observations} - {"UNKNOWN"}
     if len(decisions) > 1:
-        return Finding(rule.field, rule.value, "UNKNOWN", "不同分块证据互相冲突", evidence, method="llm")
+        return Finding(rule.field, rule.value, "UNKNOWN", "不同段落描述存在冲突", evidence, method="llm")
     status = next(iter(decisions), "UNKNOWN")
     if status == "FAIL" and "UNKNOWN" in {decision for decision, _ in observations}:
         status = "UNKNOWN"
-    reason = "语义判断引用已核对的简历原文" if status != "UNKNOWN" else "现有证据不足以判定"
+    reason = "简历有对应依据" if status != "UNKNOWN" else "现有信息不足以判定"
     return Finding(rule.field, rule.value, status, reason, evidence, method="llm")
 
 
@@ -897,16 +932,60 @@ def _evaluate_school(rule: Criterion, resume: ResumeEvidence) -> Finding:
             continue
         school = describe_school(ref.value)
         if school["included"] is None:
-            status, reason = "UNKNOWN", f"未能在院校目录确认「{ref.value}」，需核实完整校名"
+            status, reason = "UNKNOWN", f"未查到院校「{ref.value}」"
         else:
             status = "PASS" if school["included"] else "FAIL"
-            label = "列入" if school["included"] else "未列入"
-            reason = f"{school['name']}{label}教育部{SCHOOL_VERSION}双一流建设高校名单"
+            reason = f"「{school['name']}」属双一流" if school["included"] else f"「{school['name']}」非双一流"
         checks.append(Finding(rule.field, rule.value, status, reason,
                               [replace(ref, taxonomy_version=SCHOOL_VERSION)], method="school_catalog"))
     if not checks:
-        return Finding(rule.field, rule.value, "UNKNOWN", "缺少可核实的同段校名原文", method="school_catalog")
+        return Finding(rule.field, rule.value, "UNKNOWN", "未写明学校名称", method="school_catalog")
     return max(checks, key=lambda item: {"PASS": 2, "UNKNOWN": 1, "FAIL": 0}[item.status])
+
+
+def _split_reason_lines(text: str) -> list[str]:
+    lines = []
+    for raw in str(text or "").splitlines():
+        cleaned = re.sub(r"^\d+\.\s*", "", raw.strip())
+        if cleaned:
+            lines.append(cleaned)
+    return lines
+
+
+def _leaf_summary_reason(child: Finding) -> list[str]:
+    if child.field == "education_level":
+        return [{"PASS": "学历符合", "FAIL": "学历不符", "UNKNOWN": "学历待核实"}.get(child.status, child.reason)]
+    if child.field == "major_group" and child.method != "llm":
+        groups = "、".join(dict.fromkeys(str(ref.value) for ref in child.evidence if ref.value))
+        return [f"专业归属{groups}" if groups else "专业类别待核实"]
+    return _split_reason_lines(child.reason)
+
+
+# 组合条件未通过/待核实时只提取卡住项并分点列出，通过时仅简述命中的分支
+def _summarize_group_reason(operator: str, status: Status, children: list[Finding]) -> str:
+    if operator == "NOT":
+        selected = children
+    elif status == "PASS":
+        selected = [child for child in children if child.status == "PASS"] if operator == "OR" else children
+    elif operator == "AND":
+        blockers = [child for child in children if child.status != "PASS"]
+        order = {"FAIL": 0, "UNKNOWN": 1, "PARTIAL": 2}
+        selected = sorted(blockers, key=lambda item: order.get(item.status, 3))
+    else:
+        selected = [child for child in children if child.status != "PASS"]
+
+    points: list[str] = []
+    for child in selected:
+        for line in _leaf_summary_reason(child):
+            if line not in points:
+                points.append(line)
+    if not points:
+        return {"PASS": "符合要求", "FAIL": "不符合要求", "PARTIAL": "部分符合"}.get(status, "待人工核实")
+    if len(points) == 1:
+        return points[0]
+    if status == "PASS":
+        return "；".join(points)
+    return "\n".join(f"{index}. {point}" for index, point in enumerate(points, 1))
 
 
 def evaluate_condition(
@@ -941,19 +1020,9 @@ def evaluate_condition(
                     for child in condition.conditions]
         status = combine_status(condition.operator, [child.status for child in children]) if children else "UNKNOWN"
         evidence = list(dict.fromkeys(item for child in children for item in child.evidence))
-        if any(child.method == "school_catalog" for child in children):
-            parts = []
-            for child in children:
-                if child.field == "education_level":
-                    parts.append({"PASS": "学历符合", "FAIL": "学历不符", "UNKNOWN": "学历待核实"}[child.status])
-                elif child.field == "major_group" and child.method != "llm":
-                    groups = "、".join(dict.fromkeys(str(ref.value) for ref in child.evidence if ref.value))
-                    parts.append(f"专业归属{groups}" if groups else "专业类别待核实")
-                else:
-                    parts.append(child.reason)
-            reason = "。".join(parts)
-            return Finding(condition.operator, None, status, reason, evidence, children, method="school_catalog")
-        return Finding(condition.operator, None, status, "按子条件的三值结果求值", evidence, children)
+        reason = _summarize_group_reason(condition.operator, status, children)
+        method = "school_catalog" if any(child.method == "school_catalog" for child in children) else "rule"
+        return Finding(condition.operator, None, status, reason, evidence, children, method=method)
     if is_sensitive(condition):
         return Finding(condition.field, None, "UNKNOWN", "不适当条件已排除")
     # 兼容已经保存为整句语义核验的历史任务。
@@ -961,7 +1030,7 @@ def evaluate_condition(
         if group := education_requirement(condition.value, condition.source):
             return evaluate_condition(group, resume, judge, model_findings=model_findings)
         if "双一流" in str(condition.value):
-            return Finding(condition.field, condition.value, "UNKNOWN", "院校要求未能结构化，需人工核实")
+            return Finding(condition.field, condition.value, "UNKNOWN", "院校要求待人工核实")
     if condition.field == "school" and condition.operator == "verify" and condition.value == DOUBLE_FIRST_CLASS:
         return _evaluate_school(condition, resume)
     if condition.field == "product_category":
@@ -972,7 +1041,7 @@ def evaluate_condition(
 
         # 某字段只存在于其他学段时，不得复用模型针对整份简历给出的通过结论。
         if condition.field in EDUCATION_FIELDS - {"education_mode"} and resume.facts.get(condition.field) == []:
-            return Finding(condition.field, condition.value, "UNKNOWN", "当前教育经历缺少该字段的原文依据")
+            return Finding(condition.field, condition.value, "UNKNOWN", f"当前教育经历未写明{_field_label(condition.field)}")
         if condition.field == "major_group" and condition.operator in {"equals", "one_of", "has_any"}:
             catalog_facts = [
                 fact for fact in resume.facts.get("major_group", [])
@@ -1013,9 +1082,9 @@ def evaluate_condition(
                 and fact.evidence.start <= ref.start < ref.end <= fact.evidence.end
                 for fact in schools for ref in finding.evidence
             ):
-                return Finding(condition.field, condition.value, "UNKNOWN", "缺少同一段教育经历的院校依据")
+                return Finding(condition.field, condition.value, "UNKNOWN", "当前教育经历未写明院校")
         return model_findings.get(requirement_key(condition)) or Finding(
-            condition.field, condition.value, "UNKNOWN", "未取得可核验的 AI 判定", method="llm")
+            condition.field, condition.value, "UNKNOWN", "未取得有效判定结果", method="llm")
     return _semantic(condition, resume, judge) if condition.operator == "verify" else _deterministic(condition, resume)
 
 

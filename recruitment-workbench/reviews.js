@@ -305,7 +305,7 @@ function reviewCriteria(items,evidence) {
     const links=refLinks(item.evidence_ids,evidence);
     const details='<p>预期 '+escape(reviewDisplay(item.expected))+'</p>'+
       (item.requirement?'<blockquote>'+escape(item.requirement)+'</blockquote>':'')+
-      '<p>'+escape(item.reason || "")+'</p>'+
+      '<p>'+escape(item.reason || "").replace(/\n/g,"<br>")+'</p>'+
       ((item.observed!=null || item.reason_codes?.length)?'<details><summary>高级判定详情</summary><small>'+
       escape([...(item.reason_codes || []),item.rule_version].filter(Boolean).join(" · "))+'</small>'+
       (item.observed!=null?'<pre class="response">'+escape(JSON.stringify(item.observed,null,2))+'</pre>':'')+'</details>':'')+
@@ -759,9 +759,11 @@ function reasonLines(row) {
     const generic=!detail || (item.field!=="product_category" && /三值|求值|子条件/.test(detail));
     if(generic)detail=status==="PASS"?"简历原文可支持该条件":status==="PARTIAL"?"简历仅支持部分要求":"简历中未找到可核对的相关描述";
     const cleaned=detail.replace(/[，,。.;；]+$/,"");
-    const hasEnding=status==="PASS"?/(满足要求|符合要求|符合条件)$/.test(cleaned):
-      status==="FAIL"?/(不符合|未满足|不通过)$/.test(cleaned):/(待人工确认|待确认|待核实)$/.test(cleaned);
-    const tail=item.method==="school_catalog" || status==="PARTIAL" || hasEnding?"。":status==="PASS"?"，满足要求。":status==="FAIL"?"，不符合。":"，待人工确认。";
+    const multiline=cleaned.includes("\n");
+    const hasEnding=multiline || (status==="PASS"?/(满足要求|符合要求|符合条件)$/.test(cleaned):
+      status==="FAIL"?/(不符合|未满足|不通过)$/.test(cleaned):/(待人工确认|待确认|待核实|核实是否全日制)$/.test(cleaned));
+    const tail=multiline?"":item.method==="school_catalog" || status==="PARTIAL" || hasEnding?"。":status==="PASS"?"，满足要求。":status==="FAIL"?"，不符合。":"，待人工确认。";
+    const detailHtml=multiline?'<br>'+escape(cleaned).replace(/\n/g,"<br>"):escape(cleaned+tail);
     const categoryChecks=reviewFlatten(item.children || []).filter(child=>child.field==="product_category").map(child=>
       '<p class="reason-text">'+pill(child.status)+' '+escape(candidateRequirement(child))+'：'+escape(child.reason || "未记录核验原因")+'</p>').join("");
     const quoteHtml=(status==="PASS" || status==="PARTIAL" || item.method==="school_catalog") && quoteEntry?
@@ -774,7 +776,7 @@ function reasonLines(row) {
         (bonus?'<span class="reason-kind">加分</span>':'')+
         (status==="PARTIAL"?pill(status):"")+
         '<strong class="reason-label">'+escape(label)+'：</strong>'+
-        '<span class="reason-detail">'+escape(cleaned+tail)+'</span></p>'+categoryChecks+(durationDetails(item,row.evidence) || quoteHtml)+
+        '<span class="reason-detail">'+detailHtml+'</span></p>'+categoryChecks+(durationDetails(item,row.evidence) || quoteHtml)+
       '</div></li>';
   }).join("");
   const summaryChips=[

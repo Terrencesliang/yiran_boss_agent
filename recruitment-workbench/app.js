@@ -725,7 +725,7 @@ function details(id) {
   if(!row) return;
   $("#detail-title").textContent=row.id+" · "+(statusText[row.eligibility] || row.eligibility || "未分类");
   const show = (item,parent="")=>'<div class="evidence"><h3>'+escape((parent?parent+" / ":"")+(fields[item.field]||item.field))+
-    pill(item.status)+'</h3><p>'+escape(item.reason || "")+'</p>'+
+    pill(item.status)+'</h3><p>'+escape(item.reason || "").replace(/\n/g,"<br>")+'</p>'+
     (item.evidence || []).slice(0,4).map(x=>'<blockquote>'+escape((x.source || "").toUpperCase()+" "+x.quote)+'</blockquote>').join("")+'</div>';
   $("#detail-body").innerHTML=(row.hard_filters || []).map(x=>show(x)+(x.children || []).map(y=>show(y,fields[x.field])).join("")).join("")+
     (row.ai_project_or_tool_mentions || []).map(x=>'<div class="evidence"><h3>AI 项目或工具片段</h3><blockquote>'+escape(x.quote)+'</blockquote></div>').join("")+

@@ -13,7 +13,7 @@ from boss_agent.recommendation import _scoring_dimensions, rank_recruitment_prev
 from boss_agent.resume_model import requirement_key, with_recognized_resume
 from boss_agent.rule_engine import evaluate_condition, extract_resume_evidence
 from boss_agent.shadow_rule_engine import evaluate_shadow
-from boss_agent.task_parser import parse_recruitment_task
+from boss_agent.task_parser import education_requirement, parse_recruitment_task
 from boss_agent.semantic_task_parser import parse_task_with_metadata
 from boss_agent.task_schema import ConditionGroup, Criterion, iter_criteria
 from boss_agent.task_snapshot import anchors_complete
@@ -509,3 +509,27 @@ def test_model_evidence_cross_source_partial_and_ellipsis_recovery():
     resume2, findings2, _ = with_recognized_resume(extract_resume_evidence(sources), "ctm",
                                                    lambda _: json.dumps(fabricated), [rule])
     assert evaluate_condition(rule, resume2, model_findings=findings2).status == "UNKNOWN"
+
+
+def test_human_readable_concise_and_numbered_group_reasons():
+    # 1. 专业已通过但本科未满4年：只展示卡住项，不混入已通过的学历/专业或无关的双一流分支
+    rule = education_requirement("全日制本科及计算机相关专业或双一流院校无专业限制", "核心学历要求")
+    short_cs = extract_resume_evidence({"dom": "教育经历\n中山大学新华学院\n2023 - 2025\n数字媒体技术 | 本科"})
+    finding = evaluate_condition(rule, short_cs)
+    assert finding.status == "UNKNOWN"
+    assert finding.reason == "本科未满4年（2年），待核实是否全日制"
+
+    # 2. 多项卡住（本科未满4年 + 专业不符 + 院校未查到）：按编号分点列出
+    short_non_cs = extract_resume_evidence({"dom": "教育经历\n中山大学新华学院\n2023 - 2025\n英语 | 本科"})
+    multi = evaluate_condition(rule, short_non_cs)
+    assert multi.status == "UNKNOWN"
+    assert multi.reason == (
+        "1. 本科未满4年（2年），待核实是否全日制\n"
+        "2. 专业归属外国语言文学类\n"
+        "3. 未查到院校「中山大学新华学院」"
+    )
+
+    # 3. 缺省单字段提示带具体中文名，不再出现“观测值”术语
+    missing_level = evaluate_condition(Criterion("education_level", "gte", "bachelor", "本科及以上"),
+                                       extract_resume_evidence({"dom": "工作经历\n运营专员"}))
+    assert missing_level.status == "UNKNOWN" and missing_level.reason == "未写明学历"
