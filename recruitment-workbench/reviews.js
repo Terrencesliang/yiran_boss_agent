@@ -571,7 +571,6 @@ function candidateRequirement(item,rule) {
 }
 function candidateChecks(items,rules=[]) {
   const conditions=items.map((item,index)=>({item,rule:rules[index]}));
-  conditions.sort((a,b)=>(a.item.status==="PASS")-(b.item.status==="PASS"));
   return conditions.length?'<ul class="candidate-checks">'+conditions.map(({item,rule})=>
     '<li><span>'+escape(candidateRequirement(item,rule))+'</span>'+pill(item.status)+'</li>').join("")+'</ul>':"";
 }
