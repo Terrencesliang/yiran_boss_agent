@@ -21,10 +21,18 @@ function saveKnowledgeReplyDraft(fields) {
   workspace.knowledgeReplyDraft=fields;
   try {sessionStorage.setItem(knowledgeReplyDraftKey,JSON.stringify(fields));} catch {}
 }
-// 岗位核心要求与加分项同步的竞态序号、加载态与防抖回写队列
+// 岗位核心要求与加分项同步的竞态序号、加载态、保存提示态与防抖回写队列
 const jobReqSyncSeq={tasks:0,chat:0};
 const jobReqSyncing={tasks:"",chat:""};
+const jobReqSavedVisible={tasks:false,chat:false};
 const pendingJobReqSaves=new Map();
+// 局部切换筛选条件标题旁的「已保存」浮现状态，避免重绘表单导致失焦
+function setJobReqSavedVisible(target, visible) {
+  if(!(target in jobReqSavedVisible))return;
+  jobReqSavedVisible[target]=Boolean(visible);
+  const el=document.querySelector('[data-req-saved="'+target+'"]');
+  if(el)el.classList.toggle("is-visible",jobReqSavedVisible[target]);
+}
 // 根据招聘任务页的 job_id 反查统一 BOSS 岗位展示名
 function resolveTaskJobName(jobId) {
   if(!jobId)return "";
@@ -122,6 +130,7 @@ function applyJobRequirementsToGreeting(jobName, entry, note, isError=false) {
 }
 // 选岗或手动重拉时同步该岗位核心要求与加分项（优先命中缓存，否则抓取 BOSS JD 并 AI 拆解）
 async function syncJobRequirements({target, jobId="", jobName="", force=false}) {
+  setJobReqSavedVisible(target,false);
   const name=jobName || resolveTaskJobName(jobId);
   if(!name)return;
   const seq=++jobReqSyncSeq[target];
@@ -187,6 +196,7 @@ async function syncJobRequirements({target, jobId="", jobName="", force=false}) 
 }
 // 将任一页面的核心要求/加分项改动即时同步到本地缓存并防抖落盘到后端
 function scheduleSaveJobRequirements({originTarget, jobId="", jobName="", criteria="", preferences="", coreRows=null, bonusRows=null, source="manual", immediate=false}) {
+  setJobReqSavedVisible(originTarget,false);
   const name=jobName || resolveTaskJobName(jobId);
   if(!name || workspace.demo===true)return;
   const snapshot=buildRequirementSnapshot({coreRows,bonusRows,criteria,preferences,source});
@@ -202,6 +212,7 @@ function scheduleSaveJobRequirements({originTarget, jobId="", jobName="", criter
       if(pendingJobReqSaves.get(name)===current){
         pendingJobReqSaves.delete(name);
         workspace.job_requirements={...(workspace.job_requirements||{}),[name]:saved};
+        setJobReqSavedVisible(originTarget,true);
       }
     }catch{
       if(pendingJobReqSaves.get(name)===current)pendingJobReqSaves.delete(name);
@@ -701,7 +712,10 @@ function newGreetingPanel() {
       '</section>'+
       '<section class="task-card task-criteria-card">'+
         '<div class="task-card-head">'+
-          '<h2>填写筛选条件与加分项</h2>'+
+          '<div class="task-card-title-group">'+
+            '<h2>填写筛选条件与加分项</h2>'+
+            '<span class="req-saved-hint'+(jobReqSavedVisible.chat?' is-visible':'')+'" data-req-saved="chat" role="status" aria-live="polite">已保存</span>'+
+          '</div>'+
           '<div class="controls">'+
             '<button type="button" class="button is-small is-soft" data-use-greeting-requirements="1"'+(!selectedJob || state.jdImporting || jobReqSyncing.chat?' disabled':'')+'>'+(jobReqSyncing.chat?'AI正在解析中...':'重新同步 BOSS JD')+'</button>'+
             '<button type="button" class="button is-small task-example-btn" data-use-greeting-example="1"'+(state.jdImporting || jobReqSyncing.chat?' disabled':'')+'>填入示例</button>'+
@@ -1651,6 +1665,7 @@ content.addEventListener("change",event=>{
     workspace.greetingMatrix=null;
     workspace.greetingJdImportNote="";
     workspace.greetingJdImportError=false;
+    setJobReqSavedVisible("chat",false);
     saveNewGreetingDraft({...Object.fromEntries(new FormData(event.target.form)),
       job:nextJob,criteria:"",preferences:""});
     render();

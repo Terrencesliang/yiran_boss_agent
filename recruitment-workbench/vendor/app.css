@@ -50,3 +50,6 @@
 #review-body .reason-content{overflow-wrap:anywhere}
 .pill.screening-status.UNKNOWN{background-color:rgb(253 246 228/var(--tw-bg-opacity,1));color:rgb(133 84 5/var(--tw-text-opacity,1));box-shadow:inset 0 0 0 1px rgba(194,129,15,.18)}
 #review-body .candidate-result[data-official-status=UNKNOWN]{border-left-color:#c2810f}
+.task-card-title-group{display:inline-flex;align-items:center;gap:10px;min-width:0}
+.req-saved-hint{font-size:12px;font-weight:500;color:#2b6d3b;opacity:0;transform:translateY(2px);transition:opacity .22s ease,transform .22s ease;pointer-events:none;user-select:none;white-space:nowrap}
+.req-saved-hint.is-visible{opacity:1;transform:translateY(0)}

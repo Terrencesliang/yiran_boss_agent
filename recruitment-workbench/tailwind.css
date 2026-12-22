@@ -647,6 +647,15 @@
   .task-card-head {
     @apply mb-4 flex items-center justify-between gap-3;
   }
+  .task-card-title-group {
+    @apply inline-flex items-center gap-2.5 min-w-0;
+  }
+  .req-saved-hint {
+    @apply text-[12px] font-medium text-[#2b6d3b] opacity-0 translate-y-0.5 transition-all duration-200 pointer-events-none select-none whitespace-nowrap;
+  }
+  .req-saved-hint.is-visible {
+    @apply opacity-100 translate-y-0;
+  }
   .task-card-head h2 { @apply m-0 text-[15px] font-semibold text-ink; }
   .task-example-btn {
     @apply h-8 border-line-strong bg-[#f5fbf3] px-3 text-[12px] font-medium text-ink-soft hover:border-brand-300 hover:bg-brand-50 hover:text-brand-700;
