@@ -1136,6 +1136,8 @@ class Workbench:
             f'"decisions":[{{"id":0,"status":"{status_enum}","reason":"简短中文原因","evidence":[{{"source":SOURCE_KEY,"quote":"简历原文片段"}}]}}]'
             '}。'
             '字段值必须出现在相同 quote；缺失字段省略。每段教育经历独立，同一经历出现冲突时分别保留。'
+            'education 只提取正规学历教育经历，严禁将社团经历、校园/在校活动、社会实践、项目经验、工作经历或获奖经历及其时间（如社团时间）混入 education 或填作 education_start_year/graduation_year；'
+            '每条 education 的 quote 仅摘录该段教育经历本身，不得跨段包含其他章节，同一段教育经历只保留一组起止年份。'
             + work_rule +
             '日期不详仍保留该经历，禁止补写日期。优先使用清晰的页面文字来去重。'
             '逐项判断 requirements 中的每个 id，field、operator、value 是该条条件的核准口径。'

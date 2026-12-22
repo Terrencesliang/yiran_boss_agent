@@ -366,7 +366,7 @@ function educationRecordCards(row,history) {
       const items=group.map(item=>item.values[key]).filter(Boolean);
       if(!items.length)continue;
       const distinct=[...new Set(items.map(item=>item.value))];
-      merged[key]={label,value:distinct.join(" / "),conflict:distinct.length>1,
+      merged[key]={label,value:distinct.join(" / "),conflict:distinct.length>1 || items.some(item=>item.status==="conflict"),
         source:items.map(item=>item.source).find(Boolean),
         meta:[...new Set(items.flatMap(item=>item.meta))],
         reason:items.map(item=>item.reason).find(Boolean),

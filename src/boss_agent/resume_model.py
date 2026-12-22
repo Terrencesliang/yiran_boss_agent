@@ -8,9 +8,19 @@ from boss_agent.education_pipeline import validate_value
 from boss_agent.major_catalog import describe_major
 from boss_agent.school_catalog import describe_school, school_in_text
 from boss_agent.resume_structure import (
-    EDUCATION_FIELDS, EDUCATION_RANGE, NON_FULL_TIME_PATTERN, ResumeObservation, extract_resume_observations,
+    EDUCATION_FIELDS, EDUCATION_RANGE, NON_EDUCATION_SECTIONS, NON_FULL_TIME_PATTERN, SCHOOL_ACTIVITY,
+    ResumeObservation, extract_resume_observations, section_at_offset, trim_before_non_education_heading,
 )
 from boss_agent.work_timeline import PERIOD, WorkRecord, index_work_periods, is_duration_field, verify_work_periods
+
+
+# 无起止年份区间时，仅允许有明确入学语义的年份作为入学年份，避免误抓社团或获奖年份
+_EXPLICIT_START_YEAR = re.compile(
+    r"(?:入学(?:年份|时间)?\s*[:：]?\s*(?P<y1>(?:19|20)\d{2})"
+    r"|(?P<y2>(?:19|20)\d{2})\s*(?:年\s*入学|级)"
+    r"|(?P<y3>(?:19|20)\d{2})(?:[./年-]\d{1,2}月?)?\s*(?:至|到|[-–—~～])\s*(?:至今|在读|现在|present))",
+    re.I,
+)
 
 
 def requirement_key(rule):
@@ -136,6 +146,12 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
         if not anchor or not isinstance(item.get("fields"), dict):
             continue
         source, quote, start = anchor
+        # 过滤落在社团/项目/工作等非教育章节的条目，并截断跨入非教育章节的尾部文本
+        if section_at_offset(sources[source], start) in NON_EDUCATION_SECTIONS:
+            continue
+        quote = trim_before_non_education_heading(quote)
+        if not quote or SCHOOL_ACTIVITY.search(quote.strip()):
+            continue
         values = {field: raw for field, raw in item["fields"].items()
                   if isinstance(raw, str) and raw in quote and (validate_value(field, raw) or
                      field == "major" and re.fullmatch(r"[\w（）()· -]{2,40}", raw)
@@ -143,12 +159,26 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
                   ) and not (field == "education_mode" and raw == "全日制" and NON_FULL_TIME_PATTERN.search(quote))}
         if "school" in values and not school_in_text(values["school"], sources[source], start, start + len(quote)):
             del values["school"]
-        # 单段引文中已有明确学制时，防止模型漏填年份或将两个学段的起止年拼在一起。
+        # 单段引文中已有明确学制时，防止模型漏填年份、串抓社团年份或将两个学段的起止年拼在一起。
         ranges = list(EDUCATION_RANGE.finditer(quote))
         if len(ranges) > 1:
             continue
-        if ranges and "education_level" in values:
-            values.update(education_start_year=ranges[0][0][:4], graduation_year=ranges[0][1])
+        if ranges:
+            range_start, range_end = ranges[0][0][:4], ranges[0][1]
+            if "education_level" in values:
+                values.update(education_start_year=range_start, graduation_year=range_end)
+            else:
+                if "education_start_year" in values:
+                    values["education_start_year"] = range_start
+                if "graduation_year" in values:
+                    values["graduation_year"] = range_end
+        elif "education_start_year" in values:
+            explicit_starts = {
+                year for match in _EXPLICIT_START_YEAR.finditer(quote)
+                for year in match.groups() if year
+            }
+            if values["education_start_year"] not in explicit_starts:
+                del values["education_start_year"]
         if "专升本" in quote and values.get("education_level") == "本科":
             values["education_level"] = "专升本"
         for field, value in values.items():

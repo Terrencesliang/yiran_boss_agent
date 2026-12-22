@@ -11,9 +11,34 @@ HEADINGS = {
     "教育经历": "education", "教育背景": "education", "education": "education",
     "工作经历": "work", "工作经验": "work", "work experience": "work", "employment": "work",
     "项目经历": "projects", "项目经验": "projects", "projects": "projects",
-    "技能": "skills", "技能与证书": "skills", "专业技能": "skills", "skills": "skills",
-    "证书": "skills", "certifications": "skills", "其他信息": "other",
+    "技能": "skills", "技能与证书": "skills", "专业技能": "skills", "资格证书": "skills",
+    "语言能力": "skills", "skills": "skills", "证书": "skills", "certifications": "skills",
+    "社团经历": "activities", "社团/组织经历": "activities", "组织经历": "activities",
+    "学生工作": "activities", "学生干部经历": "activities", "在校经历": "activities",
+    "校园经历": "activities", "校内经历": "activities", "校内活动": "activities",
+    "校园活动": "activities", "在校活动": "activities", "社会实践": "activities",
+    "实践经历": "activities", "志愿服务": "activities", "志愿者经历": "activities",
+    "公益经历": "activities",
+    "获奖经历": "awards", "获奖情况": "awards", "荣誉奖项": "awards",
+    "所获荣誉": "awards", "在校荣誉": "awards",
+    "培训经历": "training",
+    "期望职位": "intent", "求职意向": "intent", "期望行业": "intent", "期望城市": "intent",
+    "经历概览": "overview", "同事沟通进度": "other_meta", "我的沟通进度": "other_meta",
+    "其他信息": "other",
 }
+# 严格非教育章节：用于阻断社团/项目/工作等时间混入教育经历，同时保留经历概览等合法教育来源
+NON_EDUCATION_SECTIONS = frozenset({
+    "work", "projects", "skills", "activities", "awards", "training", "intent", "other_meta",
+})
+_INLINE_NON_EDUCATION_HEADINGS = {
+    heading: section for heading, section in HEADINGS.items()
+    if section in {"activities", "awards", "training"}
+}
+_INLINE_NON_EDUCATION_PATTERN = re.compile(
+    r"^\s*#*\s*("
+    + "|".join(re.escape(name) for name in sorted(_INLINE_NON_EDUCATION_HEADINGS, key=len, reverse=True))
+    + r")(?:\s*[:：]|\s+)"
+)
 DEGREE = r"专升本|博士|硕士|本科|学士|大专|中专|bachelor(?:'s)?|master(?:'s)?|doctorate|phd"
 DEGREE_NAME = {"专升本": "大专", "本科": "本科", "硕士": "硕士", "博士": "博士", "大专": "大专", "中专": "中专",
                "学士": "本科", "bachelor": "本科", "master": "硕士", "doctorate": "博士", "phd": "博士"}
@@ -82,7 +107,37 @@ def section_lines(text: str, extra_headings: dict[str, str] | None = None):
         if heading in headings:
             section = headings[heading]
         else:
+            # 兼容 OCR 将“社团经历”等标题与首条内容拼在同一行的排版
+            inline = _INLINE_NON_EDUCATION_PATTERN.match(line[0])
+            if inline:
+                section = _INLINE_NON_EDUCATION_HEADINGS[inline[1].casefold()]
             yield section, line
+
+
+def section_at_offset(text: str, offset: int) -> str:
+    section = "other"
+    for line in re.finditer(r"[^\r\n]+", text):
+        if line.start() > offset:
+            break
+        heading = line[0].strip(" #：:").casefold()
+        if heading in HEADINGS:
+            section = HEADINGS[heading]
+        else:
+            inline = _INLINE_NON_EDUCATION_PATTERN.match(line[0])
+            if inline:
+                section = _INLINE_NON_EDUCATION_HEADINGS[inline[1].casefold()]
+        if offset < line.end():
+            break
+    return section
+
+
+def trim_before_non_education_heading(quote: str) -> str:
+    # 若引文跨入社团经历等非教育章节，在非教育标题前截断以保留前段有效教育原文
+    for line in re.finditer(r"[^\r\n]+", quote):
+        heading = line[0].strip(" #：:").casefold()
+        if HEADINGS.get(heading) in NON_EDUCATION_SECTIONS or _INLINE_NON_EDUCATION_PATTERN.match(line[0]):
+            return quote[:line.start()].rstrip()
+    return quote
 
 
 REPORT_MAJOR_LABEL = re.compile(

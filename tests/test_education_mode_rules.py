@@ -221,6 +221,7 @@ def test_workbench_recognize_resume_prompt_includes_new_education_rules(tmp_path
     assert "专升本按专科处理" in prompt
     assert "有显式以显式为准" in prompt
     assert "复合岗位要求" in prompt
+    assert "社团经历" in prompt
 
 
 COMPOUND = "全日制本科及计算机相关专业或双一流院校无专业限制"
@@ -533,3 +534,93 @@ def test_human_readable_concise_and_numbered_group_reasons():
     missing_level = evaluate_condition(Criterion("education_level", "gte", "bachelor", "本科及以上"),
                                        extract_resume_evidence({"dom": "工作经历\n运营专员"}))
     assert missing_level.status == "UNKNOWN" and missing_level.reason == "未写明学历"
+
+
+def test_club_activity_dates_never_pollute_education_start_year():
+    from datetime import date
+    from boss_agent.candidate_evidence import evidence_report
+
+    # 覆盖“教育经历 + 社团经历 + 经历概览”典型 BOSS 简历（多行与 OCR 同行两种排版）
+    dom = (
+        "期望职位\n深圳 跨境电商运营\n"
+        "工作经历\n深圳朝闻道智能科技有限公司 产品运营 2026.07 - 至今\n"
+        "项目经验\n掌上大学校园商城 校内运营 2026.02 - 2026.05\n"
+        "教育经历\n广西民族大学\n2022 - 2026\n人工智能 • 本科\n省部共建\n"
+        "社团经历\n校园动物保护协会线下义卖 负责人\n2023.03 - 2025.09\n"
+        "经历概览\n广西民族大学\n2022 - 2026\n人工智能 • 本科\n本科"
+    )
+    ocr = (
+        "教育经历\n广西民族大学 | 人工智能 | 本科 2022 - 2026\n省部共建\n"
+        "社团经历 校园动物保护协会线下义卖 | 负责人 2023.03 - 2025.09"
+    )
+    sources = {"dom": dom, "ocr": ocr}
+
+    # 1. 本地结构化提取不得把社团经历 2023.03 - 2025.09 识别为入学/毕业年份
+    resume = extract_resume_evidence(sources, candidate_id="chenyujia", capture_status="complete")
+    assert {fact.value for fact in resume.facts["education_start_year"]} == {"2022"}
+    assert {fact.value for fact in resume.facts["graduation_year"]} == {2026}
+    assert evaluate_condition(FULL_TIME_RULE, resume).status == "PASS"
+
+    # 2. AI 识别若错把社团经历单独输出、跨段引用或填错入学年份，后端校验均应拦断并保持唯一入学年份 2022
+    cross_quote = (
+        "广西民族大学 | 人工智能 | 本科 2022 - 2026\n省部共建\n"
+        "社团经历 校园动物保护协会线下义卖 | 负责人 2023.03 - 2025.09"
+    )
+    ai_payload = {
+        "education": [
+            {
+                "source": "dom",
+                "quote": "广西民族大学\n2022 - 2026\n人工智能 • 本科\n本科",
+                "fields": {
+                    "school": "广西民族大学",
+                    "major": "人工智能",
+                    "education_level": "本科",
+                    "education_start_year": "2022",
+                    "graduation_year": "2026",
+                },
+            },
+            {
+                "source": "ocr",
+                "quote": cross_quote,
+                "fields": {
+                    "school": "广西民族大学",
+                    "major": "人工智能",
+                    "education_level": "本科",
+                    "education_start_year": "2023",
+                    "graduation_year": "2026",
+                },
+            },
+            {
+                "source": "dom",
+                "quote": "校园动物保护协会线下义卖 负责人\n2023.03 - 2025.09",
+                "fields": {
+                    "education_start_year": "2023",
+                    "graduation_year": "2025",
+                },
+            },
+        ],
+        "work": [],
+        "decisions": [{"id": 0, "status": "UNKNOWN", "evidence": []}],
+    }
+    recognized, findings, status = with_recognized_resume(
+        resume, "chenyujia", lambda _: json.dumps(ai_payload, ensure_ascii=False), [FULL_TIME_RULE]
+    )
+    assert status == "completed"
+    assert {fact.value for fact in recognized.facts["education_start_year"]} == {"2022"}
+    assert {fact.value for fact in recognized.facts["graduation_year"]} == {2026}
+    assert evaluate_condition(FULL_TIME_RULE, recognized, model_findings=findings).status == "PASS"
+
+    candidate = {
+        "candidate_id": "chenyujia",
+        "sources": sources,
+        "structured_evidence": recognized,
+        "capture_status": "complete",
+        "capture_warnings": [],
+        "resume_model_status": status,
+    }
+    report = evidence_report(candidate, "batch-chen", date(2026, 12, 22))
+    assert len(report["education_records"]) == 1
+    fields = report["education_records"][0]["fields"]
+    assert fields["education_start_year"]["value"] == "2022"
+    assert fields["education_start_year"]["status"] == "confirmed"
+    assert fields["graduation_year"]["value"] == "2026"
