@@ -10,7 +10,7 @@ import pytest
 from boss_agent.candidate_adapter import adapt_recommend_candidate
 from boss_agent.candidate_evidence import evidence_report
 from boss_agent.recommendation import _scoring_dimensions, rank_recruitment_preview
-from boss_agent.resume_model import requirement_key, with_recognized_resume
+from boss_agent.resume_model import recognize_resume, requirement_key, with_recognized_resume
 from boss_agent.rule_engine import evaluate_condition, extract_resume_evidence
 from boss_agent.shadow_rule_engine import evaluate_shadow
 from boss_agent.task_parser import education_requirement, parse_recruitment_task
@@ -624,3 +624,60 @@ def test_club_activity_dates_never_pollute_education_start_year():
     assert fields["education_start_year"]["value"] == "2022"
     assert fields["education_start_year"]["status"] == "confirmed"
     assert fields["graduation_year"]["value"] == "2026"
+
+
+def test_recognize_resume_keeps_concise_short_reason_and_filters_templates():
+    sources = {"dom": "本科 工商管理\n曾在传统零售门店负责收银与排班"}
+    rules = [
+        Criterion("job_related_requirement", "verify", "有电商AI自动化实习经验或电商运营经验", "有电商AI自动化实习经验或电商运营经验"),
+        Criterion("job_related_requirement", "verify", "熟练使用金蝶云或吉客云等ERP系统", "熟练使用金蝶云或吉客云等ERP系统"),
+        Criterion("job_related_requirement", "verify", "熟悉电商数据分析与竞品监控流程", "熟悉电商数据分析与竞品监控流程"),
+        Criterion("education_level", "equals", "bachelor", "本科"),
+    ]
+    payload = {
+        "education": [],
+        "work": [],
+        "decisions": [
+            {
+                "id": 0,
+                "status": "FAIL",
+                "reason": "仅提及传统零售门店收银与排班，未体现AI自动化或电商运营。",
+                "short_reason": "自动化要求不匹配。",
+                "evidence": [{"source": "dom", "quote": "曾在传统零售门店负责收银与排班"}],
+            },
+            {
+                "id": 1,
+                "status": "UNKNOWN",
+                "reason": "简历未提及ERP系统经验。",
+                "short_reason": "招聘条件不符合要求",
+                "evidence": [],
+            },
+            {
+                "id": 2,
+                "status": "FAIL",
+                "reason": "缺少数据分析经历。",
+                "short_reason": "熟悉电商数据分析与竞品监控流程不匹配",
+                "evidence": [{"source": "dom", "quote": "曾在传统零售门店负责收银与排班"}],
+            },
+            {
+                "id": 3,
+                "status": "PASS",
+                "reason": "学历为本科。",
+                "short_reason": "学历符合",
+                "evidence": [{"source": "dom", "quote": "本科 工商管理"}],
+            },
+        ],
+    }
+    _, _, decisions, status = recognize_resume(
+        sources, lambda _: json.dumps(payload, ensure_ascii=False), rules
+    )
+    assert status == "completed"
+    f0 = decisions[requirement_key(rules[0])]
+    f1 = decisions[requirement_key(rules[1])]
+    f2 = decisions[requirement_key(rules[2])]
+    f3 = decisions[requirement_key(rules[3])]
+    assert f0.short_reason == "自动化要求不匹配"
+    assert f0.to_dict()["short_reason"] == "自动化要求不匹配"
+    assert f1.short_reason is None and "short_reason" not in f1.to_dict()
+    assert f2.short_reason is None and "short_reason" not in f2.to_dict()
+    assert f3.short_reason is None and "short_reason" not in f3.to_dict()

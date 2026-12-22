@@ -64,11 +64,14 @@ class Finding:
     children: list[Finding] = field(default_factory=list)
     method: str = "rule"
     duration: dict | None = None
+    short_reason: str | None = None
 
     def to_dict(self) -> dict:
         result = asdict(self)
         if self.duration is None:
             result.pop("duration")
+        if self.short_reason is None:
+            result.pop("short_reason")
         result["missing_evidence_reason"] = self.reason if self.status == "UNKNOWN" else None
         result["fields_used"] = sorted({item.field for item in self.evidence if item.field})
         result["children"] = [child.to_dict() for child in self.children]

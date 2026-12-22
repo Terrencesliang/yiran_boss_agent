@@ -27,6 +27,26 @@ def requirement_key(rule):
     return json.dumps(asdict(rule), sort_keys=True, ensure_ascii=False)
 
 
+_GENERIC_SHORT_REASONS = re.compile(
+    r"^(?:(?:招聘条件|任选一项(?:的条件)?|组合条件|岗位(?:相关)?要求|条件|该项)?(?:不符合(?:要求)?|不满足(?:要求)?|未满足(?:要求)?|不匹配|不通过)|"
+    r"(?:未提供|缺少)(?:招聘条件|任选一项(?:的条件)?|组合条件|相关)?(?:的)?证据|证据不足|待核实|待人工核实|待人工确认)$"
+)
+
+
+# 仅接受精简短因，拒绝空泛模版或直接照抄长核心要求原文
+def _clean_short_reason(raw, rule, status: str) -> str | None:
+    if status == "PASS" or not isinstance(raw, str):
+        return None
+    cleaned = re.sub(r"\s+", " ", raw).strip().rstrip("，,。.;；:：!！")
+    if not cleaned or len(cleaned) > 20 or _GENERIC_SHORT_REASONS.fullmatch(cleaned):
+        return None
+    expected = rule.value if isinstance(rule.value, str) else " ".join(str(v) for v in rule.value) if isinstance(rule.value, list) else ""
+    expected = re.sub(r"\s+", "", expected)
+    if len(expected) >= 10 and expected in re.sub(r"\s+", "", cleaned):
+        return None
+    return cleaned
+
+
 def _strip_json_fence(raw: str) -> str:
     cleaned = str(raw or "").strip()
     if cleaned.startswith("```"):
@@ -243,7 +263,10 @@ def recognize_resume(sources, request_model, requirements=(), *, allow_partial: 
         detail = item.get("reason")
         reason = detail.strip()[:250] if isinstance(detail, str) and detail.strip() else (
             "AI 引用简历原文判定" if status != "UNKNOWN" else "简历证据不足，AI 未能判定")
-        decisions[requirement_key(rule)] = Finding(rule.field, rule.value, status, reason, evidence, method="llm")
+        short_reason = _clean_short_reason(item.get("short_reason"), rule, status)
+        decisions[requirement_key(rule)] = Finding(
+            rule.field, rule.value, status, reason, evidence, method="llm", short_reason=short_reason
+        )
     return list(dict.fromkeys(observations)), list(dict.fromkeys(records)), decisions, "completed"
 
 

@@ -153,6 +153,150 @@ const captureDetailHints={
   card_open_failed_or_identity_mismatch:"卡片打开失败或身份不一致",
   binding_failed:"简历弹窗防串人绑定失败",
 };
+const genericShortReasonPattern=/^(?:(?:招聘条件|任选一项(?:的条件)?|组合条件|岗位(?:相关)?要求|条件|该项)?(?:不符合(?:要求)?|不满足(?:要求)?|未满足(?:要求)?|不匹配|不通过)|(?:未提供|缺少)(?:招聘条件|任选一项(?:的条件)?|组合条件|相关)?(?:的)?证据|证据不足|待核实|待人工核实|待人工确认)$/;
+const topicFallbackNames={
+  education_level:"学历",education_mode:"全日制",major:"专业",major_group:"专业",school:"院校",
+  graduation_year:"毕业年份",education_start_year:"入学年份",graduate_status:"应届身份",
+  hr_experience_months:"人力资源年限",hands_on_tools:"实操工具",product_category:"类目经验",
+  industry_experience:"行业经验",tools:"工具要求",skills:"技能要求",certificates:"证书要求",
+  project_experience:"项目经历",project_outcomes:"项目成果",custom_ability:"岗位能力",
+  job_related_requirement:"岗位要求",job_related_preference:"加分要求",resume_keywords:"关键词要求",
+};
+function rawExpectedText(item) {
+  const value=item?.expected;
+  if(value==null) return "";
+  return (Array.isArray(value)?value:[value]).map(cleanValue).filter(Boolean).join("、");
+}
+function validShortReason(item) {
+  if(!item || typeof item.short_reason!=="string") return "";
+  const cleaned=item.short_reason.replace(/\s+/g," ").trim().replace(/[，,。.;；:：!！]+$/,"");
+  if(!cleaned || cleaned.length>20 || genericShortReasonPattern.test(cleaned)) return "";
+  const expected=rawExpectedText(item).replace(/\s+/g,"");
+  if(expected.length>=10 && cleaned.replace(/\s+/g,"").includes(expected)) return "";
+  return cleaned;
+}
+function cleanTopicFragment(text) {
+  let value=String(text || "").replace(/\s+/g," ").trim().replace(/^[·•\-*\d.、:：()（）\s]+/,"");
+  const categoryAfterEtc=value.match(/等([A-Za-z0-9\u4e00-\u9fff]{2,6})(?:提效|操作|使用|应用|优先)?$/);
+  if(categoryAfterEtc) return categoryAfterEtc[1];
+  const leading=/^(?:需|需要|要求|必须|优先|至少|拥有|具备|具有|持有|有|熟悉|熟练使用|熟练掌握|熟练运用|熟练操作|熟练|精通|掌握|了解|懂|会用|会|能够|能独立|能|独立负责|负责|从事过|从事|一定|良好|较强|丰富|相关|实际|实战|超过|不少于|满|[0-9一二两三四五六七八九十]+年(?:以上)?|的|等)+/;
+  const trailing=/(?:相关工作经验|相关工作经历|相关实习经验|相关实习经历|相关项目经验|相关项目经历|工作经验|工作经历|实习经验|实习经历|项目经验|项目经历|实操经验|操作经验|使用经验|相关经验|相关经历|实践经验|实战经验|应用经验|经验|经历|背景|能力|技能|素质|意识|要求|优先|提效|相关)+$/;
+  value=value.replace(leading,"").replace(trailing,"").trim();
+  return value.replace(/[，,。.;；:：()（）]+$/,"").trim();
+}
+// 将自由文本或工具要求提炼为精简核心主题，避免照抄整句要求点
+function condenseRequirementTopic(rawText, baseField) {
+  const raw=String(rawText || "").replace(/\s+/g," ").trim();
+  const fallback=topicFallbackNames[baseField] || "岗位要求";
+  if(!raw) return fallback;
+  if(/计算机.*双一流|双一流.*计算机/.test(raw)) return "专业及院校";
+  if(/全日制/.test(raw) && /本科|大专|硕士|博士|学历/.test(raw)) return "学历要求";
+  if(/自动化|RPA|工作流|workflow|影刀|n8n|dify|coze|扣子/i.test(raw))
+    return /AI|人工智能|智能体|Agent/i.test(raw)?"AI自动化要求":"自动化要求";
+  if(/ERP|金蝶|吉客云|旺店通|聚水潭|SAP/i.test(raw)) return "ERP系统";
+  if(/Excel|PPT|SQL|BI|Python|Tableau/i.test(raw) && /数据|分析|报表/.test(raw)) return "数据分析工具";
+  if(/数据分析|数据监控|报表分析/.test(raw)) return "数据分析";
+  if(/订单|对账|开票|回款/.test(raw)) return "订单对账";
+  const parts=raw.length>8?raw.split(/[或、，,/与及]+/).map(cleanTopicFragment).filter(Boolean):[cleanTopicFragment(raw)];
+  const unique=[...new Set(parts)].filter(part=>part.length>=2);
+  const compactRaw=raw.replace(/\s+/g,"");
+  let topic="";
+  if(unique.length>=2 && (unique[0]+"/"+unique[1]).length<=9) {
+    topic=unique[0]+"/"+unique[1];
+  } else if(unique.length) {
+    topic=unique[0];
+  }
+  if(!topic || topic.length>9 || (compactRaw.length>=10 && topic.replace(/\s+/g,"")===compactRaw)) {
+    const shortened=topic.replace(/（[^）]*）|\([^)]*\)/g,"").trim();
+    if(shortened.length>=2 && shortened.length<=8 && shortened!==compactRaw) return shortened;
+    return fallback;
+  }
+  return topic;
+}
+function shortTopicForItem(item) {
+  const rawField=String(item?.field || "");
+  const [base,...parts]=rawField.split(":");
+  if(base==="experience_months") {
+    const rawDetail=(parts.at(-1) || "").replace(/(?:相关)?(?:工作|运营|岗位)?(?:经验|经历)$/,"").trim();
+    const detail=rawDetail.length>8?rawDetail.slice(0,8):rawDetail;
+    return (detail || "工作")+"年限";
+  }
+  if(base==="product_category") {
+    const labels=(Array.isArray(item.expected)?item.expected:[item.expected]).map(cleanValue).filter(Boolean);
+    const joined=labels.slice(0,2).join("/");
+    return labels.length && labels.length<=2 && joined.length<=6?joined+"类目":"类目经验";
+  }
+  if(["hands_on_tools","job_related_requirement","job_related_preference","resume_keywords","industry_experience",
+      "tools","skills","certificates","project_experience","project_outcomes","custom_ability"].includes(base))
+    return condenseRequirementTopic(rawExpectedText(item),base);
+  return topicFallbackNames[base] || fields[base] || "岗位要求";
+}
+function formatLeafReason(item, row) {
+  const aiShort=validShortReason(item);
+  if(aiShort) return aiShort;
+  const rawField=String(item.field || "");
+  const [base]=rawField.split(":");
+  const status=item.status;
+  const detail=String(item.reason || "");
+  if(base==="education_level") return status==="FAIL"?"学历不匹配":status==="PARTIAL"?"学历部分符合":"学历待核实";
+  if(base==="education_mode") {
+    if(status==="FAIL") return /非全日制|自考|函授|成人|网络教育|开放大学/.test(detail)?"非全日制不匹配":"全日制要求不匹配";
+    return status==="PARTIAL"?"全日制部分符合":"全日制待核实";
+  }
+  if(base==="major" || base==="major_group") {
+    if(status==="FAIL") return "专业不匹配";
+    if(status==="PARTIAL") return "专业部分符合";
+    return row.reason_codes?.includes("MAJOR_NOT_PROVIDED")?"未取得专业证据":"专业待核实";
+  }
+  if(base==="school") {
+    if(status==="FAIL") return String(item.expected || "").includes("双一流")?"非双一流院校":"院校不匹配";
+    return status==="PARTIAL"?"院校部分符合":"院校待核实";
+  }
+  if(base==="hr_experience_months") {
+    if(status==="FAIL") return /不足|低于|少于/.test(detail)?"人力资源年限不足":/超过|高于|上限/.test(detail)?"人力资源年限超限":"人力资源年限不匹配";
+    if(status==="PARTIAL") return "人力资源年限部分符合";
+    return row.hr_review_hint || "人力资源年限待核实";
+  }
+  const topic=shortTopicForItem(item);
+  if(base==="experience_months") {
+    if(status==="FAIL") return /不足|低于|少于/.test(detail)?topic+"不足":/超过|高于|上限/.test(detail)?topic+"超限":topic+"不匹配";
+    return status==="PARTIAL"?topic+"部分符合":topic+"待核实";
+  }
+  if(status==="FAIL") {
+    if(/不足|低于|少于/.test(detail) && /年限|个月|年/.test(detail)) return topic+"年限不足";
+    return topic+"不匹配";
+  }
+  if(status==="PARTIAL") return topic+"部分符合";
+  if(/模型引用的文字未能|未能在对应的简历原文中定位|未取得有效|冲突/.test(detail)) return topic+"待核实";
+  if(/未提及|未写明|未体现|未找到|无.*提及|缺少/.test(detail)) return topic+"未体现";
+  return topic+"待核实";
+}
+function formatOrReason(item, row) {
+  const aiShort=validShortReason(item);
+  if(aiShort) return aiShort;
+  const children=item.children || [];
+  if(children.length && children.every(child=>["major","major_group"].includes(child.field))) {
+    if(item.status==="FAIL") return "专业不匹配";
+    if(item.status==="PARTIAL") return "专业部分符合";
+    return row.reason_codes?.includes("MAJOR_NOT_PROVIDED")?"未取得专业证据":"专业待核实";
+  }
+  const nonPass=children.filter(child=>child.status!=="PASS");
+  const majorMissing=item.status==="UNKNOWN" && row.reason_codes?.includes("MAJOR_NOT_PROVIDED") &&
+    nonPass.some(child=>["major","major_group"].includes(child.field) && child.status==="UNKNOWN");
+  if(majorMissing) {
+    const failedSchool=nonPass.find(child=>child.field==="school" && child.status==="FAIL");
+    return failedSchool?"未取得专业证据、"+formatLeafReason(failedSchool,row):"未取得专业证据";
+  }
+  const topics=[...new Set((nonPass.length?nonPass:children).map(child=>
+    child.field==="OR" || child.field==="AND" ? "" : shortTopicForItem(child)
+  ).filter(Boolean))];
+  const label=topics.length===1?topics[0]:
+    topics.length>=2 && (topics[0]+"及"+topics[1]).length<=10?topics[0]+"及"+topics[1]:
+    topics.length?topics[0]+"等要求":"核心要求";
+  if(item.status==="FAIL") return label+"不匹配";
+  if(item.status==="PARTIAL") return label+"部分符合";
+  return label+"待核实";
+}
 function screeningReasons(row) {
   if(row.official_status==="CAPTURE_FAILED") {
     if(row.capture_reason==="candidate_id_required") return ["未能确认候选人身份，未完成简历采集"];
@@ -165,30 +309,27 @@ function screeningReasons(row) {
     reasons.push("简历采集不完整");
   if(row.official_status==="UNKNOWN" && row.review_reason==="hard_condition_citation_unverified")
     reasons.push("筛选依据缺少可核对的简历原文");
-  function addConditions(items) {
+  const buckets={FAIL:[],PARTIAL:[],UNKNOWN:[]};
+  function collectConditions(items) {
     for(const item of items) {
-      if(item.status==="PARTIAL") {
-        reasons.push(candidateRequirement(item)+"（部分符合）");
-        continue;
-      }
-      if(item.status!==row.official_status || item.status==="PASS") continue;
+      if(item.status==="PASS") continue;
       if(item.field==="AND" && item.children?.length) {
-        addConditions(item.children);
+        collectConditions(item.children);
         continue;
       }
-      const majorGroup=item.field==="OR" && item.children?.length &&
-        item.children.every(child=>["major","major_group"].includes(child.field));
-      const toolGroup=item.field==="OR" && item.children?.length &&
-        item.children.every(child=>child.field==="hands_on_tools");
-      const name=item.field==="product_category"?candidateRequirement(item):
-        majorGroup?"专业":toolGroup?"实操工具":conditionNames[item.field] || fields[item.field] || "招聘条件";
-      if(item.status==="FAIL") reasons.push(name+"不符合要求");
-      if(item.status==="UNKNOWN") reasons.push(
-        item.field==="hr_experience_months" && row.hr_review_hint ? row.hr_review_hint :
-        name==="专业" && row.reason_codes?.includes("MAJOR_NOT_PROVIDED")?"未取得专业证据":"未提供"+name+"的证据");
+      const bucket=buckets[item.status];
+      if(!bucket) continue;
+      bucket.push(item.field==="OR" && item.children?.length?formatOrReason(item,row):formatLeafReason(item,row));
     }
   }
-  addConditions(row.official_criteria || []);
+  collectConditions(row.official_criteria || []);
+  if(row.official_status==="FAIL") {
+    reasons.push(...buckets.FAIL,...(row.must_pass_failed || !buckets.FAIL.length?buckets.PARTIAL:[]));
+  } else if(row.official_status==="PARTIAL") {
+    reasons.push(...buckets.FAIL,...buckets.PARTIAL);
+  } else if(row.official_status==="UNKNOWN") {
+    reasons.push(...buckets.FAIL,...buckets.PARTIAL,...buckets.UNKNOWN);
+  }
   if(row.strict_all_conditions && row.hard_filter_status==="PASS" && row.official_status!=="PASS")
     reasons.push("硬性要求已满足，历史口径将未命中的优先条件计为未通过");
   if(!reasons.length && row.official_status==="UNKNOWN") reasons.push("报告未记录具体原因，请查看简历依据");
@@ -220,9 +361,10 @@ function reviewTable(rows, differences) {
         row.different?(row.compatibility_different?"待验证 · 资格差异":"待验证 · 状态语义"):(shadow?"一致":"—"));
       const reasons=differences?(row.reason_codes || []).filter(code=>Object.hasOwn(reviewReasons,code)).map(reviewLabelFor):
         screeningReasons(row);
-      cells.push(escape(reasons.join("；") || (row.official_status==="PASS"?"全部条件符合":"—")),
-        '<span class="review-state">'+escape(reviewLabels[row.review_status])+'</span>');
       const reasonsText=reasons.join("；");
+      const displayReasons=reasons.length>3?reasons.slice(0,3).join("；")+" 等"+reasons.length+"项":reasonsText;
+      cells.push(escape(displayReasons || (row.official_status==="PASS"?"全部条件符合":"—")),
+        '<span class="review-state">'+escape(reviewLabels[row.review_status])+'</span>');
       return '<tr data-row-candidate="'+escape(row.candidate_id)+'">'+cells.map((value,index)=>'<td'+
         (!differences && index===1?' data-review-education="'+escape(row.candidate_id)+'"':'')+
         (!differences && index===4?' class="review-reasons" title="'+escape(reasonsText)+'"':'')+'>'+value+'</td>').join("")+'</tr>';
