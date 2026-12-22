@@ -189,3 +189,96 @@ test("reviewTable 多条原因逐行展示，超过 3 条时折叠提示并在 t
   }], false);
   assert.match(singleHtml, /<div class="review-reason-list"><div class="review-reason-item">未注明是否全日制<\/div><\/div>/);
 });
+
+test("全部不满足或大于等于 2 条不满足时列表直接显示不匹配，仅 1 条不满足时显示具体原因", () => {
+  const ctx = loadReviews();
+
+  // 2 条明确不满足（即使仍有已通过项）→ 直接显示「不匹配」
+  const twoFailed = ctx.reviewTable([{
+    candidate_id: "c-fail-2",
+    candidate_name: "两条不满足",
+    education_summary: {education_level: ["本科"], school: ["南通大学"]},
+    match_percent: 33,
+    matched_conditions: 1,
+    total_conditions: 3,
+    official_status: "FAIL",
+    review_status: "PENDING",
+    official_criteria: [
+      {field: "education_level", expected: "bachelor", status: "PASS"},
+      {
+        field: "OR",
+        status: "FAIL",
+        children: [
+          {field: "major_group", expected: "计算机类", status: "FAIL"},
+          {field: "school", expected: "双一流院校", status: "FAIL"},
+        ],
+      },
+      {field: "job_related_requirement", expected: "具备电商AI自动化", status: "FAIL"},
+    ],
+  }], false);
+  assert.match(twoFailed, /<div class="review-reason-list"><div class="review-reason-item">不匹配<\/div><\/div>/);
+  assert.doesNotMatch(twoFailed, /非计算机类且非双一流|AI自动化/);
+
+  // 全部不满足（0/2，即使只有 1 条明确 FAIL + 1 条 UNKNOWN）→ 直接显示「不匹配」
+  const allUnmatched = ctx.reviewTable([{
+    candidate_id: "c-fail-all",
+    candidate_name: "全部不满足",
+    education_summary: {},
+    match_percent: 0,
+    matched_conditions: 0,
+    total_conditions: 2,
+    official_status: "FAIL",
+    review_status: "PENDING",
+    official_criteria: [
+      {field: "education_mode", expected: "full_time", status: "UNKNOWN"},
+      {field: "job_related_requirement", expected: "具备电商AI自动化", status: "FAIL"},
+    ],
+  }], false);
+  assert.match(allUnmatched, /<div class="review-reason-list"><div class="review-reason-item">不匹配<\/div><\/div>/);
+
+  // 仅 1 条不满足且非全部不满足（1/2）→ 保留具体自然原因
+  const singleFailed = ctx.reviewTable([{
+    candidate_id: "c-fail-1",
+    candidate_name: "单条不满足",
+    education_summary: {education_level: ["本科"], school: ["广东财经大学"]},
+    match_percent: 50,
+    matched_conditions: 1,
+    total_conditions: 2,
+    official_status: "FAIL",
+    review_status: "PENDING",
+    official_criteria: [
+      {
+        field: "AND",
+        status: "FAIL",
+        children: [
+          {field: "education_level", expected: "bachelor", status: "PASS"},
+          {
+            field: "OR",
+            status: "FAIL",
+            children: [
+              {field: "major_group", expected: "计算机类", status: "FAIL"},
+              {field: "school", expected: "双一流院校", status: "FAIL"},
+            ],
+          },
+        ],
+      },
+      {field: "job_related_requirement", expected: "具备电商AI自动化", status: "PASS"},
+    ],
+  }], false);
+  assert.match(singleFailed, /<div class="review-reason-list"><div class="review-reason-item">非计算机类且非双一流<\/div><\/div>/);
+
+  // 详情页的「岗位要求与匹配情况」（candidateChecks）依然完整罗列每一项条件
+  const checksHtml = ctx.candidateChecks([
+    {
+      field: "OR",
+      status: "FAIL",
+      children: [
+        {field: "major_group", expected: "计算机类", status: "FAIL"},
+        {field: "school", expected: "双一流院校", status: "FAIL"},
+      ],
+    },
+    {field: "job_related_requirement", expected: "具备电商AI自动化", status: "FAIL"},
+  ]);
+  assert.match(checksHtml, /专业类 计算机类 或 院校 双一流院校/);
+  assert.match(checksHtml, /具备电商AI自动化/);
+});

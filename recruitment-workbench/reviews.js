@@ -403,6 +403,38 @@ function screeningReasons(row) {
   if(!reasons.length && row.official_status==="UNKNOWN") reasons.push("报告未记录具体原因，请查看简历依据");
   return [...new Set(reasons)];
 }
+// 统计展平后的核心条件总数、通过数与明确不满足（FAIL）数
+function screeningCriterionStats(row) {
+  let total=0, passed=0, failed=0;
+  function walk(items) {
+    for(const item of items) {
+      if(item.field==="AND" && item.children?.length) {
+        walk(item.children);
+        continue;
+      }
+      total+=1;
+      if(item.status==="PASS") passed+=1;
+      else if(item.status==="FAIL") failed+=1;
+    }
+  }
+  walk(row?.official_criteria || []);
+  return {total,passed,failed};
+}
+// 全部条件不满足或存在 >= 2 条明确不满足时，列表和顶部摘要统一收口为「不匹配」
+function shouldCollapseMismatch(row) {
+  if(!row || row.official_status==="PASS" || row.official_status==="CAPTURE_FAILED") return false;
+  const stats=screeningCriterionStats(row);
+  if(stats.failed>=2) return true;
+  if(row.official_status==="FAIL") {
+    if(Number.isFinite(row.total_conditions) && row.total_conditions>0 && row.matched_conditions===0) return true;
+    if(stats.total>0 && stats.passed===0) return true;
+  }
+  return false;
+}
+function summaryScreeningReasons(row) {
+  if(shouldCollapseMismatch(row)) return ["不匹配"];
+  return screeningReasons(row);
+}
 // 将多条原因逐行渲染，避免用分号挤成单行影响阅读
 function renderReasonLines(reasons, {fallback="—", maxItems=0}={}) {
   if(!reasons.length) return '<span class="review-reason-empty">'+escape(fallback)+'</span>';
@@ -438,7 +470,7 @@ function reviewTable(rows, differences) {
       if(differences) cells.push(shadow?pill(shadow):"未运行",
         row.different?(row.compatibility_different?"待验证 · 资格差异":"待验证 · 状态语义"):(shadow?"一致":"—"));
       const reasons=differences?(row.reason_codes || []).filter(code=>Object.hasOwn(reviewReasons,code)).map(reviewLabelFor):
-        screeningReasons(row);
+        summaryScreeningReasons(row);
       const reasonsTitle=reasons.join("\n");
       cells.push(renderReasonLines(reasons,{fallback:row.official_status==="PASS"?"全部条件符合":"—",maxItems:3}),
         '<span class="review-state">'+escape(reviewLabels[row.review_status])+'</span>');
@@ -1048,7 +1080,7 @@ function renderReviewDetail() {
   const refs=Object.entries(evidence).map(([key,value])=>[key,value.source_type+" · "+(value.quote || "证据不可用").slice(0,65)]);
   const criteria=reviewFlatten(row.official_criteria.concat(row.preference_criteria || [],row.shadow?.criteria || []))
     .map(item=>[item.criterion_id,candidateRequirement(item)+(item.criterion_id.startsWith("official")?"":"（辅助分析）")]);
-  const detailReasons=screeningReasons(row);
+  const detailReasons=summaryScreeningReasons(row);
   $("#review-body").innerHTML='<section class="candidate-result" data-official-status="'+escape(row.official_status)+'" data-shadow-status="'+
     escape(row.shadow?.status || "")+'"><div class="candidate-heading"><h3>筛选结果</h3>'+pill(row.official_status)+matchPercent(row)+'</div>'+
     (detailReasons.length?renderReasonLines(detailReasons):'<p>'+escape(verdictText(row))+'</p>')+
