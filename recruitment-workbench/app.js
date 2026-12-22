@@ -248,10 +248,7 @@ function renderSideActions() {
   if(canRun) {
     const busy=Boolean(state.plan?.changing || state.previewSubmitting);
     return '<button type="button" class="button is-primary task-parse-btn" data-run-plan="1"'+(busy?' disabled':'')+'>'+
-        (state.previewSubmitting?"正在提交…":"开始筛选")+'</button>'+
-      '<div class="task-plan-options"><button class="button task-reparse-btn" id="parse-button" type="submit"'+(pending?' disabled':'')+'>'+
-        (pending?"正在解析…":"重新解析")+'</button>'+
-      '<button class="button" type="button" data-edit-plan="1"'+(busy?' disabled':'')+'>修改条件</button></div>'+note;
+        (state.previewSubmitting?"正在提交…":"开始筛选")+'</button>'+note;
   }
   const label=!state.job?"请先选择招聘岗位":pending?"正在解析…":"解析招聘要求";
   return '<button class="button is-primary task-parse-btn" id="parse-button" type="submit"'+((!state.job || !combinedRequest() || pending || state.editPlan)?' disabled':'')+'>'+
