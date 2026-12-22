@@ -57,3 +57,10 @@
 .req-saved-hint.is-editing::before{background:#e09f24;animation:pulse-soft 1.4s ease-in-out infinite}
 .req-saved-hint.is-saved{opacity:1;transform:translateY(0);background:#e6f7ec;color:#15803d;box-shadow:inset 0 0 0 1px rgba(22,163,74,.2)}
 .req-saved-hint.is-saved::before{background:#22c55e;box-shadow:0 0 0 2px rgba(34,197,94,.18)}
+.review-reason-list{display:flex;flex-direction:column;gap:4px}
+.review-reason-item{line-height:1.45;color:#3d5243}
+.review-reason-list.is-multi .review-reason-item{position:relative;padding-left:12px}
+.review-reason-list.is-multi .review-reason-item::before{content:"";position:absolute;left:0;top:.58em;width:4px;height:4px;border-radius:999px;background:#8fa394}
+.review-reason-more{padding-left:12px;font-size:11.5px;color:#8fa394}
+.review-reason-empty{color:#647a6a}
+#review-body .candidate-result .review-reason-list{margin:6px 0}

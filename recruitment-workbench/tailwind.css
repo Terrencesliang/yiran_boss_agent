@@ -1012,6 +1012,16 @@
   .review-why > summary { @apply text-[12px] text-ink-mute; }
   .review-why p { @apply mt-1.5 text-[11.5px]; }
   .review-table td.review-reasons { @apply max-w-[360px] whitespace-normal text-ink-mute; }
+  .review-reason-list { @apply flex flex-col gap-1; }
+  .review-reason-item { @apply leading-[1.45] text-ink-soft; }
+  .review-reason-list.is-multi .review-reason-item { @apply relative pl-3; }
+  .review-reason-list.is-multi .review-reason-item::before {
+    content: "";
+    @apply absolute left-0 top-[0.58em] h-1 w-1 rounded-full bg-ink-faint;
+  }
+  .review-reason-more { @apply pl-3 text-[11.5px] text-ink-faint; }
+  .review-reason-empty { @apply text-ink-mute; }
+  #review-body .candidate-result .review-reason-list { @apply my-1.5; }
   .review-table tbody tr[data-row-candidate] { cursor: pointer; }
   .review-state { @apply inline-flex rounded-md bg-[#f1f3f8] px-1.5 py-0.5 text-[11px] font-medium text-ink-mute; }
 
