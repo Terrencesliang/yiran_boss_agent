@@ -597,7 +597,7 @@ function tasks() {
           '<div class="task-card-head">'+
             '<div class="task-card-title-group">'+
               '<h2>填写筛选条件与加分项</h2>'+
-              '<span class="req-saved-hint'+((typeof jobReqSavedVisible!=="undefined" && jobReqSavedVisible.tasks)?' is-visible':'')+'" data-req-saved="tasks" role="status" aria-live="polite">已保存</span>'+
+              (typeof renderJobReqSaveBadge==="function"?renderJobReqSaveBadge("tasks"):'<span class="req-saved-hint" data-req-saved="tasks" role="status" aria-live="polite"></span>')+
             '</div>'+
             '<div class="controls">'+
               (typeof workspace!=="undefined" && workspace.mode!=="mock"?
@@ -1075,7 +1075,7 @@ content.addEventListener("change",event=>{
     state.matrixBonus=null;
     state.jdImportNote="";
     state.jdImportError=false;
-    if(typeof setJobReqSavedVisible==="function")setJobReqSavedVisible("tasks",false);
+    if(typeof setJobReqSaveState==="function")setJobReqSaveState("tasks","");
     const slot=document.querySelector("#job-policy-slot");
     if(slot)slot.innerHTML=jobPolicyPanel();
     refreshCategoryFilter();
@@ -1442,7 +1442,7 @@ async function submitJdImport() {
   } else {
     state.jdImportNote="";
     state.jdImportError=false;
-    if(typeof setJobReqSavedVisible==="function")setJobReqSavedVisible("tasks",false);
+    if(typeof setJobReqSaveState==="function")setJobReqSaveState("tasks","");
   }
   setJdDialogBusy(true);
   setJdDialogStatus("正在调用大模型拆解核心要求与加分项，请稍候…",false);
