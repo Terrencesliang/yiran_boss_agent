@@ -103,7 +103,7 @@ def _verified_clause(source: Source, major_context: bool) -> list[tuple[str, Con
     # 年龄与期望薪资由本地解析器精确结构化，与 parse_recruitment_task 保持口径一致
     pref_suffix = re.search(rf"\(\s*(?:{PREFERENCE.pattern})\s*\)$", text)
     is_pref = bool(PREFERENCE.search(text))
-    numeric_body = PREFERENCE.sub("", text[:pref_suffix.start()] if pref_suffix else text).strip(" ，、")
+    numeric_body = PREFERENCE.sub("", text[:pref_suffix.start()] if pref_suffix else text).strip(" ，、:：")
     if (age_rules := parse_age_criterion(numeric_body, source.source_text)) is not None:
         return [(soft if is_pref else hard, rule) for rule in age_rules] if age_rules else None
     if (salary_rules := parse_salary_criterion(numeric_body, source.source_text)) is not None:

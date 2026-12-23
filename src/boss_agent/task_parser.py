@@ -338,7 +338,8 @@ def _salary_to_yuan(number_text: str, unit: str | None) -> int | None:
 
 def parse_age_criterion(text: str, source: str) -> list[Condition] | None:
     """解析年龄条件，非年龄短语返回 None，越界或不限返回空列表。"""
-    normalized = unicodedata.normalize("NFKC", text).strip()
+    # 剥离“优先考虑：”等前缀残留的冒号，避免加分项退回语义核验
+    normalized = unicodedata.normalize("NFKC", text).strip(" \t\r\n:：")
     if not normalized or not re.search(r"年龄|年纪|岁", normalized):
         return None
     if re.search(r"不限|不要求|无要求|无需", normalized):
@@ -392,7 +393,8 @@ def parse_age_criterion(text: str, source: str) -> list[Condition] | None:
 
 def parse_salary_criterion(text: str, source: str) -> list[Condition] | None:
     """解析期望薪资条件，统一换算为整数元/月；非薪资短语返回 None。"""
-    normalized = unicodedata.normalize("NFKC", text).strip()
+    # 剥离“优先考虑：”等前缀残留的冒号，避免加分项退回语义核验
+    normalized = unicodedata.normalize("NFKC", text).strip(" \t\r\n:：")
     if not normalized:
         return None
     prefix_match = re.match(rf"^(?:必须\s*|要求\s*)?{SALARY_PREFIX}\s*[:：]?\s*", normalized)

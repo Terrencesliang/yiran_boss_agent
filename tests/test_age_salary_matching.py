@@ -246,3 +246,33 @@ def test_new_greeting_end_to_end_age_and_salary(tmp_path):
     assert rejected["meetsCriteria"] is False
     assert rejected["decision"]["eligibility_status"] == "FAIL"
     assert [item["status"] for item in rejected["decision"]["conditions"]] == ["FAIL", "PASS"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("优先考虑：25-35岁", [("age", "between", [25, 35])]),
+        ("优先考虑：期望薪资不超过15K", [("expected_salary", "lte", 15000)]),
+        ("最好25-35岁", [("age", "between", [25, 35])]),
+        ("期望薪资不超过15K优先", [("expected_salary", "lte", 15000)]),
+    ],
+)
+def test_preference_prefix_colon_age_and_salary(text, expected):
+    task = parse_recruitment_task(f"岗位：运营，本科，{text}")
+    assert not task.ambiguous_fields
+    assert not task.unsupported_conditions
+    assert [(rule.field, rule.operator, rule.value) for rule in task.soft_preferences] == expected
+    parsed = parse_task_with_metadata(f"岗位：运营，本科，{text}", enabled=False)
+    assert execution_matches(parsed)
+
+
+def test_new_greeting_preference_age_and_salary(tmp_path):
+    Workbench = _load_workbench_class()
+    desk = Workbench(tmp_path / "state", Path(__file__).resolve().parents[1], "http://127.0.0.1:9445", demo=False)
+    task = desk.new_greeting_task(
+        {"job": "电商运营", "criteria": "本科", "preferences": "25-35岁\n期望薪资不超过15K"}
+    )
+    assert [(rule.field, rule.operator, rule.value) for rule in task.soft_preferences] == [
+        ("age", "between", [25, 35]),
+        ("expected_salary", "lte", 15000),
+    ]
