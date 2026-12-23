@@ -701,7 +701,7 @@ function newGreetingPanel() {
     (value==="strict_core"?'<em class="policy-rec-tag">推荐</em>':'')+
     '</span><span class="policy-card-desc">'+escape(greetingModeDesc[value] || greetingHints[value] || "")+
     '</span></span></label>').join("");
-  const primaryLabel=!selectedJob?"请先选择 BOSS 岗位":isBusy?"正在执行…":"筛选并自动回复";
+  const primaryLabel=!selectedJob?"请先选择 BOSS 岗位":isBusy?"正在执行…":"按指定人数筛选并回复";
   return '<form class="task-console enter" id="new-greeting-form">'+
     '<div class="task-main">'+
       '<section class="task-card task-job-card">'+
@@ -773,7 +773,7 @@ function newGreetingPanel() {
         '<h2 class="task-side-title">执行设置</h2>'+
         '<label class="task-count-row" for="greeting-count">'+
           '<span>本批最多检查</span>'+
-          '<span class="task-count-input"><input id="greeting-count" name="count" type="number" min="1" max="10" step="1" required value="'+escape(draft.count??5)+'"><i>人</i></span>'+
+          '<span class="task-count-input"><input id="greeting-count" name="count" type="number" min="1" max="15" step="1" required value="'+escape(draft.count??5)+'"><i>人</i></span>'+
         '</label>'+
         '<hr class="task-side-divider">'+
         '<div class="greeting-side-summary">'+
@@ -783,6 +783,7 @@ function newGreetingPanel() {
         '<hr class="task-side-divider">'+
         '<div class="task-side-actions">'+
           '<button type="submit" class="button is-primary task-parse-btn" value="reply"'+(!selectedJob || isBusy?' disabled':'')+'>'+primaryLabel+'</button>'+
+          '<button type="submit" class="button task-reparse-btn" value="reply-all"'+(!selectedJob || isBusy?' disabled':'')+'>一键全部回复新招呼（最多 15 人）</button>'+
           '<button type="submit" class="button task-reparse-btn" value="preview"'+(!selectedJob || isBusy?' disabled':'')+'>预览未读名单</button>'+
         '</div>'+
       '</div>'+
@@ -1743,7 +1744,9 @@ content.addEventListener("submit",async event=>{
       const mode=fields.decision_mode||"strict_core";
       let criteria=(fields.criteria||"").trim();
       let preferences=(fields.preferences||"").trim();
-      const payload={job:fields.job,decision_mode:mode,message:fields.message,count:Number(fields.count)};
+      const replyAll=event.submitter?.value==="reply-all";
+      const count=Number(replyAll?form.elements.count.max:fields.count);
+      const payload={job:fields.job,decision_mode:mode,message:fields.message,count};
       if(mode==="matrix"){
         const store=greetingMatrixStore();
         const core=(store.core||[]).map(row=>({...row,text:String(row.text||"").trim()})).filter(row=>row.text);
@@ -1759,9 +1762,9 @@ content.addEventListener("submit",async event=>{
       payload.criteria=criteria;
       payload.preferences=preferences;
       saveNewGreetingDraft({...fields,criteria,preferences});
-      const send=event.submitter?.value==="reply";
+      const send=replyAll || event.submitter?.value==="reply";
       const mismatch=(fields.mismatch_message||"").trim();
-      if(send && !await confirmAction("确认筛选「"+fields.job+"」最多 "+fields.count+
+      if(send && !await confirmAction("确认筛选「"+fields.job+"」最多 "+count+
         " 条未读新招呼？"+(mismatch?"符合和明确不符合的候选人将收到各自的回复。":"符合条件的候选人将收到回复。"),
         "确认执行并回复"))return;
       await queue(send?"new-greeting-reply":"new-greeting-preview",{...payload,mismatch_message:mismatch,confirmed:send});

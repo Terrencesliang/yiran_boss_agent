@@ -720,8 +720,9 @@ class Workbench:
                 if payload.get("job") not in self.state["published_jobs"]:
                     raise ValueError("请选择已同步的 BOSS 岗位")
                 count = payload.get("count")
-                if type(count) is not int or not 1 <= count <= 10:
-                    raise ValueError("每批处理 1 至 10 条未读会话")
+                limit = 15 if action in NEW_GREETING_ACTIONS else 10
+                if type(count) is not int or not 1 <= count <= limit:
+                    raise ValueError(f"每批处理 1 至 {limit} 条未读会话")
             if action in NEW_GREETING_ACTIONS:
                 preferences = payload.get("preferences", "")
                 if not isinstance(preferences, str) or len(preferences) > 5000:
