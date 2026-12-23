@@ -4,6 +4,7 @@ const labels = {overview:"工作总览", tasks:"招聘任务", candidates:"已�
 const statusText = {PASS:"符合", PARTIAL:"部分符合", FAIL:"不符合", UNKNOWN:"待核实", CAPTURE_FAILED:"采集失败"};
 const fields = {school:"院校",education_level:"学历", education_mode:"学习形式", graduation_year:"毕业届别",
   graduate_status:"应届身份", major:"专业", major_group:"专业类", hr_experience_months:"人力经历（月）",
+  age:"年龄", expected_salary:"期望薪资",
   hands_on_tools:"实操工具", product_category:"筛选类目", OR:"满足任一专业条件", AND:"全部满足"};
 const state = {autoGreet:true, bossFilterOpen:false, page:"tasks", reports:[], report:0, catalog:null, status:"", query:"", discipline:"",
   catalogPage:0, catalogTab:"major", schoolQuery:"", schoolRegion:"", request:"", jdImporting:false, jdImportNote:"", jdImportError:false,
@@ -64,6 +65,13 @@ function candidatePage() {
     Object.entries(statusText).map(([code,label])=>'<option value="'+code+'"'+(state.status===code?' selected':'')+'>'+label+'</option>').join("")+
     '</select></div></div>'+table(rows)+'</section>';
 }
+function formatSalaryYuan(amount) {
+  const num=Number(amount);
+  if(!Number.isFinite(num)) return String(amount ?? "");
+  if(num%1000===0) return (num/1000)+"K";
+  if(num%100===0) return (num/1000)+"K";
+  return num+"元";
+}
 function condition(item) {
   if (item.conditions) {
     const groupLabels={OR:"满足任一项",AND:"全部满足",NOT:"排除"};
@@ -77,6 +85,14 @@ function condition(item) {
   const field=item.field.startsWith("experience_months:")?
     item.field.slice("experience_months:".length)+"经验（月）":fields[item.field] || extraFields[item.field] || item.field;
   if(item.operator==="verify") return "需核实"+field+"："+item.value;
+  if(item.field==="age") {
+    const ageVal=Array.isArray(item.value)?item.value.join("–"):item.value;
+    return field+" "+(operators[item.operator] || item.operator)+" "+ageVal+" 岁";
+  }
+  if(item.field==="expected_salary") {
+    const salaryVal=Array.isArray(item.value)?item.value.map(formatSalaryYuan).join("–"):formatSalaryYuan(item.value);
+    return field+" "+(operators[item.operator] || item.operator)+" "+salaryVal;
+  }
   const value=Array.isArray(item.value)?item.value.join(item.operator==="between"?"–":"、"):
     Object.hasOwn(valueLabels,item.value)?valueLabels[item.value]:item.value;
   return field+" "+(operators[item.operator] || item.operator)+" "+value;
@@ -111,6 +127,8 @@ function planResult() {
     conflicting_action:"请确认是否需要联系候选人",
     conflicting_max_checks:"原文包含不同的检查上限",conflicting_target_success_count:"原文包含不同的招呼目标人数",
     conflicting_hr_experience_months:"原文中的人力资源经验上下限互相冲突",
+    conflicting_age:"原文中的年龄上下限互相冲突",
+    conflicting_expected_salary:"原文中的期望薪资上下限互相冲突",
     source_evidence_incomplete:"部分条件缺少可定位的原文依据，请补充招聘要求后重新解析。",
     preview_requires_matching_rules:"当前预览仍使用原有规则。解析结果与执行规则有差异，本次只能复核解析结果。"};
   const unsupported=t.unsupported_conditions || [];

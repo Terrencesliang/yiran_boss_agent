@@ -306,9 +306,161 @@ def education_requirement(text: str, source: str) -> Condition | None:
     ])
 
 
+SALARY_PREFIX = r"(?:期望薪资|薪资期望|期望月薪|月薪期望|期望薪酬|薪酬要求|薪资要求|薪资待遇|薪资范围|月薪范围|月薪|薪资|薪酬)"
+SALARY_UNIT = r"(?:[kKwW千万]|[元块])"
+SALARY_NUM = r"\d+(?:\.\d+)?"
+SALARY_TAIL = r"(?:\s*(?:/\s*月|每月|元\s*/\s*月|[·•*xX]\s*\d+\s*薪))?"
+AGE_NUM = r"(?:[0-9]+|[零一二两三四五六七八九十]+)"
+AGE_UPPER = ("不超过", "不高于", "不要超过", "不大于", "至多", "最多", "≤", "<=")
+AGE_LT = ("低于", "小于", "不满", "未满", "<")
+AGE_LOWER = ("不低于", "不少于", "不小于", "至少", "满", "≥", ">=")
+AGE_GT = ("超过", "高于", "大于", ">")
+SALARY_UPPER = ("不超过", "不高于", "不要超过", "不大于", "至多", "最多", "≤", "<=")
+SALARY_LT = ("低于", "小于", "<")
+SALARY_LOWER = ("不低于", "不少于", "不小于", "至少", "≥", ">=")
+SALARY_GT = ("超过", "高于", "大于", ">")
+
+
+def _salary_to_yuan(number_text: str, unit: str | None) -> int | None:
+    value = float(number_text)
+    if unit in ("k", "K", "千"):
+        amount = round(value * 1000)
+    elif unit in ("w", "W", "万"):
+        amount = round(value * 10000)
+    elif unit in ("元", "块"):
+        amount = round(value)
+    elif value >= 1000:
+        amount = round(value)
+    else:
+        return None
+    return amount if 0 < amount <= 1_000_000 else None
+
+
+def parse_age_criterion(text: str, source: str) -> list[Condition] | None:
+    """解析年龄条件，非年龄短语返回 None，越界或不限返回空列表。"""
+    normalized = unicodedata.normalize("NFKC", text).strip()
+    if not normalized or not re.search(r"年龄|年纪|岁", normalized):
+        return None
+    if re.search(r"不限|不要求|无要求|无需", normalized):
+        return []
+    body = re.sub(r"^(?:必须\s*|要求\s*)?(?:(?:年龄|年纪)\s*[:：]?\s*)?(?:在\s*)?", "", normalized)
+    body = re.sub(r"\s*之间$", "", body).strip()
+    has_label = bool(re.match(r"^(?:必须\s*|要求\s*)?(?:年龄|年纪)", normalized))
+
+    interval = re.fullmatch(
+        rf"(?P<a>{AGE_NUM})\s*岁?\s*[-~—–到至]\s*(?P<b>{AGE_NUM})\s*岁?",
+        body,
+    )
+    if interval and (has_label or "岁" in normalized):
+        low, high = _number(interval["a"]), _number(interval["b"])
+        if 16 <= low <= high <= 99:
+            return [Criterion("age", "between", [low, high], source)]
+        return []
+
+    prefix_ops = (
+        (AGE_UPPER, "lte", 0),
+        (AGE_LT, "lte", -1),
+        (AGE_LOWER, "gte", 0),
+        (AGE_GT, "gt", 0),
+    )
+    for tokens, operator, delta in prefix_ops:
+        pattern = "|".join(re.escape(token) for token in tokens)
+        match = re.fullmatch(rf"(?:{pattern})\s*(?P<n>{AGE_NUM})\s*岁?", body)
+        if match and (has_label or "岁" in normalized):
+            value = _number(match["n"]) + delta
+            if 16 <= value <= 99:
+                return [Criterion("age", operator, value, source)]
+            return []
+
+    suffix_upper = re.fullmatch(rf"(?P<n>{AGE_NUM})\s*岁?\s*(?:以下|以内|及以下|或以下)", body)
+    if suffix_upper and (has_label or "岁" in normalized):
+        value = _number(suffix_upper["n"])
+        return [Criterion("age", "lte", value, source)] if 16 <= value <= 99 else []
+
+    suffix_lower = re.fullmatch(rf"(?P<n>{AGE_NUM})\s*岁?\s*(?:以上|及以上|或以上)", body)
+    if suffix_lower and (has_label or "岁" in normalized):
+        value = _number(suffix_lower["n"])
+        return [Criterion("age", "gte", value, source)] if 16 <= value <= 99 else []
+
+    exact = re.fullmatch(rf"(?P<n>{AGE_NUM})\s*岁?", body)
+    if exact and (has_label or "岁" in normalized):
+        value = _number(exact["n"])
+        return [Criterion("age", "equals", value, source)] if 16 <= value <= 99 else []
+
+    return None
+
+
+def parse_salary_criterion(text: str, source: str) -> list[Condition] | None:
+    """解析期望薪资条件，统一换算为整数元/月；非薪资短语返回 None。"""
+    normalized = unicodedata.normalize("NFKC", text).strip()
+    if not normalized:
+        return None
+    prefix_match = re.match(rf"^(?:必须\s*|要求\s*)?{SALARY_PREFIX}\s*[:：]?\s*", normalized)
+    has_prefix = bool(prefix_match)
+    if has_prefix and re.search(r"不限|不要求|无要求|无需", normalized):
+        return []
+    body = normalized[prefix_match.end():].strip() if prefix_match else normalized
+    body = re.sub(SALARY_TAIL + r"$", "", body).strip()
+    if not has_prefix:
+        # 无明确薪资前缀时仅接受带 K/千 的写法，避免误吞粉丝数/GMV/预算等业务数字
+        if not re.search(r"[kK千]", body):
+            return None
+
+    interval = re.fullmatch(
+        rf"(?:在\s*)?(?P<a>{SALARY_NUM})\s*(?P<ua>{SALARY_UNIT})?\s*[-~—–到至]\s*"
+        rf"(?P<b>{SALARY_NUM})\s*(?P<ub>{SALARY_UNIT})?(?:\s*之间)?",
+        body,
+    )
+    if interval:
+        unit_b = interval["ub"]
+        unit_a = interval["ua"] or unit_b
+        low = _salary_to_yuan(interval["a"], unit_a)
+        high = _salary_to_yuan(interval["b"], unit_b)
+        if low is not None and high is not None and low <= high:
+            return [Criterion("expected_salary", "between", [low, high], source)]
+        return []
+
+    prefix_ops = (
+        (SALARY_UPPER, "lte", 0),
+        (SALARY_LT, "lte", -1),
+        (SALARY_LOWER, "gte", 0),
+        (SALARY_GT, "gt", 0),
+    )
+    for tokens, operator, delta in prefix_ops:
+        pattern = "|".join(re.escape(token) for token in tokens)
+        match = re.fullmatch(rf"(?:{pattern})\s*(?P<n>{SALARY_NUM})\s*(?P<u>{SALARY_UNIT})?", body)
+        if match:
+            amount = _salary_to_yuan(match["n"], match["u"])
+            if amount is not None and 0 < amount + delta <= 1_000_000:
+                return [Criterion("expected_salary", operator, amount + delta, source)]
+            return []
+
+    suffix_upper = re.fullmatch(rf"(?P<n>{SALARY_NUM})\s*(?P<u>{SALARY_UNIT})?\s*(?:以下|以内|及以下|或以下)", body)
+    if suffix_upper:
+        amount = _salary_to_yuan(suffix_upper["n"], suffix_upper["u"])
+        return [Criterion("expected_salary", "lte", amount, source)] if amount is not None else []
+
+    suffix_lower = re.fullmatch(rf"(?P<n>{SALARY_NUM})\s*(?P<u>{SALARY_UNIT})?\s*(?:以上|及以上|或以上)", body)
+    if suffix_lower:
+        amount = _salary_to_yuan(suffix_lower["n"], suffix_lower["u"])
+        return [Criterion("expected_salary", "gte", amount, source)] if amount is not None else []
+
+    exact = re.fullmatch(rf"(?P<n>{SALARY_NUM})\s*(?P<u>{SALARY_UNIT})?", body)
+    if exact:
+        amount = _salary_to_yuan(exact["n"], exact["u"])
+        return [Criterion("expected_salary", "equals", amount, source)] if amount is not None else []
+
+    return None
+
+
 def _parse_condition(text: str, source: str, preference: bool) -> list[Condition]:
     if education := education_requirement(text, source):
         return [education]
+    # 优先匹配年龄与期望薪资，避免“不要超过15K”等被通用否定分支误拦截
+    if (age_rules := parse_age_criterion(text, source)) is not None:
+        return age_rules
+    if (salary_rules := parse_salary_criterion(text, source)) is not None:
+        return salary_rules
     if COHORTS.fullmatch(text):
         return _parse_leaf(text, source, preference)
     if re.fullmatch(r"(?:有\s*)?[^:()]+\s*(?:实操|实践|实际使用)(?:经验|经历)", text):
@@ -364,6 +516,10 @@ def _parse_condition(text: str, source: str, preference: bool) -> list[Condition
 
 
 def _parse_leaf(text: str, source: str, preference: bool) -> list[Condition]:
+    if (age_rules := parse_age_criterion(text, source)) is not None:
+        return age_rules
+    if (salary_rules := parse_salary_criterion(text, source)) is not None:
+        return salary_rules
     field_value = re.fullmatch(r"([^:]+):\s*(.+)", text)
     if field_value and field_value[1] in FIELDS:
         field = FIELDS[field_value[1]]

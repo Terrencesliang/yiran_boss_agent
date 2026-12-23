@@ -13,7 +13,8 @@ from boss_agent.major_catalog import find_major, known_major_group
 from boss_agent.recommend_preview import load_preview_task
 from boss_agent.resume_agent import _has_llm_config, _request_json_completion
 from boss_agent.task_parser import (
-    ATTACHED_SENSITIVE_CLAUSE, DEGREES, NUMBER, _logical_parts, _number, education_requirement, parse_recruitment_task,
+    ATTACHED_SENSITIVE_CLAUSE, DEGREES, NUMBER, PREFERENCE, _logical_parts, _number,
+    education_requirement, parse_age_criterion, parse_recruitment_task, parse_salary_criterion,
 )
 from boss_agent.task_schema import Condition, ConditionGroup, Criterion, RecruitmentTask, iter_criteria
 from boss_agent.task_validator import SENSITIVE, is_sensitive
@@ -99,6 +100,14 @@ def _verified_clause(source: Source, major_context: bool) -> list[tuple[str, Con
     # 院校豁免与专业要求是一条复合条件，不能交给模型重新拆分。
     if education := education_requirement(text, source.source_text):
         return [(hard, education)]
+    # 年龄与期望薪资由本地解析器精确结构化，与 parse_recruitment_task 保持口径一致
+    pref_suffix = re.search(rf"\(\s*(?:{PREFERENCE.pattern})\s*\)$", text)
+    is_pref = bool(PREFERENCE.search(text))
+    numeric_body = PREFERENCE.sub("", text[:pref_suffix.start()] if pref_suffix else text).strip(" ，、")
+    if (age_rules := parse_age_criterion(numeric_body, source.source_text)) is not None:
+        return [(soft if is_pref else hard, rule) for rule in age_rules] if age_rules else None
+    if (salary_rules := parse_salary_criterion(numeric_body, source.source_text)) is not None:
+        return [(soft if is_pref else hard, rule) for rule in salary_rules] if salary_rules else None
     if "类目" in text or "品类" in text:
         # 复用本地解析的偏好和多选语义，引用仍指向未经规范化的原文。
         local = parse_recruitment_task(text)

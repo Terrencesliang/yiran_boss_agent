@@ -118,3 +118,126 @@ test("异常中止后运行详情不提供复核和联系按钮", () => {
   context.output=()=> "";
   assert.match(context.renderRun(run,"body"),/greet-form/);
 });
+
+test("年龄与期望薪资在预览、复核和条件编辑器中的展示与校验", () => {
+  const noop = () => {};
+  const el = {addEventListener: noop, querySelectorAll: () => [], querySelector: () => null, innerHTML: "", value: "age"};
+  const appContext = vm.createContext({
+    document: {querySelector: () => el, addEventListener: noop},
+    window: {addEventListener: noop},
+    crypto: {randomUUID: () => "00000000-0000-0000-0000-000000000002"},
+    setTimeout, clearTimeout,
+    fetch: () => new Promise(() => {}),
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8"), appContext);
+  assert.equal(appContext.condition({field: "age", operator: "between", value: [25, 35]}), "年龄 为 25–35 岁");
+  assert.equal(appContext.condition({field: "age", operator: "lte", value: 35}), "年龄 不超过 35 岁");
+  assert.equal(appContext.condition({field: "age", operator: "gte", value: 22}), "年龄 至少 22 岁");
+  assert.equal(appContext.condition({field: "age", operator: "gt", value: 25}), "年龄 超过 25 岁");
+  assert.equal(appContext.condition({field: "age", operator: "equals", value: 28}), "年龄 为 28 岁");
+  assert.equal(appContext.condition({field: "expected_salary", operator: "between", value: [10000, 15500]}), "期望薪资 为 10K–15.5K");
+  assert.equal(appContext.condition({field: "expected_salary", operator: "lte", value: 15000}), "期望薪资 不超过 15K");
+  assert.equal(appContext.condition({field: "expected_salary", operator: "gte", value: 8000}), "期望薪资 至少 8K");
+  assert.equal(appContext.condition({field: "expected_salary", operator: "equals", value: 12345}), "期望薪资 为 12345元");
+
+  vm.runInContext(`
+    state.plan = {
+      task: {hard_filters: [], soft_preferences: [], unsupported_conditions: []},
+      plan: {blockers: ["conflicting_age", "conflicting_expected_salary"]},
+      parsing_metadata: {mode: "rule"},
+    };
+  `, appContext);
+  const planHtml = appContext.planResult();
+  assert.match(planHtml, /原文中的年龄上下限互相冲突/);
+  assert.match(planHtml, /原文中的期望薪资上下限互相冲突/);
+
+  const reviewContext = vm.createContext({
+    labels: {},
+    $: () => el,
+    document: {querySelector: () => el, addEventListener: noop},
+    window: {addEventListener: noop},
+    content: {addEventListener: noop},
+    sessionStorage: {getItem() {}, setItem() {}},
+    operationPages: {},
+    workspace: {runs: []},
+    fields: {},
+    conditionNames: {},
+    reviewDisplay: String,
+    escape: String,
+    pill: String,
+    statusText: {},
+    state: {page: "tasks"},
+    api: () => new Promise(() => {}),
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "reviews.js"), "utf8"), reviewContext);
+  assert.equal(
+    reviewContext.candidateRequirement({field: "age", expected: [25, 35]}, {operator: "between"}),
+    "年龄：25 至 35 岁"
+  );
+  assert.equal(
+    reviewContext.candidateRequirement({field: "age", expected: 35}, {operator: "lte"}),
+    "年龄：最多 35 岁"
+  );
+  assert.equal(
+    reviewContext.candidateRequirement({field: "expected_salary", expected: [10000, 15500]}, {operator: "between"}),
+    "期望薪资：10K 至 15.5K"
+  );
+  assert.equal(
+    reviewContext.candidateRequirement({field: "expected_salary", expected: 15000}, {operator: "lte"}),
+    "期望薪资：最多 15K"
+  );
+  assert.equal(reviewContext.shortTopicForItem({field: "age", expected: [25, 35]}), "年龄");
+  assert.equal(reviewContext.shortTopicForItem({field: "expected_salary", expected: 15000}), "期望薪资");
+
+  const editorContext = vm.createContext({
+    state: {
+      editPlan: {hard: [], soft: [], reason: "调整条件", advanced: false, addTo: "hard"},
+      plan: {task: {hard_filters: [], soft_preferences: [], decision_mode: "strict_core"}, changing: false},
+    },
+    fields: appContext.fields,
+    escape: appContext.escape,
+    condition: appContext.condition,
+    $: selector => selector === "#editor-add-field" ? {value: el.value} : el,
+    updatePlanResult: noop,
+    categoryList: text => text.split(/[,，、]/).map(s => s.trim()).filter(Boolean),
+    FormData: class {
+      constructor() { this.map = {reason: "调整年龄与薪资"}; }
+      get(key) { return this.map[key]; }
+    },
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "condition-editor.js"), "utf8"), editorContext);
+  editorContext.handleEditorClick({editorInsert: ""});
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(editorContext.state.editPlan.hard[0])),
+    {field: "age", operator: "between", value: [25, 35], source: "人工修订"}
+  );
+  el.value = "expected_salary";
+  editorContext.state.editPlan.addTo = "hard";
+  editorContext.handleEditorClick({editorInsert: ""});
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(editorContext.state.editPlan.hard[1])),
+    {field: "expected_salary", operator: "lte", value: 15000, source: "人工修订"}
+  );
+  const validHtml = editorContext.conditionEditor();
+  assert.match(validHtml, /最小年龄（岁）/);
+  assert.match(validHtml, /期望薪资（元\/月）/);
+  const checked = editorContext.editedConditions({});
+  assert.equal(checked.hard_filters.length, 2);
+
+  // 单值切区间应生成合法默认范围
+  editorContext.syncEditor({
+    type: "change",
+    target: {
+      form: {id: "revise-plan"},
+      dataset: {editorPath: "hard.1", property: "operator"},
+      value: "between",
+    },
+  });
+  assert.deepEqual(Array.from(editorContext.state.editPlan.hard[1].value), [10500, 15000]);
+
+  editorContext.state.editPlan.hard[0].value = [40, 30];
+  assert.throws(() => editorContext.editedConditions({}), /最小年龄不能大于最大年龄/);
+  editorContext.state.editPlan.hard[0].value = [25, 35];
+  editorContext.state.editPlan.hard[1].value = [0, 15000];
+  assert.throws(() => editorContext.editedConditions({}), /期望薪资必须是 1 到 1000000 之间的正整数/);
+});

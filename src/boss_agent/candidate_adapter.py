@@ -9,8 +9,8 @@ from boss_agent.rule_engine import ResumeEvidence, extract_resume_evidence
 
 
 PRIVATE_LINE = re.compile(
-    r"(?im)^\s*(?:姓名|性别|年龄|婚姻(?:状况)?|婚育(?:状况)?|民族|宗教|户籍|籍贯|住址|家庭地址|"
-    r"联系方式|联系电话|手机(?:号)?|电话|微信|邮[箱件]|出生日期|身份证(?:号)?|gender|age|address|phone|email)\s*[:：][^\r\n]*"
+    r"(?im)^\s*(?:姓名|性别|婚姻(?:状况)?|婚育(?:状况)?|民族|宗教|户籍|籍贯|住址|家庭地址|"
+    r"联系方式|联系电话|手机(?:号)?|电话|微信|邮[箱件]|出生日期|身份证(?:号)?|gender|address|phone|email)\s*[:：][^\r\n]*"
 )
 PRIVATE_TOKEN = re.compile(
     r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?<!\d)(?:1[3-9]\d{9}|\d{17}[\dX])(?!\d)", re.I

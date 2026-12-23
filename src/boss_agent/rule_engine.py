@@ -115,7 +115,202 @@ _FIELD_LABELS = {
     "experience_months": "工作经验",
     "city": "城市",
     "age": "年龄",
+    "expected_salary": "期望薪资",
 }
+
+_AGE_NOISE = re.compile(r"宝宝|婴儿|婴幼儿|幼儿|儿童|孩子|小孩|少儿|学生|中老年|人群|年龄段|用户|客群|消费者|受众|适龄|亲子")
+_AGE_RANGE_DESC = re.compile(r"\d+\s*[-–—~～到至]\s*\d+\s*岁")
+_AGE_HEADER_HINT = re.compile(r"本科|大专|硕士|博士|中专|高中|应届|离职|在职|年经验|年工作|[|｜•·・]")
+_BODY_SECTION_HEADING = re.compile(
+    r"^\s*(?:工作经历|实习经历|项目经历|教育经历|资格证书|在校经历|培训经历|获奖经历|工作经验|项目经验|个人优势)\s*[:：]?\s*$"
+)
+_SALARY_NOISE = re.compile(
+    r"GMV|业绩|销售额|营收|预算|流水|曝光|粉丝|投放|消耗|单量|产值|融资|估值|成交额|回款",
+    re.IGNORECASE,
+)
+_SALARY_SECTION_START = re.compile(r"^\s*(?:求职期望|期望职位|求职意向)(?:\s*[:：].*)?$")
+_SALARY_SECTION_END = re.compile(
+    r"^\s*(?:个人优势|工作经历|实习经历|项目经历|教育经历|资格证书|在校经历|培训经历|获奖经历|工作经验|项目经验|自我评价)\s*[:：]?\s*$"
+)
+_SALARY_UNIT_RE = r"(?:[kKwW千万]|[元块])"
+_SALARY_TAIL_RE = r"(?:\s*(?:/\s*月|每月|元\s*/\s*月|[·•*xX]\s*\d+\s*薪))?"
+_SALARY_RANGE_RE = re.compile(
+    rf"(?<![\d.])(\d+(?:\.\d+)?)\s*({_SALARY_UNIT_RE})?\s*[-~—–到至]\s*(\d+(?:\.\d+)?)\s*({_SALARY_UNIT_RE})?{_SALARY_TAIL_RE}"
+)
+_SALARY_BOUND_RE = re.compile(
+    rf"(?<![\d.])(\d+(?:\.\d+)?)\s*({_SALARY_UNIT_RE})\s*(以上|及以上|以下|以内|及以下)"
+)
+_SALARY_SINGLE_RE = re.compile(
+    rf"(?<![\d.])(\d+(?:\.\d+)?)\s*({_SALARY_UNIT_RE}){_SALARY_TAIL_RE}"
+)
+_SALARY_NEGOTIABLE_RE = re.compile(r"薪资面议|面议")
+
+
+def _to_yuan(number_text: str, unit: str | None) -> int | None:
+    value = float(number_text)
+    if unit in ("k", "K", "千"):
+        amount = round(value * 1000)
+    elif unit in ("w", "W", "万"):
+        amount = round(value * 10000)
+    elif unit in ("元", "块"):
+        amount = round(value)
+    elif value >= 1000:
+        amount = round(value)
+    else:
+        return None
+    return amount if 0 < amount <= 1_000_000 else None
+
+
+def _parse_salary_spans(line_text: str, *, strict_label: bool) -> list[tuple[int, int, tuple[int, int | None] | str]]:
+    """提取单行内的薪资区间或面议片段，返回相对行内的起止索引与归一化值。"""
+    results: list[tuple[int, int, tuple[int, int | None] | str]] = []
+    occupied: list[tuple[int, int]] = []
+
+    def overlaps(start: int, end: int) -> bool:
+        return any(start < used_end and used_start < end for used_start, used_end in occupied)
+
+    for match in _SALARY_RANGE_RE.finditer(line_text):
+        num_a, unit_a, num_b, unit_b = match.groups()
+        if not unit_b and not strict_label:
+            continue
+        if not strict_label and unit_b not in ("k", "K", "千", "w", "W", "万"):
+            continue
+        low = _to_yuan(num_a, unit_a or unit_b)
+        high = _to_yuan(num_b, unit_b)
+        if low is not None and high is not None and low <= high:
+            results.append((match.start(), match.end(), (low, high)))
+            occupied.append((match.start(), match.end()))
+
+    for match in _SALARY_BOUND_RE.finditer(line_text):
+        if overlaps(match.start(), match.end()):
+            continue
+        num, unit, bound = match.groups()
+        if not strict_label and unit not in ("k", "K", "千", "w", "W", "万"):
+            continue
+        amount = _to_yuan(num, unit)
+        if amount is None:
+            continue
+        value = (amount, None) if "上" in bound else (0, amount)
+        results.append((match.start(), match.end(), value))
+        occupied.append((match.start(), match.end()))
+
+    for match in _SALARY_SINGLE_RE.finditer(line_text):
+        if overlaps(match.start(), match.end()):
+            continue
+        num, unit = match.groups()
+        # 非显式标签行仅接受 K/千 单值，避免把“50W/10万”等业绩数字误判为期望薪资
+        if not strict_label and unit not in ("k", "K", "千"):
+            continue
+        amount = _to_yuan(num, unit)
+        if amount is not None:
+            results.append((match.start(), match.end(), (amount, amount)))
+            occupied.append((match.start(), match.end()))
+
+    for match in _SALARY_NEGOTIABLE_RE.finditer(line_text):
+        if overlaps(match.start(), match.end()):
+            continue
+        results.append((match.start(), match.end(), "negotiable"))
+        occupied.append((match.start(), match.end()))
+
+    return sorted(results, key=lambda item: item[0])
+
+
+def _extract_age_facts(sources: dict[str, str], anonymous_id: str | None, capture_status: str | None) -> list[Fact]:
+    """提取候选人自身年龄，优先显式标签与头部信息区，规避母婴/客群年龄段误抓。"""
+    facts: list[Fact] = []
+    for source, text in sources.items():
+        labeled: list[Fact] = []
+        header_hits: list[Fact] = []
+        fallback_hits: list[Fact] = []
+        in_body = False
+        for line in re.finditer(r"[^\r\n]+", text):
+            line_text = line[0]
+            if not in_body and _BODY_SECTION_HEADING.match(line_text):
+                in_body = True
+            label_match = re.search(r"(?:年龄|年纪)\s*[:：]\s*(\d{2})\s*岁?", line_text)
+            if label_match:
+                age = int(label_match[1])
+                if 16 <= age <= 99:
+                    start = line.start() + label_match.start()
+                    end = line.start() + label_match.end()
+                    evidence = Evidence(source, text[start:end], start, end, anonymous_id, "age", age,
+                                        capture_status=capture_status)
+                    labeled.append(Fact(age, evidence))
+                continue
+            if _AGE_NOISE.search(line_text):
+                continue
+            range_spans = [m.span() for m in _AGE_RANGE_DESC.finditer(line_text)]
+            for match in re.finditer(r"(?<!\d)(\d{2})\s*岁", line_text):
+                if any(match.start() < end and start < match.end() for start, end in range_spans):
+                    continue
+                age = int(match[1])
+                if not 16 <= age <= 99:
+                    continue
+                start = line.start() + match.start()
+                end = line.start() + match.end()
+                evidence = Evidence(source, text[start:end], start, end, anonymous_id, "age", age,
+                                    capture_status=capture_status)
+                if not in_body:
+                    header_hits.append(Fact(age, evidence))
+                elif _AGE_HEADER_HINT.search(line_text):
+                    fallback_hits.append(Fact(age, evidence))
+        facts.extend(labeled or header_hits or fallback_hits)
+    return facts
+
+
+def _extract_salary_facts(sources: dict[str, str], anonymous_id: str | None, capture_status: str | None) -> list[Fact]:
+    """提取求职期望薪资，按显式标签、求职期望区块、头部信息区三级优先级取证。"""
+    facts: list[Fact] = []
+    for source, text in sources.items():
+        labeled: list[Fact] = []
+        section_hits: list[Fact] = []
+        header_hits: list[Fact] = []
+        in_expect_section = False
+        in_body = False
+        for line in re.finditer(r"[^\r\n]+", text):
+            line_text = line[0]
+            label_match = re.search(r"(?:期望薪资|薪资期望|期望月薪|月薪期望|薪资要求)\s*[:：]\s*(.+)", line_text)
+            if label_match:
+                base = line.start() + label_match.start(1)
+                for s, e, value in _parse_salary_spans(label_match[1], strict_label=True):
+                    start, end = base + s, base + e
+                    evidence = Evidence(source, text[start:end], start, end, anonymous_id, "expected_salary",
+                                        value if isinstance(value, str) else f"{value[0]}-{value[1] or ''}",
+                                        capture_status=capture_status)
+                    labeled.append(Fact(value, evidence))
+                continue
+            if _SALARY_SECTION_START.match(line_text):
+                in_expect_section = True
+                if not _SALARY_NOISE.search(line_text):
+                    for s, e, value in _parse_salary_spans(line_text, strict_label=False):
+                        start, end = line.start() + s, line.start() + e
+                        evidence = Evidence(source, text[start:end], start, end, anonymous_id, "expected_salary",
+                                            value if isinstance(value, str) else f"{value[0]}-{value[1] or ''}",
+                                            capture_status=capture_status)
+                        section_hits.append(Fact(value, evidence))
+                continue
+            if _SALARY_SECTION_END.match(line_text):
+                in_expect_section = False
+                in_body = True
+                continue
+            if _SALARY_NOISE.search(line_text):
+                continue
+            if in_expect_section:
+                for s, e, value in _parse_salary_spans(line_text, strict_label=False):
+                    start, end = line.start() + s, line.start() + e
+                    evidence = Evidence(source, text[start:end], start, end, anonymous_id, "expected_salary",
+                                        value if isinstance(value, str) else f"{value[0]}-{value[1] or ''}",
+                                        capture_status=capture_status)
+                    section_hits.append(Fact(value, evidence))
+            elif not in_body:
+                for s, e, value in _parse_salary_spans(line_text, strict_label=False):
+                    start, end = line.start() + s, line.start() + e
+                    evidence = Evidence(source, text[start:end], start, end, anonymous_id, "expected_salary",
+                                        value if isinstance(value, str) else f"{value[0]}-{value[1] or ''}",
+                                        capture_status=capture_status)
+                    header_hits.append(Fact(value, evidence))
+        facts.extend(labeled or section_hits or header_hits)
+    return facts
 
 
 def _field_label(field: str) -> str:
@@ -236,6 +431,12 @@ def extract_resume_evidence(sources: dict[str, str], *, as_of: date | None = Non
                 group = Fact(major.group, replace(fact.evidence, field="major_group", value=major.group,
                                                   taxonomy_version=CATALOG_VERSION))
                 facts.setdefault("major_group", []).append(group)
+    age_facts = _extract_age_facts(sources, anonymous_id, capture_status)
+    if age_facts:
+        facts["age"] = age_facts
+    salary_facts = _extract_salary_facts(sources, anonymous_id, capture_status)
+    if salary_facts:
+        facts["expected_salary"] = salary_facts
     return ResumeEvidence(dict(sources), facts, extract_work_records(sources), as_of or date.today(),
                           observations, anonymous_id, capture_status)
 
@@ -657,8 +858,127 @@ def _evaluate_product_category(rule: Criterion, resume: ResumeEvidence, judge: S
     return unknown
 
 
+def _format_yuan(amount: int) -> str:
+    if amount % 1000 == 0:
+        return f"{amount // 1000}K"
+    if amount % 100 == 0:
+        return f"{amount / 1000:g}K"
+    return f"{amount}元"
+
+
+def _format_salary_range(low: int, high: int | None) -> str:
+    if high is None:
+        return f"{_format_yuan(low)}以上"
+    if low == 0:
+        return f"{_format_yuan(high)}以下"
+    if low == high:
+        return _format_yuan(low)
+    return f"{_format_yuan(low)}-{_format_yuan(high)}"
+
+
+def _describe_age_rule(rule: Criterion) -> str:
+    val = rule.value
+    if rule.operator == "between":
+        return f"{val[0]}-{val[1]} 岁"
+    if rule.operator == "lte":
+        return f"{val} 岁以内"
+    if rule.operator == "gte":
+        return f"{val} 岁以上"
+    if rule.operator == "gt":
+        return f"超过 {val} 岁"
+    return f"{val} 岁"
+
+
+def _describe_salary_rule(rule: Criterion) -> str:
+    val = rule.value
+    if rule.operator == "between":
+        return f"{_format_yuan(val[0])}-{_format_yuan(val[1])}"
+    if rule.operator == "lte":
+        return f"{_format_yuan(val)}以内"
+    if rule.operator == "gte":
+        return f"{_format_yuan(val)}以上"
+    if rule.operator == "gt":
+        return f"高于{_format_yuan(val)}"
+    return _format_yuan(val)
+
+
+def _salary_matches(rule: Criterion, cand_low: int, cand_high: int | None) -> bool:
+    # 默认口径：候选人期望区间与岗位要求区间存在交集即视为有谈薪空间并判 PASS
+    val = rule.value
+    if rule.operator == "between":
+        return (cand_high is None or cand_high >= val[0]) and cand_low <= val[1]
+    if rule.operator == "lte":
+        return cand_low <= val
+    if rule.operator == "gte":
+        return cand_high is None or cand_high >= val
+    if rule.operator == "gt":
+        return cand_high is None or cand_high > val
+    if rule.operator == "equals":
+        return cand_low <= val and (cand_high is None or cand_high >= val)
+    return False
+
+
+def _evaluate_age(rule: Criterion, resume: ResumeEvidence) -> Finding:
+    facts = [item for item in resume.facts.get("age", []) if type(item.value) is int]
+    evidence = list(dict.fromkeys(item.evidence for item in facts))
+    values = sorted({item.value for item in facts})
+    if not values:
+        return Finding("age", rule.value, "UNKNOWN", "未写明年龄", evidence, short_reason="未写明年龄")
+    if len(values) > 1:
+        text = "/".join(f"{v}岁" for v in values)
+        return Finding("age", rule.value, "UNKNOWN", f"年龄信息存在冲突（识别到 {text}）", evidence, short_reason="年龄信息冲突")
+    age = values[0]
+    desc = _describe_age_rule(rule)
+    matched = _matches(rule, age)
+    if matched is True:
+        return Finding("age", rule.value, "PASS", f"年龄 {age} 岁，符合 {desc}", evidence)
+    if rule.operator == "between":
+        short_reason = "年龄低于要求" if age < rule.value[0] else "年龄超出要求"
+    elif rule.operator == "lte":
+        short_reason = "年龄超出要求"
+    elif rule.operator in ("gte", "gt"):
+        short_reason = "年龄低于要求"
+    else:
+        short_reason = "年龄不符"
+    return Finding("age", rule.value, "FAIL", f"年龄 {age} 岁，不符合 {desc}", evidence, short_reason=short_reason)
+
+
+def _evaluate_expected_salary(rule: Criterion, resume: ResumeEvidence) -> Finding:
+    facts = resume.facts.get("expected_salary", [])
+    numeric = [item for item in facts if isinstance(item.value, tuple) and len(item.value) == 2]
+    negotiable = [item for item in facts if item.value == "negotiable"]
+    if not numeric:
+        if negotiable:
+            evidence = list(dict.fromkeys(item.evidence for item in negotiable))
+            return Finding("expected_salary", rule.value, "UNKNOWN", "期望薪资为面议，待核实", evidence,
+                           short_reason="薪资面议待核实")
+        return Finding("expected_salary", rule.value, "UNKNOWN", "未写明期望薪资", [], short_reason="未写明期望薪资")
+    desc = _describe_salary_rule(rule)
+    for item in numeric:
+        low, high = item.value
+        if _salary_matches(rule, low, high):
+            return Finding("expected_salary", rule.value, "PASS",
+                           f"期望薪资 {_format_salary_range(low, high)}，符合 {desc}", [item.evidence])
+    evidence = list(dict.fromkeys(item.evidence for item in numeric))
+    labels = "/".join(dict.fromkeys(_format_salary_range(item.value[0], item.value[1]) for item in numeric))
+    if rule.operator == "lte" or (rule.operator == "between" and all(item.value[0] > rule.value[1] for item in numeric)):
+        short_reason = "期望薪资偏高"
+    elif rule.operator in ("gte", "gt") or (
+        rule.operator == "between" and all(item.value[1] is not None and item.value[1] < rule.value[0] for item in numeric)
+    ):
+        short_reason = "期望薪资偏低"
+    else:
+        short_reason = "期望薪资不符"
+    return Finding("expected_salary", rule.value, "FAIL", f"期望薪资 {labels}，不符合 {desc}", evidence,
+                   short_reason=short_reason)
+
+
 def _deterministic(rule: Criterion, resume: ResumeEvidence, judge: SemanticJudge | None = None,
                    *, llm_client=None, web_search=None, cache_path=None) -> Finding:
+    if rule.field == "age":
+        return _evaluate_age(rule, resume)
+    if rule.field == "expected_salary":
+        return _evaluate_expected_salary(rule, resume)
     if rule.field == "product_category":
         return _evaluate_product_category(rule, resume, judge, llm_client=llm_client,
                                           web_search=web_search, cache_path=cache_path)
@@ -1077,6 +1397,8 @@ def evaluate_condition(
             return Finding(condition.field, condition.value, "UNKNOWN", "院校要求待人工核实")
     if condition.field == "school" and condition.operator == "verify" and condition.value == DOUBLE_FIRST_CLASS:
         return _evaluate_school(condition, resume)
+    if condition.field in {"age", "expected_salary"}:
+        return _deterministic(condition, resume)
     if condition.field == "product_category":
         return _deterministic(condition, resume, judge, llm_client=llm_client,
                               web_search=web_search, cache_path=cache_path)

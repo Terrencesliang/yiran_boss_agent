@@ -293,7 +293,7 @@ class TaskSnapshots:
             "tools": lambda: op in {"equals", "one_of", "has_any"} and all(isinstance(item, str) for item in values),
             "product_category": lambda: op in {"equals", "one_of", "has_any"} and all(isinstance(item, str) and item.strip() for item in values),
         }
-        if field in {"experience_months", "hr_experience_months"}:
+        if field in {"experience_months", "hr_experience_months", "age", "expected_salary"}:
             return  # load_preview_task validates operators and non-negative values.
         if field not in allowed or not allowed[field]():
             raise ValueError("人工修改包含不支持的条件")

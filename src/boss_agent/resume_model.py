@@ -95,8 +95,8 @@ def _catalog_reference(prompt_sources: dict[str, str]) -> dict:
 def recognize_resume(sources, request_model, requirements=(), *, allow_partial: bool = False, resume=None):
     prompt_sources = {key: re.sub(r"(?<!\d)\d{1,3}\s*岁", lambda match: "█"*len(match[0]), value[:16000])
                       for key, value in sources.items()}
-    # 模型只提取院校原文，名单归属由本地规则核定。旧快照的整句豁免也不请求 AI 裁决。
-    requirements = [rule for rule in requirements if rule.field != "school" and not (
+    # 模型只提取院校原文，名单归属由本地规则核定；年龄与期望薪资走本地确定性数值比对。
+    requirements = [rule for rule in requirements if rule.field not in {"school", "age", "expected_salary"} and not (
         rule.field in {"job_related_requirement", "job_related_preference"} and "双一流" in str(rule.value)
     )]
     need_duration = any(is_duration_field(rule.field) for rule in requirements)

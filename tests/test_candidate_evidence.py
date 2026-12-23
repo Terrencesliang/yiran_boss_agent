@@ -289,7 +289,7 @@ def test_report_distinguishes_missing_major_from_known_outside_scope_and_masks_p
     result = build("姓名：模拟姓名\n年龄：25\n电话：13800000000\n学历：本科\n专业：通信工程")
     assert result["major_scope_checks"][0]["observations"][0]["status"] == "OUTSIDE_SCOPE"
     assert all("模拟姓名" not in ref["quote"] and "13800000000" not in ref["quote"]
-               and "年龄" not in ref["quote"] for ref in result["evidence"].values())
+               for ref in result["evidence"].values())
 
 
 def test_employment_types_headings_and_stable_identity():

@@ -8,8 +8,8 @@ from boss_agent.task_schema import MULTI_VALUE_FIELDS, ConditionGroup, Criterion
 
 SENSITIVE = re.compile(
     r"性别|女生|男生|女性|男性|女士|男士|限男|限女|男女|只要[男女]|仅限[男女]|[男女](?:优先|不限|性|士|生)|"
-    r"(?<![\w])[男女](?![\w])|年龄|\d+\s*岁|婚育|婚姻|已婚|未婚|未育|生育|孕|民族|种族|宗教|"
-    r"残疾|健康状况|户籍|籍贯|gender|sex\b|\bage\b|male\b|marital",
+    r"(?<![\w])[男女](?![\w])|婚育|婚姻|已婚|未婚|未育|生育|孕|民族|种族|宗教|"
+    r"残疾|健康状况|户籍|籍贯|gender|sex\b|male\b|marital",
     re.IGNORECASE,
 )
 
@@ -62,7 +62,7 @@ def _conjunction_conflicts(conditions: list) -> list[str]:
                 pending[0:0] = rule.conditions
             continue
         field = rule.field
-        if field in {"hr_experience_months", "experience_months"} or field.startswith("experience_months:"):
+        if field in {"hr_experience_months", "experience_months", "age", "expected_salary"} or field.startswith("experience_months:"):
             low, exclusive, high = duration_limits.get(field, (0, False, None))
             if rule.operator == "between" and (not isinstance(rule.value, list) or len(rule.value) != 2):
                 blockers.append(f"invalid_{field}")

@@ -1,6 +1,7 @@
 const editorFields={
   education_level:"最低学历",major_group:"专业范围",major:"具体专业",hr_experience_months:"人力资源经验",
-  experience_months:"工作经验",product_category:"筛选类目",job_related_requirement:"必备经历",job_related_preference:"优先经历",
+  experience_months:"工作经验",age:"年龄",expected_salary:"期望薪资",product_category:"筛选类目",
+  job_related_requirement:"必备经历",job_related_preference:"优先经历",
 };
 const degreeOptions={secondary:"中专",associate:"大专",bachelor:"本科",master:"硕士",doctorate:"博士"};
 const listOptions=(entries,selected)=>entries.map(([value,label])=>'<option value="'+escape(value)+'"'+
@@ -27,9 +28,13 @@ function conditionEditor() {
   const groups=[...new Set(Object.values(state.catalog?.groups || {}))];
   const select=(path,property,items,value,label)=>'<label>'+label+'<select data-editor-path="'+path+'" data-property="'+property+'">'+
     listOptions(items,value)+'</select></label>';
-  const input=(path,property,value,label,type="text")=>'<label>'+label+'<input data-editor-path="'+path+
-    '" data-property="'+property+'" type="'+type+'" '+(type==="number"?'min="0" max="1200" step="1" ':'')+
-    'value="'+escape(value ?? "")+'" required></label>';
+  const input=(path,property,value,label,type="text",attrs=null)=>{
+    const bounds=type==="number"
+      ?'min="'+escape(attrs?.min ?? 0)+'" max="'+escape(attrs?.max ?? 1200)+'" step="'+escape(attrs?.step ?? 1)+'" ':'';
+    return '<label>'+label+'<input data-editor-path="'+path+
+      '" data-property="'+property+'" type="'+type+'" '+bounds+
+      'value="'+escape(value ?? "")+'" required></label>';
+  };
   const renderNode=(item,path,level)=>{
     const outer=level===0?'<button class="button subtle" type="button" data-editor-move="'+path+'">'+
       (path.startsWith("hard.")?"移到优先条件":"设为硬性要求")+'</button>':'';
@@ -52,6 +57,16 @@ function conditionEditor() {
       controls=select(path,"operator",[["between","区间"],["lte","最多"],["gte","至少"],["gt","超过"],["equals","等于"]],item.operator,"年限口径");
       controls+=item.operator==="between"?input(path,"lower",item.value[0],"最少月数","number")+
         input(path,"upper",item.value[1],"最多月数","number"):input(path,"number",item.value,"月数","number");
+    } else if(item.field==="age") {
+      const ageAttrs={min:16,max:99,step:1};
+      controls=select(path,"operator",[["between","区间"],["lte","不超过"],["gte","至少"],["gt","超过"],["equals","等于"]],item.operator,"年龄口径");
+      controls+=item.operator==="between"?input(path,"lower",item.value[0],"最小年龄（岁）","number",ageAttrs)+
+        input(path,"upper",item.value[1],"最大年龄（岁）","number",ageAttrs):input(path,"number",item.value,"年龄（岁）","number",ageAttrs);
+    } else if(item.field==="expected_salary") {
+      const salaryAttrs={min:1,max:1000000,step:500};
+      controls=select(path,"operator",[["between","区间"],["lte","不超过"],["gte","至少"],["gt","超过"],["equals","等于"]],item.operator,"薪资口径");
+      controls+=item.operator==="between"?input(path,"lower",item.value[0],"最低期望（元/月）","number",salaryAttrs)+
+        input(path,"upper",item.value[1],"最高期望（元/月）","number",salaryAttrs):input(path,"number",item.value,"期望薪资（元/月）","number",salaryAttrs);
     } else if(["job_related_requirement","job_related_preference"].includes(item.field) && item.operator==="verify") {
       controls=input(path,"value",item.value,"经历说明");
     } else {
@@ -104,7 +119,17 @@ function syncEditor(event) {
   const item=siblings[index], property=target.dataset.property;
   if(property==="operator") {
     if(Array.isArray(item.value) && target.value!=="between")item.value=item.value[1];
-    else if(!Array.isArray(item.value) && target.value==="between")item.value=[0,item.value];
+    else if(!Array.isArray(item.value) && target.value==="between") {
+      if(item.field==="age") {
+        const current=Number(item.value) || 35;
+        item.value=[Math.max(16,Math.min(25,current)),Math.min(99,Math.max(current,16))];
+      } else if(item.field==="expected_salary") {
+        const current=Math.max(1000,Number(item.value) || 15000);
+        item.value=[Math.max(1000,Math.round(current*0.7)),current];
+      } else {
+        item.value=[0,item.value];
+      }
+    }
     item.operator=target.value;
     if(event.type==="change" && !item.conditions)updatePlanResult();
   } else if(property==="categories") {
@@ -187,7 +212,8 @@ function handleEditorClick(data) {
   else if(Object.hasOwn(data,"editorInsert")) {
     const field=$("#editor-add-field").value;
     const defaults={education_level:["gte","bachelor"],major_group:["equals",""],major:["equals",""],product_category:["has_any",[]],
-      hr_experience_months:["between",[0,12]],experience_months:["between",[0,12]],job_related_requirement:["verify",""]};
+      hr_experience_months:["between",[0,12]],experience_months:["between",[0,12]],age:["between",[25,35]],
+      expected_salary:["lte",15000],job_related_requirement:["verify",""]};
     let [operator,value]=defaults[field];
     edit[edit.addTo].push({field:field==="job_related_requirement" && edit.addTo==="soft"?"job_related_preference":field,
       operator,value,source:"人工修订"});
@@ -208,6 +234,24 @@ function editedConditions(form) {
     if(item.field==="product_category" && (item.operator!=="has_any" || !Array.isArray(item.value) ||
         !item.value.length || item.value.some(name=>typeof name!=="string" || !name.trim())))
       throw new Error("筛选类目需使用 has_any，且至少填写一个类目名称。");
+    if(item.field==="age") {
+      const values=item.operator==="between"?item.value:[item.value];
+      if(!Array.isArray(values) || (item.operator==="between" && values.length!==2) ||
+          values.some(value=>!Number.isInteger(value) || value<16 || value>99))
+        throw new Error("年龄必须是 16 到 99 之间的整数。");
+      if(item.operator==="between" && values[0]>values[1])
+        throw new Error("最小年龄不能大于最大年龄。");
+      return;
+    }
+    if(item.field==="expected_salary") {
+      const values=item.operator==="between"?item.value:[item.value];
+      if(!Array.isArray(values) || (item.operator==="between" && values.length!==2) ||
+          values.some(value=>!Number.isInteger(value) || value<1 || value>1000000))
+        throw new Error("期望薪资必须是 1 到 1000000 之间的正整数（元/月）。");
+      if(item.operator==="between" && values[0]>values[1])
+        throw new Error("最低期望薪资不能大于最高期望薪资。");
+      return;
+    }
     if(item.operator==="between" && (!Array.isArray(item.value) || item.value.length!==2 ||
         item.value.some(value=>!Number.isInteger(value) || value<0) || item.value[0]>item.value[1]))
       throw new Error("最少月数不能大于最多月数，且必须是非负整数。");

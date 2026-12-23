@@ -158,6 +158,7 @@ const topicFallbackNames={
   education_level:"学历",education_mode:"全日制",major:"专业",major_group:"专业",school:"院校",
   graduation_year:"毕业届别",education_start_year:"入学年份",graduate_status:"应届身份",
   hr_experience_months:"人力资源年限",hands_on_tools:"实操工具",product_category:"类目经验",
+  age:"年龄",expected_salary:"期望薪资",
   industry_experience:"行业经验",tools:"工具",skills:"技能",certificates:"证书",
   project_experience:"项目经历",project_outcomes:"项目成果",custom_ability:"岗位能力",
   job_related_requirement:"岗位条件",job_related_preference:"加分项",resume_keywords:"关键词",
@@ -785,7 +786,17 @@ function timelinePanel(data,evidence,fragments) {
 }
 const expectedLabels={full_time:"全日制",part_time:"非全日制",secondary:"中专",bachelor:"本科",associate:"大专",master:"硕士",doctorate:"博士"};
 const extraFieldNames={job_related_requirement:"岗位相关要求",job_related_preference:"加分项",school:"院校",
+  age:"年龄",expected_salary:"期望薪资",
   resume_keywords:"关键词",industry_experience:"行业经验",experience_months:"相关经验",product_category:"筛选类目"};
+// 复核页可能单独加载，自带薪资格式化回退避免强依赖 app.js
+function reviewFormatSalary(amount) {
+  if(typeof formatSalaryYuan==="function") return formatSalaryYuan(amount);
+  const num=Number(amount);
+  if(!Number.isFinite(num)) return String(amount ?? "");
+  if(num%1000===0) return (num/1000)+"K";
+  if(num%100===0) return (num/1000)+"K";
+  return num+"元";
+}
 function cleanValue(value) {
   return String(value ?? "").replace(/^[:：]\s*/,"").replace(/\s+/g," ").trim();
 }
@@ -805,6 +816,18 @@ function candidateRequirement(item,rule) {
   const value=item.expected ?? rule?.value;
   const labels=Array.isArray(value)?value:[value];
   if(base==="product_category")return name+"："+labels.map(cleanValue).join(" 或 ");
+  if(base==="age") {
+    const op=rule?.operator || (Array.isArray(value)?"between":"equals");
+    const prefix={gt:"超过 ",gte:"至少 ",lte:"最多 ",equals:""}[op] || "";
+    const text=Array.isArray(value)?value.join(" 至 "):value;
+    return name+"："+prefix+text+" 岁";
+  }
+  if(base==="expected_salary") {
+    const op=rule?.operator || (Array.isArray(value)?"between":"equals");
+    const prefix={gt:"超过 ",gte:"至少 ",lte:"最多 ",equals:""}[op] || "";
+    const text=Array.isArray(value)?value.map(reviewFormatSalary).join(" 至 "):reviewFormatSalary(value);
+    return name+"："+prefix+text;
+  }
   const expected=labels.map(value=>expectedLabels[cleanValue(value)] || reviewDisplay(cleanValue(value)));
   if(base==="experience_months" || item.duration) {
     const op=item.duration?.operator || rule?.operator;

@@ -103,9 +103,9 @@ def test_incomplete_or_conflicting_tasks_do_not_become_ready(text, blocker):
 
 def test_sensitive_requirements_cannot_filter_or_rank():
     task = parse_recruitment_task("职位：运营助理，本科，只要女，女生优先，年龄25岁")
-    assert values(task.hard_filters) == {"education_level": "bachelor"}
+    assert values(task.hard_filters) == {"education_level": "bachelor", "age": 25}
     assert task.soft_preferences == []
-    assert len(task.unsupported_conditions) == 3
+    assert len(task.unsupported_conditions) == 2
     assert "unsupported_conditions" in task_blockers(task)
 
 

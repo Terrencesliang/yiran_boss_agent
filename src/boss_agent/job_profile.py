@@ -81,6 +81,19 @@ def load_condition(value: Any, depth: int = 0) -> Condition:
         years = expected if type(expected) is list else [expected]
         if operator not in {"equals", "one_of"} or any(type(year) is not int or not 1900 <= year <= 2099 for year in years):
             raise ValueError("invalid_graduation_year")
+    # 年龄与期望薪资统一使用数值比较运算符，避免写入非法的字符串区间
+    if name == "age":
+        ages = expected if type(expected) is list else [expected]
+        if operator not in {"equals", "gt", "gte", "lte", "between"} or any(
+            type(age) is not int or not 16 <= age <= 99 for age in ages
+        ):
+            raise ValueError("invalid_age")
+    if name == "expected_salary":
+        amounts = expected if type(expected) is list else [expected]
+        if operator not in {"equals", "gt", "gte", "lte", "between"} or any(
+            type(amount) is not int or not 0 < amount <= 1_000_000 for amount in amounts
+        ):
+            raise ValueError("invalid_expected_salary")
     # 校验可选条件权重与必选红线标记
     weight = value.get("weight", 1)
     if type(weight) is not int or weight < 1:
