@@ -411,7 +411,7 @@ function renderRun(item=selectedRun(), inline=false) {
   if (item.action.startsWith("new-greeting-") && item.result) {
     const result=item.result;
     const reasons={dry_run:"待筛选",candidate_precheck_skipped:"候选人信息待复核",conversation_not_ready:"会话身份未核实",
-      resume_already_requested_or_present:"已沟通过简历",online_resume_not_found:"没有在线简历入口",resume_not_captured:"未读到简历",resume_panel_not_reset:"上一份简历未关闭，无法确认当前简历",
+      resume_already_requested_or_present:"会话中已有简历请求或附件",online_resume_not_found:"没有在线简历入口",resume_not_captured:"未读到简历",resume_panel_not_reset:"上一份简历未关闭，无法确认当前简历",
       llm_error_no_auto_send:"模型未给出有效结果",criteria_low_confidence:"匹配证据不足",criteria_not_met:"未满足要求",
       reply_not_prepared:"未能核实会话或填写回复",already_replied:"已发送相同回复",send_failed:"发送未确认"};
     const ruleLabels={strict_all:"全部条件满足",strict_core:"核心要求全部满足",weighted:"核心达标＋加分项补足",matrix:"智能矩阵权重"};

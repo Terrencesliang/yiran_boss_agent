@@ -2702,19 +2702,22 @@ def _month_index(year: int, month: int) -> int:
 
 
 def _conversation_has_resume_request_or_attachment(conversation: dict[str, Any]) -> bool:
-    markers = [
-        "\u6c42\u7b80\u5386",
-        "\u8fd9\u662f\u6211\u7684\u7b80\u5386",
-        "\u6211\u7684\u7b80\u5386",
+    # 只认 BOSS 系统提示或系统简历卡片，不扫描候选人/自己自由输入的聊天文本：
+    # 候选人寒暄「看看我的简历」、自己说过「求简历」都曾误触发，导致判完匹配度却被跳过不发送。
+    system_markers = (
         "\u7b80\u5386\u8bf7\u6c42\u5df2\u53d1\u9001",
         "\u5bf9\u65b9\u60f3\u53d1\u9001\u9644\u4ef6\u7b80\u5386",
         "\u70b9\u51fb\u9884\u89c8\u9644\u4ef6\u7b80\u5386",
+        "\u5df2\u53d1\u9001\u9644\u4ef6\u7b80\u5386",
         "\u9644\u4ef6\u7b80\u5386",
-    ]
-    return any(
-        any(marker in (message.get("text") or "") for marker in markers)
-        for message in conversation.get("messages", [])
     )
+    for message in conversation.get("messages", []):
+        if message.get("direction") != "system":
+            continue
+        text = str(message.get("text") or "").strip()
+        if any(marker in text for marker in system_markers):
+            return True
+    return False
 
 
 def _conversation_has_outbound_resume_request_text(conversation: dict[str, Any], message: str) -> bool:
