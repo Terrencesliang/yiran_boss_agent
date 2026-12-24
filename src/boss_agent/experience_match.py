@@ -75,6 +75,14 @@ def expand_terms(keywords: list[str]) -> list[str]:
     return list(dict.fromkeys(term.lower() for term in terms if term))
 
 
+# BOSS 聊天页侧栏里的沟通记录/入口文案（非简历内容），出现时另起 other_meta 段，
+# 避免其中的岗位名（如「[销售助理跟单（美妆+电商分销）双休]」）被当成候选人自己的经历。
+_COMMUNICATION_META_PATTERN = re.compile(
+    r"^(?:同事沟通进度|我的沟通进度|Ta向\s*\S+\s*发起沟通|发起沟通|合作专享|牛人分析器|"
+    r"^\d{1,2}月\d{1,2}日\s*沟通的职位)"
+)
+
+
 def split_sections(text: str) -> list[tuple[str, str]]:
     """按常见简历标题切段；只把“短标题行”当标题，避免正文里出现标题词就误切。"""
     lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
@@ -86,10 +94,19 @@ def split_sections(text: str) -> list[tuple[str, str]]:
         ("skill", ("专业技能", "技能特长", "技能", "技术栈", "擅长")),
         ("intent", ("求职意向", "期望职位", "期望行业", "期望城市", "最近关注", "自我评价", "个人优势")),
         ("education", ("教育经历", "教育背景", "教育")),
+        ("other_meta", ("同事沟通进度", "我的沟通进度", "合作专享", "牛人分析器")),
     )
     sections: list[tuple[str, list[str]]] = []
     current = ("work", [])
+    in_meta = False
     for line in lines:
+        # 沟通记录块一旦开始，后续直到下一个正式标题前都归入 other_meta
+        if _COMMUNICATION_META_PATTERN.match(line):
+            if current[1]:
+                sections.append((current[0], current[1]))
+            current = ("other_meta", [])
+            in_meta = True
+            continue
         matched = None
         for kind, names in headings:
             for name in names:
@@ -102,6 +119,7 @@ def split_sections(text: str) -> list[tuple[str, str]]:
             if current[1]:
                 sections.append((current[0], current[1]))
             current = (matched[0], [])
+            in_meta = False
             if matched[1]:
                 current[1].append(matched[1])
             continue
