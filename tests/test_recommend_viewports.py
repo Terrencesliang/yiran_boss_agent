@@ -253,6 +253,138 @@ console.log(JSON.stringify({{overlayOut, overlayScrollTop, shortDownOut, shortTo
     assert payload["shortTopOut"] == {"advanced": True, "reason": ""}
 
 
+def test_preview_runs_llm_concurrently_during_collection_and_preserves_heartbeats(tmp_path):
+    import threading
+    import time
+
+    cards = [{"candidateId": "c1", "cardIndex": 0}, {"candidateId": "c2", "cardIndex": 1}]
+    write_mock_data(tmp_path, cards, {
+        "c1": detail("c1", "学历：本科\n工作经历：负责天猫运营"),
+        "c2": detail("c2", "学历：本科\n工作经历：负责淘宝运营"),
+    })
+    client = ChromeDebugClient("http://localhost:9222", tmp_path)
+
+    first_llm_started = threading.Event()
+    saw_overlap_on_second_open = False
+    original_open = client.open_recommend_candidate
+
+    def tracked_open(candidate_id, *args, **kwargs):
+        nonlocal saw_overlap_on_second_open
+        if candidate_id == "c2":
+            saw_overlap_on_second_open = first_llm_started.wait(timeout=1.0)
+        return original_open(candidate_id, *args, **kwargs)
+
+    client.open_recommend_candidate = tracked_open
+
+    def slow_model(payload):
+        if "天猫运营" in str(payload.get("resume")):
+            first_llm_started.set()
+            time.sleep(0.05)
+        return json.dumps({"education": [], "work": [], "decisions": []})
+
+    heartbeats = []
+    result = run_recommend_preview(
+        client,
+        parse_recruitment_task("岗位：运营，本科，最多检查2份简历"),
+        resume_model=slow_model,
+        progress=lambda **update: heartbeats.append(update),
+    )
+
+    assert saw_overlap_on_second_open is True
+    assert result["summary"]["checked"] == 2
+    ranking_candidates = [item.get("candidate") for item in heartbeats if item.get("phase") == "ranking" and item.get("candidate")]
+    assert ranking_candidates == ["c1", "c2", "c1", "c2"]
+
+    # 验证取消异常能中断并正确收尾后台线程池
+    class RunCancelled(Exception):
+        pass
+
+    cancel_client = ChromeDebugClient("http://localhost:9222", tmp_path)
+    def cancel_on_second(phase=None, checked=0, candidate=None, **kw):
+        if phase == "collect" and candidate == "c2":
+            raise RunCancelled("stopped")
+
+    with pytest.raises(RunCancelled):
+        run_recommend_preview(
+            cancel_client,
+            parse_recruitment_task("岗位：运营，本科，最多检查2份简历"),
+            resume_model=lambda payload: json.dumps({"education": [], "work": [], "decisions": []}),
+            progress=cancel_on_second,
+        )
+
+
+def test_collect_current_view_enforces_min_dwell_and_skips_redundant_close(monkeypatch):
+    from boss_agent.recommend_preview import CaptureBatch, _collect_current_view
+
+    events: list[str] = []
+    sleeps: list[float] = []
+
+    class TwoCardClient:
+        mock_dir = None
+
+        def capture_recommend_candidates(self, **kw):
+            return {"candidates": [
+                {"candidateId": "geek-1", "candidateName": "甲"},
+                {"candidateId": "geek-2", "candidateName": "乙"},
+            ]}
+
+        def close_recommend_detail(self, url_contains):
+            events.append("close")
+            return {"closed": True, "verifiedClosed": True, "after": {"detailOpen": False}}
+
+        def open_recommend_candidate(self, candidate_id, **kw):
+            events.append(f"open:{candidate_id}")
+            return {"opened": True, "candidateId": candidate_id}
+
+        def capture_candidate_resume(self, url_contains, *, expected_candidate_id=None, on_heartbeat=None):
+            events.append(f"capture:{expected_candidate_id}")
+            ocr = "甲 教育经历 示例大学 本科" if expected_candidate_id == "geek-1" else "乙 教育经历 另一大学 硕士"
+            return {
+                "detailOpen": True,
+                "captureStatus": "ready",
+                "detailCandidateId": expected_candidate_id,
+                "fullDomText": "收藏\n转发\n打招呼",
+                "ocrText": ocr,
+            }
+
+    monkeypatch.setenv("BOSS_AGENT_MIN_DETAIL_DWELL_MIN", "6.0")
+    monkeypatch.setenv("BOSS_AGENT_MIN_DETAIL_DWELL_MAX", "6.0")
+    monkeypatch.setenv("BOSS_AGENT_CANDIDATE_DELAY_MIN", "2.0")
+    monkeypatch.setenv("BOSS_AGENT_CANDIDATE_DELAY_MAX", "2.0")
+    monkeypatch.setattr("boss_agent.recommend_preview.time.monotonic", lambda: 100.0)
+    monkeypatch.setattr(
+        "boss_agent.recommend_preview.time.sleep",
+        lambda seconds: (events.append(f"sleep:{seconds:.1f}"), sleeps.append(seconds)),
+    )
+
+    batch = CaptureBatch()
+    _collect_current_view(
+        TwoCardClient(),
+        batch,
+        budget=2,
+        url_contains="/web/chat/recommend",
+        job_id="job-1",
+        delay=0,
+    )
+
+    # 第 2 人开头跳过重复 close，仅在开批前与每人结束各调用一次 close；且每人在关窗前补足 6s 最低驻留
+    assert events == [
+        "close",
+        "open:geek-1",
+        "capture:geek-1",
+        "sleep:6.0",
+        "close",
+        "sleep:2.0",
+        "open:geek-2",
+        "capture:geek-2",
+        "sleep:6.0",
+        "close",
+        "sleep:2.0",
+    ]
+    assert len(batch.observed) == 2
+    assert sleeps == [6.0, 2.0, 6.0, 2.0]
+
+
 def test_preview_reports_stage_and_current_index(tmp_path):
     cards = [{"candidateId": "c1", "cardIndex": 0}, {"candidateId": "c2", "cardIndex": 1}]
     write_mock_data(tmp_path, cards, {

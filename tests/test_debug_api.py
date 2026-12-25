@@ -3079,17 +3079,53 @@ def test_capture_recommend_canvas_ocr_uses_wheel_and_clip_screenshot_without_to_
         lambda seg, tesseract: {"status": "ok", "scrollTop": seg["scrollTop"], "text": f"工作经历\n第{seg['scrollTop']}段"},
     )
 
+    monkeypatch.setattr("boss_agent.chrome_debug.random.random", lambda: 0.1)
     result = client._capture_recommend_canvas_ocr("ws://mock")
 
     assert result["status"] == "ok"
     assert result["segmentCount"] == 2
     assert len(clips) == 2
-    # 应包含一次向下翻页滚动，以及触底后一次向上回滚至简历中部（35%-55%）
+    # 命中 30% 概率时包含一次向下翻页滚动，以及触底后一次向上回滚至简历中部（35%-55%）
     assert len(wheels) == 2
     assert wheels[0][0] == 650.0 and wheels[0][1] == 350.0 and wheels[0][2] >= 160.0
     assert wheels[1][0] == 650.0 and wheels[1][1] == 350.0
     assert -260.0 <= wheels[1][2] <= -180.0
     assert result["scrollContainer"]["positions"] == [0, 400]
+
+    # 未命中回滚概率时仅向下滚动一次，不执行触底回滚
+    views_no_back = iter([
+        {
+            "found": True,
+            "width": 800,
+            "height": 1200,
+            "clip": {"x": 300.0, "y": 100.0, "width": 700.0, "height": 500.0},
+            "scrollContainer": {
+                "scrollTop": 0,
+                "scrollHeight": 900,
+                "clientHeight": 500,
+                "wheelTarget": {"x": 650.0, "y": 350.0, "width": 700.0, "height": 500.0},
+            },
+        },
+        {
+            "found": True,
+            "width": 800,
+            "height": 1200,
+            "clip": {"x": 300.0, "y": 100.0, "width": 700.0, "height": 500.0},
+            "scrollContainer": {
+                "scrollTop": 400,
+                "scrollHeight": 900,
+                "clientHeight": 500,
+                "wheelTarget": {"x": 650.0, "y": 350.0, "width": 700.0, "height": 500.0},
+            },
+        },
+    ])
+    wheels.clear()
+    monkeypatch.setattr(client, "_evaluate_json", lambda ws, expr, timeout=10: next(views_no_back))
+    monkeypatch.setattr("boss_agent.chrome_debug.random.random", lambda: 0.9)
+    res_no_back = client._capture_recommend_canvas_ocr("ws://mock")
+    assert res_no_back["status"] == "ok"
+    assert len(wheels) == 1
+    assert wheels[0][2] >= 160.0
 
 
 def test_dispatch_human_mouse_wheel_emits_moves_and_split_wheel_ticks(monkeypatch) -> None:
@@ -3112,7 +3148,7 @@ def test_dispatch_human_mouse_wheel_emits_moves_and_split_wheel_ticks(monkeypatc
     wheel_events = [params for method, params in events if method == "Input.dispatchMouseEvent" and params["type"] == "mouseWheel"]
     move_events = [params for method, params in events if method == "Input.dispatchMouseEvent" and params["type"] == "mouseMoved"]
     assert len(move_events) >= 6
-    assert 8 <= len(wheel_events) <= 18
+    assert 5 <= len(wheel_events) <= 10
     assert abs(sum(item["deltaY"] for item in wheel_events) - 360.0) < 0.05
     fake_ws.close.assert_called_once()
 
@@ -3125,7 +3161,8 @@ def test_recommend_preview_human_delay_defaults_to_2_seconds(monkeypatch) -> Non
     client = ChromeDebugClient(endpoint="http://127.0.0.1:9222")
 
     samples = [_human_delay(client) for _ in range(20)]
-    assert all(value == 2.0 for value in samples)
+    assert all(1.5 <= value <= 3.0 for value in samples)
+    assert len(set(round(value, 4) for value in samples)) > 1
 
 
 def test_collect_current_view_closes_detail_before_waiting_for_unqualified_candidate(monkeypatch) -> None:
@@ -3160,9 +3197,15 @@ def test_collect_current_view_closes_detail_before_waiting_for_unqualified_candi
                 "fullDomText": "张三 本科 3年工作经历 期望职位 运营 2021-2024 某公司 运营专员 负责店铺日常运营与活动策划 2017-2021 某大学 工商管理 本科",
             }
 
-    monkeypatch.setattr("boss_agent.recommend_preview.time.sleep", lambda seconds: events.append(f"sleep:{seconds}"))
+    sleep_durations: list[float] = []
+    monkeypatch.setattr(
+        "boss_agent.recommend_preview.time.sleep",
+        lambda seconds: (events.append("sleep"), sleep_durations.append(seconds)),
+    )
     monkeypatch.delenv("BOSS_AGENT_CANDIDATE_DELAY_MIN", raising=False)
     monkeypatch.delenv("BOSS_AGENT_CANDIDATE_DELAY_MAX", raising=False)
+    monkeypatch.delenv("BOSS_AGENT_MIN_DETAIL_DWELL_MIN", raising=False)
+    monkeypatch.delenv("BOSS_AGENT_MIN_DETAIL_DWELL_MAX", raising=False)
 
     batch = CaptureBatch()
     _collect_current_view(
@@ -3175,7 +3218,26 @@ def test_collect_current_view_closes_detail_before_waiting_for_unqualified_candi
         on_candidate=lambda _batch, _candidate: events.append("evaluate_unqualified"),
     )
 
-    assert events == ["close", "open", "capture", "evaluate_unqualified", "close", "sleep:2.0"]
+    assert events == ["close", "open", "capture", "evaluate_unqualified", "sleep", "close", "sleep"]
+    assert 5.0 <= sleep_durations[0] <= 8.6
+    assert 1.5 <= sleep_durations[1] <= 3.0
+
+    # 关闭最低驻留后直接关窗并在列表页随机等待
+    events.clear()
+    sleep_durations.clear()
+    monkeypatch.setenv("BOSS_AGENT_MIN_DETAIL_DWELL_MAX", "0")
+    batch2 = CaptureBatch()
+    _collect_current_view(
+        FakeClient(),
+        batch2,
+        budget=1,
+        url_contains="/web/chat/recommend",
+        job_id="job-1",
+        delay=0,
+        on_candidate=lambda _batch, _candidate: events.append("evaluate_unqualified"),
+    )
+    assert events == ["close", "open", "capture", "evaluate_unqualified", "close", "sleep"]
+    assert 1.5 <= sleep_durations[0] <= 3.0
 
 
 def test_close_recommend_detail_expression_excludes_greet_button_overlap() -> None:

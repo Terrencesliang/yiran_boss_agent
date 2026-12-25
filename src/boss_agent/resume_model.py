@@ -92,9 +92,17 @@ def _catalog_reference(prompt_sources: dict[str, str]) -> dict:
     return reference
 
 
+# 仅依赖本地确定性数值规则判断、无需调用大模型的字段集合
+_PURE_DETERMINISTIC_FIELDS = frozenset({"age", "expected_salary"})
+
+
 def recognize_resume(sources, request_model, requirements=(), *, allow_partial: bool = False, resume=None):
-    prompt_sources = {key: re.sub(r"(?<!\d)\d{1,3}\s*岁", lambda match: "█"*len(match[0]), value[:16000])
-                      for key, value in sources.items()}
+    # 跳过空或纯空白来源，避免向模型发送无意义的空字段
+    prompt_sources = {
+        key: re.sub(r"(?<!\d)\d{1,3}\s*岁", lambda match: "█" * len(match[0]), value[:16000])
+        for key, value in sources.items()
+        if isinstance(value, str) and value.strip()
+    }
     # 模型只提取院校原文，名单归属由本地规则核定；年龄与期望薪资走本地确定性数值比对。
     requirements = [rule for rule in requirements if rule.field not in {"school", "age", "expected_salary"} and not (
         rule.field in {"job_related_requirement", "job_related_preference"} and "双一流" in str(rule.value)
@@ -311,11 +319,61 @@ def _dedupe_requirements(requirements):
     return ordered
 
 
+def _deterministic_short_circuit(resume, task, extra_requirements=()) -> bool:
+    """用本地确定性规则提前判断是否无需调用大模型（纯确定性任务或核心已确定淘汰）。"""
+    from boss_agent.recommendation import _condition_must_pass, _condition_weight
+    from boss_agent.rule_engine import evaluate_condition
+    from boss_agent.task_schema import iter_criteria
+
+    all_reqs = [
+        *(leaf for condition in task.hard_filters for leaf in iter_criteria(condition)),
+        *(leaf for condition in task.soft_preferences for leaf in iter_criteria(condition)),
+        *extra_requirements,
+    ]
+    if all_reqs and all(rule.field in _PURE_DETERMINISTIC_FIELDS for rule in all_reqs):
+        return True
+    if not task.hard_filters:
+        return False
+
+    failed_indices: set[int] = set()
+    for index, rule in enumerate(task.hard_filters):
+        leaves = list(iter_criteria(rule))
+        if leaves and all(leaf.field in _PURE_DETERMINISTIC_FIELDS for leaf in leaves):
+            if evaluate_condition(rule, resume).status == "FAIL":
+                failed_indices.add(index)
+    if not failed_indices:
+        return False
+
+    mode = getattr(task, "decision_mode", "strict_all")
+    if mode in ("strict_all", "strict_core"):
+        return True
+    if mode == "matrix":
+        if any(_condition_must_pass(task.hard_filters[idx]) for idx in failed_indices):
+            return True
+        weighted_core = [
+            (0.0 if idx in failed_indices else 1.0, _condition_weight(rule))
+            for idx, rule in enumerate(task.hard_filters)
+            if not _condition_must_pass(rule)
+        ]
+        core_total_weight = sum(weight for _, weight in weighted_core)
+        if core_total_weight <= 0:
+            return False
+        core_max_ratio = sum(score * weight for score, weight in weighted_core) / core_total_weight
+        return core_max_ratio < getattr(task, "min_core_percent", 70) / 100.0
+    if mode == "weighted":
+        max_core_pass = len(task.hard_filters) - len(failed_indices)
+        return max_core_pass * 100 < getattr(task, "min_core_percent", 100) * len(task.hard_filters)
+    return False
+
+
 def with_recognized_resume_for_task(resume, candidate_id, request_model, task, extra_requirements=()):
-    """按任务模式执行 AI 简历识别；matrix 模式下先评核心项，核心确定熔断时跳过加分项调用。"""
+    """按任务模式执行 AI 简历识别；纯确定性或确定淘汰时短路跳过大模型，matrix 模式下核心熔断跳过加分项。"""
     from boss_agent.recommendation import _condition_must_pass, _condition_weight, _status_score
     from boss_agent.rule_engine import evaluate_condition, scope_education_evidence
     from boss_agent.task_schema import iter_criteria
+
+    if _deterministic_short_circuit(resume, task, extra_requirements):
+        return resume, {}, "completed"
 
     core_reqs = _dedupe_requirements(rule for condition in task.hard_filters for rule in iter_criteria(condition))
     core_keys = {requirement_key(rule) for rule in core_reqs}

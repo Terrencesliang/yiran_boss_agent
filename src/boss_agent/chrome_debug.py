@@ -130,6 +130,10 @@ def match_recommend_job_to_management(
 
 
 class ChromeDebugClient:
+    # 记录已确认不支持图片输入的接口与模型，避免后续简历反复撞 400/404/422
+    _UNSUPPORTED_VISION_ENDPOINTS: set[tuple[str, str]] = set()
+    _UNSUPPORTED_VISION_LOCK = threading.Lock()
+
     def __init__(self, endpoint: str, mock_dir: Path | None = None) -> None:
         self.endpoint = endpoint.rstrip("/")
         self.mock_dir = mock_dir
@@ -4785,8 +4789,8 @@ class ChromeDebugClient:
         else:
             start_x = round(max(8.0, hover_x + random.uniform(-120.0, 120.0)), 2)
             start_y = round(max(8.0, hover_y + random.uniform(-90.0, 90.0)), 2)
-        # 将总滚动量拆分成 8 至 18 格细粒度滚轮事件，放慢单屏滑动速度更贴近人工浏览
-        wheel_ticks = max(8, min(18, int(abs(delta_y) / 55) + random.randint(3, 5)))
+        # 将总滚动量拆分成 5 至 10 格细粒度滚轮事件，兼顾浏览速度与拟人节奏
+        wheel_ticks = max(5, min(10, int(abs(delta_y) / 80) + random.randint(2, 4)))
         # 为每格滚轮分配随机权重使每步幅度略有波动
         weights = [random.uniform(0.75, 1.25) for _ in range(wheel_ticks)]
         total_weight = sum(weights)
@@ -4833,7 +4837,7 @@ class ChromeDebugClient:
                         "deltaY": step_delta,
                     },
                 )
-                time.sleep(random.uniform(0.065, 0.135))
+                time.sleep(random.uniform(0.04, 0.085))
         finally:
             # 结束前关闭本次 CDP 连接
             ws.close()
@@ -5106,7 +5110,7 @@ class ChromeDebugClient:
             height=float(point.get("height", 0.0)),
         )
         # 点击后留出自然加载等待时间，让简历弹窗渲染完成
-        time.sleep(random.uniform(0.85, 1.35))
+        time.sleep(random.uniform(0.45, 0.85))
 
         # 轮询确认详情弹窗已打开
         detail: dict[str, Any] = {}
@@ -5115,7 +5119,7 @@ class ChromeDebugClient:
             detail = self._evaluate_json(websocket_url, build_recommend_detail_open_state_expression_v2(), timeout=10)
             if detail.get("detailOpen") or time.monotonic() >= deadline:
                 break
-            time.sleep(random.uniform(0.35, 0.65))
+            time.sleep(random.uniform(0.22, 0.42))
 
         payload: dict[str, Any] = {
             **located,
@@ -5144,7 +5148,7 @@ class ChromeDebugClient:
                 )
                 if bound.get("bound") and bound.get("bindingToken") == binding_token:
                     break
-                time.sleep(random.uniform(0.3, 0.6))
+                time.sleep(random.uniform(0.22, 0.42))
             payload["bindingToken"] = bound.get("bindingToken", "")
             if bound.get("bound") and bound.get("bindingToken") == binding_token:
                 self._recommend_binding_token = binding_token
@@ -5285,7 +5289,7 @@ class ChromeDebugClient:
                     return {**latest, "fullDomText": after.get("fullDomText") or latest.get("fullDomText", "")}
                 return {"captureStatus": "detail_changed_during_ocr"}
             previous_signature = signature if verified else None
-            time.sleep(0.4)
+            time.sleep(0.25)
         return {
             **latest, "captureReason": latest.get("captureStatus"),
             "captureStatus": "detail_not_ready_or_identity_unverified",
@@ -5363,7 +5367,7 @@ class ChromeDebugClient:
             if last.get("ready") and stable_hits >= 1:
                 return {**last, "stable": True}
             previous_signature = signature
-            time.sleep(0.45)
+            time.sleep(0.25)
         return {**last, "stable": False, "timeout": True}
 
     def _augment_resume_with_canvas_ocr(
@@ -5417,153 +5421,161 @@ class ChromeDebugClient:
         previous_scroll_top: float | None = None
         reset_attempted = False
         stalled_retries = 0
+        # 采集阶段即启动后台 OCR 线程池，利用滚动与阅读停顿时间并行转写已截屏分段
+        executor = ThreadPoolExecutor(max_workers=4)
+        future_to_index: dict[Any, int] = {}
+        cancelled = False
 
-        for _ in range(max_segments):
-            if on_heartbeat is not None:
-                on_heartbeat()
-            try:
-                view = self._evaluate_json(
-                    websocket_url,
-                    build_inspect_recommend_canvas_viewport_expression(),
-                    timeout=10,
-                )
-            except Exception as exc:
-                fallback_reason = str(exc) or "viewport_inspect_failed"
-                break
-            # 兼容旧单测直接桩返回分段列表的情形
-            if isinstance(view.get("segments"), list):
-                segments = [item for item in view["segments"] if isinstance(item, dict)]
-                last_scroll_container = view.get("scrollContainer", {})
-                break
-            if not view.get("found"):
-                fallback_reason = str(view.get("reason") or "canvas_not_found")
-                break
-            clip = view.get("clip") or {}
-            if float(clip.get("width", 0)) < 20 or float(clip.get("height", 0)) < 20:
-                fallback_reason = "canvas_clip_invalid"
-                break
-            scroll_info = view.get("scrollContainer") or {}
-            scroll_top = scroll_info.get("scrollTop")
-            client_height = float(scroll_info.get("clientHeight", 0) or 0)
-            scroll_height = float(scroll_info.get("scrollHeight", 0) or 0)
-            current_top = float(scroll_top or 0)
-            wheel_target = scroll_info.get("wheelTarget") or {
-                "x": float(clip["x"]) + float(clip["width"]) / 2,
-                "y": float(clip["y"]) + float(clip["height"]) / 2,
-                "width": float(clip["width"]),
-                "height": float(clip["height"]),
-            }
-            # 若首次进入时弹窗未在顶部，先用真实向上滚轮复位到开头避免漏抓上半部分
-            if not segments and not reset_attempted and scroll_info and current_top > 20:
-                reset_attempted = True
-                self._dispatch_human_mouse_wheel(
-                    websocket_url,
-                    float(wheel_target["x"]),
-                    float(wheel_target["y"]),
-                    -current_top,
-                    width=float(wheel_target.get("width", 0)),
-                    height=float(wheel_target.get("height", 0)),
-                )
-                time.sleep(random.uniform(0.5, 0.8))
-                continue
-            # 若上一轮向下滚轮后滚动位置未推进，改向画布中心重试一次再决定结束，防止提前截断漏掉底部学历
-            if previous_scroll_top is not None and current_top <= previous_scroll_top + 1:
-                if stalled_retries == 0 and scroll_info and current_top + client_height < scroll_height - 6:
-                    stalled_retries += 1
-                    retry_delta = max(160.0, client_height * random.uniform(0.68, 0.78))
-                    self._dispatch_human_mouse_wheel(
+        try:
+            for _ in range(max_segments):
+                if on_heartbeat is not None:
+                    on_heartbeat()
+                try:
+                    view = self._evaluate_json(
                         websocket_url,
-                        float(clip["x"]) + float(clip["width"]) / 2,
-                        float(clip["y"]) + float(clip["height"]) / 2,
-                        retry_delta,
-                        width=float(clip["width"]),
-                        height=float(clip["height"]),
+                        build_inspect_recommend_canvas_viewport_expression(),
+                        timeout=10,
                     )
-                    time.sleep(random.uniform(0.65, 1.1))
-                    continue
-                break
-            stalled_retries = 0
-            # 截取当前可见视口并本地裁剪 Canvas 区域，避免 CDP clip/scale 导致页面放大闪动
-            data_url = self._capture_clip_screenshot(websocket_url, clip)
-            if scroll_top is not None:
-                positions.append(scroll_top)
-            segments.append({
-                "status": "captured" if data_url else "capture_failed",
-                "found": True,
-                "readable": bool(data_url),
-                "scrollTop": scroll_top,
-                "width": view.get("width", clip.get("width", 0)),
-                "height": view.get("height", clip.get("height", 0)),
-                "cssWidth": clip.get("width", 0),
-                "cssHeight": clip.get("height", 0),
-                "dataUrl": data_url,
-            })
-            if scroll_info:
-                last_scroll_container = {**scroll_info, "positions": list(positions), "reachedBottom": False}
-            # 无可滚动容器或已滚动至底部时结束采集
-            if not scroll_info or scroll_height <= client_height + 6:
-                # 无可滚动容器（内容本就不足一屏）或内容高度不超过视口：整份简历一屏可见，视为已到底
-                reached_bottom = True
-                break
-            if current_top + client_height >= scroll_height - 6:
-                # 当次判定已触底：采完这一屏即视为完整，避免后续懒加载增长被误判为截断
-                reached_bottom = True
-                # 触底采集完成后回滚至简历中部（35%-55%），贴合人工复看核心经历的阅读习惯
-                max_scroll_top = max(0.0, scroll_height - client_height)
-                back_delta = current_top - max_scroll_top * random.uniform(0.35, 0.55)
-                if back_delta > 40.0:
+                except Exception as exc:
+                    fallback_reason = str(exc) or "viewport_inspect_failed"
+                    break
+                # 兼容旧单测直接桩返回分段列表的情形
+                if isinstance(view.get("segments"), list):
+                    segments = [item for item in view["segments"] if isinstance(item, dict)]
+                    last_scroll_container = view.get("scrollContainer", {})
+                    break
+                if not view.get("found"):
+                    fallback_reason = str(view.get("reason") or "canvas_not_found")
+                    break
+                clip = view.get("clip") or {}
+                if float(clip.get("width", 0)) < 20 or float(clip.get("height", 0)) < 20:
+                    fallback_reason = "canvas_clip_invalid"
+                    break
+                scroll_info = view.get("scrollContainer") or {}
+                scroll_top = scroll_info.get("scrollTop")
+                client_height = float(scroll_info.get("clientHeight", 0) or 0)
+                scroll_height = float(scroll_info.get("scrollHeight", 0) or 0)
+                current_top = float(scroll_top or 0)
+                wheel_target = scroll_info.get("wheelTarget") or {
+                    "x": float(clip["x"]) + float(clip["width"]) / 2,
+                    "y": float(clip["y"]) + float(clip["height"]) / 2,
+                    "width": float(clip["width"]),
+                    "height": float(clip["height"]),
+                }
+                # 若首次进入时弹窗未在顶部，先用真实向上滚轮复位到开头避免漏抓上半部分
+                if not segments and not reset_attempted and scroll_info and current_top > 20:
+                    reset_attempted = True
                     self._dispatch_human_mouse_wheel(
                         websocket_url,
                         float(wheel_target["x"]),
                         float(wheel_target["y"]),
-                        -back_delta,
+                        -current_top,
                         width=float(wheel_target.get("width", 0)),
                         height=float(wheel_target.get("height", 0)),
                     )
-                    time.sleep(random.uniform(0.25, 0.45))
-                break
-            previous_scroll_top = current_top
-            # 计算本段自然滚轮步距并向简历滚动容器派发真实 mouseWheel 事件
-            step_delta = max(160.0, client_height * random.uniform(0.68, 0.78))
-            self._dispatch_human_mouse_wheel(
-                websocket_url,
-                float(wheel_target["x"]),
-                float(wheel_target["y"]),
-                step_delta,
-                width=float(wheel_target.get("width", 0)),
-                height=float(wheel_target.get("height", 0)),
-            )
-            # 段间模拟人工停顿阅读后再采集下一屏
-            time.sleep(random.uniform(0.9, 1.5))
+                    time.sleep(random.uniform(0.5, 0.8))
+                    continue
+                # 若上一轮向下滚轮后滚动位置未推进，改向画布中心重试一次再决定结束，防止提前截断漏掉底部学历
+                if previous_scroll_top is not None and current_top <= previous_scroll_top + 1:
+                    if stalled_retries == 0 and scroll_info and current_top + client_height < scroll_height - 6:
+                        stalled_retries += 1
+                        retry_delta = max(160.0, client_height * random.uniform(0.80, 0.88))
+                        self._dispatch_human_mouse_wheel(
+                            websocket_url,
+                            float(clip["x"]) + float(clip["width"]) / 2,
+                            float(clip["y"]) + float(clip["height"]) / 2,
+                            retry_delta,
+                            width=float(clip["width"]),
+                            height=float(clip["height"]),
+                        )
+                        time.sleep(random.uniform(0.45, 0.8))
+                        continue
+                    break
+                stalled_retries = 0
+                # 截取当前可见视口并本地裁剪 Canvas 区域，避免 CDP clip/scale 导致页面放大闪动
+                data_url = self._capture_clip_screenshot(websocket_url, clip)
+                if scroll_top is not None:
+                    positions.append(scroll_top)
+                segment = {
+                    "status": "captured" if data_url else "capture_failed",
+                    "found": True,
+                    "readable": bool(data_url),
+                    "scrollTop": scroll_top,
+                    "width": view.get("width", clip.get("width", 0)),
+                    "height": view.get("height", clip.get("height", 0)),
+                    "cssWidth": clip.get("width", 0),
+                    "cssHeight": clip.get("height", 0),
+                    "dataUrl": data_url,
+                }
+                segments.append(segment)
+                future = executor.submit(self._ocr_canvas_data_url_segment, segment, tesseract=tesseract)
+                future_to_index[future] = len(segments) - 1
+                if scroll_info:
+                    last_scroll_container = {**scroll_info, "positions": list(positions), "reachedBottom": False}
+                # 无可滚动容器或已滚动至底部时结束采集
+                if not scroll_info or scroll_height <= client_height + 6:
+                    # 无可滚动容器（内容本就不足一屏）或内容高度不超过视口：整份简历一屏可见，视为已到底
+                    reached_bottom = True
+                    break
+                if current_top + client_height >= scroll_height - 6:
+                    # 当次判定已触底：采完这一屏即视为完整，避免后续懒加载增长被误判为截断
+                    reached_bottom = True
+                    # 触底采集完成后按 30% 概率回滚至简历中部（35%-55%），消除固定回滚机械特征
+                    max_scroll_top = max(0.0, scroll_height - client_height)
+                    back_delta = current_top - max_scroll_top * random.uniform(0.35, 0.55)
+                    if back_delta > 40.0 and random.random() < 0.30:
+                        self._dispatch_human_mouse_wheel(
+                            websocket_url,
+                            float(wheel_target["x"]),
+                            float(wheel_target["y"]),
+                            -back_delta,
+                            width=float(wheel_target.get("width", 0)),
+                            height=float(wheel_target.get("height", 0)),
+                        )
+                        time.sleep(random.uniform(0.25, 0.45))
+                    break
+                previous_scroll_top = current_top
+                # 保留 12%-20% 安全重叠减少无效重复屏，并派发真实 mouseWheel 事件
+                step_delta = max(160.0, client_height * random.uniform(0.80, 0.88))
+                self._dispatch_human_mouse_wheel(
+                    websocket_url,
+                    float(wheel_target["x"]),
+                    float(wheel_target["y"]),
+                    step_delta,
+                    width=float(wheel_target.get("width", 0)),
+                    height=float(wheel_target.get("height", 0)),
+                )
+                # 段间模拟人工停顿阅读后再采集下一屏
+                time.sleep(random.uniform(0.45, 0.95))
 
-        if segments:
-            # 多屏简历并发转写（上限 4 并发），按原截图顺序合并并在每屏完成后上报心跳
-            if len(segments) == 1:
-                ocr_segments = [self._ocr_canvas_data_url_segment(segments[0], tesseract=tesseract)]
-                if on_heartbeat is not None:
-                    on_heartbeat()
-            else:
-                ocr_segments = [None] * len(segments)
-                max_workers = min(4, len(segments))
-                executor = ThreadPoolExecutor(max_workers=max_workers)
-                cancelled = False
-                try:
-                    future_to_index = {
-                        executor.submit(self._ocr_canvas_data_url_segment, segment, tesseract=tesseract): idx
-                        for idx, segment in enumerate(segments)
-                    }
+            if segments:
+                ocr_segments: list[Any] = [None] * len(segments)
+                # 兼容桩直接返回整批分段列表的情形，按原并发策略提交转写
+                if not future_to_index:
+                    if len(segments) == 1:
+                        ocr_segments = [self._ocr_canvas_data_url_segment(segments[0], tesseract=tesseract)]
+                        if on_heartbeat is not None:
+                            on_heartbeat()
+                    else:
+                        future_to_index = {
+                            executor.submit(self._ocr_canvas_data_url_segment, segment, tesseract=tesseract): idx
+                            for idx, segment in enumerate(segments)
+                        }
+                if future_to_index:
                     for future in as_completed(future_to_index):
                         idx = future_to_index[future]
                         ocr_segments[idx] = future.result()
                         if on_heartbeat is not None:
                             on_heartbeat()
-                except BaseException:
-                    cancelled = True
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    raise
-                finally:
-                    if not cancelled:
-                        executor.shutdown(wait=True)
+        except BaseException:
+            cancelled = True
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        finally:
+            if not cancelled:
+                executor.shutdown(wait=True)
+
+        if segments:
             texts = []
             errors = []
             for segment_result in ocr_segments:
@@ -5753,13 +5765,13 @@ class ChromeDebugClient:
         if left == 0 and top == 0 and right == img_w and bottom == img_h:
             return png_bytes
 
-        # 优先使用 Pillow 内存裁剪，无依赖时在 macOS 回退原生 sips，最终回退纯标准库 PNG 裁剪
+        # 优先使用 Pillow 内存裁剪（低压缩级别加快无损编码），无依赖时在 macOS 回退原生 sips，最终回退纯标准库 PNG 裁剪
         try:
             from PIL import Image
 
             with Image.open(BytesIO(png_bytes)) as img:
                 out = BytesIO()
-                img.crop((left, top, right, bottom)).save(out, format="PNG")
+                img.crop((left, top, right, bottom)).save(out, format="PNG", compress_level=1)
                 return out.getvalue()
         except Exception:
             pass
@@ -5884,32 +5896,66 @@ class ChromeDebugClient:
             + pack_chunk(b"IEND", b"")
         )
 
+    @classmethod
+    def _is_vision_ocr_allowed(cls, base: str, model: str) -> bool:
+        flag = os.environ.get("BOSS_VISION_OCR_ENABLED", "").strip().lower()
+        if flag in {"0", "false", "no", "off"}:
+            return False
+        with cls._UNSUPPORTED_VISION_LOCK:
+            return (base, model) not in cls._UNSUPPORTED_VISION_ENDPOINTS
+
     @staticmethod
-    def _has_vision_model_config() -> bool:
-        return bool(
-            os.environ.get("BOSS_AGENT_LLM_MODEL")
-            and (os.environ.get("BOSS_AGENT_LLM_BASE_URL") or "").rstrip("/")
-            and (os.environ.get("BOSS_AGENT_LLM_API_KEY") or "")
-        )
+    def _prepare_vision_image_data_url(data_url: str, max_width: int = 1280, quality: int = 82) -> str:
+        """将高分屏截图转为适度降采样的白底 JPEG Data URL，缩小视觉接口上传体积。"""
+        if "," not in data_url:
+            return data_url
+        try:
+            from PIL import Image
+
+            raw_bytes = base64.b64decode(data_url.split(",", 1)[1])
+            with Image.open(BytesIO(raw_bytes)) as img:
+                if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                    rgba = img.convert("RGBA")
+                    background = Image.new("RGB", rgba.size, (255, 255, 255))
+                    background.paste(rgba, mask=rgba.split()[3])
+                    prepared = background
+                else:
+                    prepared = img.convert("RGB")
+                if prepared.width > max_width:
+                    new_height = max(1, round(prepared.height * max_width / prepared.width))
+                    prepared = prepared.resize((max_width, new_height), Image.Resampling.LANCZOS)
+                out = BytesIO()
+                prepared.save(out, format="JPEG", quality=quality, optimize=True)
+                return "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode("ascii")
+        except Exception:
+            return data_url
+
+    @classmethod
+    def _has_vision_model_config(cls) -> bool:
+        model = os.environ.get("BOSS_AGENT_LLM_MODEL") or ""
+        base = (os.environ.get("BOSS_AGENT_LLM_BASE_URL") or "").rstrip("/")
+        key = os.environ.get("BOSS_AGENT_LLM_API_KEY") or ""
+        return bool(model and base and key and cls._is_vision_ocr_allowed(base, model))
 
     def _model_transcribe_image(self, data_url: str, prompt: str | None = None) -> str:
         """优先用多模态模型转写简历图片；失败、熔断或超额时返回空串，交给 Tesseract。"""
         model = os.environ.get("BOSS_AGENT_LLM_MODEL")
         base = (os.environ.get("BOSS_AGENT_LLM_BASE_URL") or "").rstrip("/")
         key = os.environ.get("BOSS_AGENT_LLM_API_KEY") or ""
-        if not (model and base and key):
+        if not (model and base and key) or not self._is_vision_ocr_allowed(base, model):
             return ""
         # 并发转写多屏截图时加锁扣减视觉预算并检查异常熔断状态
         with self._vision_budget_lock:
             if self._vision_circuit_open or getattr(self, "_vision_budget", 0) <= 0:
                 return ""
             self._vision_budget -= 1
+        upload_url = self._prepare_vision_image_data_url(data_url)
         payload = {
             "model": model, "temperature": 0, "max_tokens": 2000,
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": prompt or ("逐字转写这张简历图片中的全部文字：按原顺序分段，保留公司、职位、时间、学校、专业等，"
                                                     "不要总结，不要补充图片里没有的内容。只输出转写文本。")},
-                {"type": "image_url", "image_url": {"url": data_url}},
+                {"type": "image_url", "image_url": {"url": upload_url}},
             ]}],
         }
         if (base + "/").startswith("https://api.deepseek.com/"):
@@ -5930,6 +5976,13 @@ class ChromeDebugClient:
                         self._vision_circuit_open = True
             return text
         except HTTPError as exc:
+            # 命中模型不支持图片的状态码时跨简历永久熔断，避免后续简历重复请求
+            if exc.code in {400, 404, 422}:
+                with self._UNSUPPORTED_VISION_LOCK:
+                    self._UNSUPPORTED_VISION_ENDPOINTS.add((base, model))
+                with self._vision_budget_lock:
+                    self._vision_circuit_open = True
+                return ""
             # 命中鉴权失败或限流时立即熔断本份简历剩余视觉调用，避免连续撞超时
             with self._vision_budget_lock:
                 self._vision_failures += 1
@@ -5942,6 +5995,25 @@ class ChromeDebugClient:
                 if self._vision_failures >= 2:
                     self._vision_circuit_open = True
             return ""
+
+    @staticmethod
+    def _prepare_tesseract_image_bytes(image_bytes: bytes, max_width: int = 1400) -> bytes:
+        """将高分屏彩色截图转为灰度并适度降采样，缩短 Tesseract OCR 耗时。"""
+        try:
+            from PIL import Image
+
+            with Image.open(BytesIO(image_bytes)) as img:
+                prepared = img
+                if prepared.width > max_width:
+                    new_height = max(1, round(prepared.height * max_width / prepared.width))
+                    prepared = prepared.resize((max_width, new_height), Image.Resampling.LANCZOS)
+                if prepared.mode != "L":
+                    prepared = prepared.convert("L")
+                out = BytesIO()
+                prepared.save(out, format="PNG", compress_level=1)
+                return out.getvalue()
+        except Exception:
+            return image_bytes
 
     def _ocr_canvas_data_url_segment(self, canvas: dict[str, Any], tesseract: str) -> dict[str, Any]:
         data_url = str(canvas.get("dataUrl") or "")
@@ -5969,9 +6041,10 @@ class ChromeDebugClient:
             }
         try:
             image_bytes = base64.b64decode(data_url.split(",", 1)[1])
+            prepared_bytes = self._prepare_tesseract_image_bytes(image_bytes)
             completed = subprocess.run(
                 [tesseract, "stdin", "stdout", "-l", "chi_sim+eng", "--psm", "6"],
-                input=image_bytes,
+                input=prepared_bytes,
                 capture_output=True,
                 timeout=60,
             )
@@ -6296,7 +6369,7 @@ class ChromeDebugClient:
             )
             deadline = time.monotonic() + 2.8
             while time.monotonic() < deadline:
-                time.sleep(random.uniform(0.32, 0.58))
+                time.sleep(random.uniform(0.22, 0.42))
                 after = self._evaluate_json(websocket_url, build_recommend_detail_open_state_expression_v2(), timeout=10)
                 if not after.get("detailOpen"):
                     # 记录实际生效的关闭方式与点击坐标，便于排查弹窗关闭偏移
@@ -6319,7 +6392,7 @@ class ChromeDebugClient:
         self._dispatch_escape_key(websocket_url)
         deadline = time.monotonic() + 2.5
         while time.monotonic() < deadline:
-            time.sleep(random.uniform(0.32, 0.58))
+            time.sleep(random.uniform(0.22, 0.42))
             after = self._evaluate_json(websocket_url, build_recommend_detail_open_state_expression_v2(), timeout=10)
             if not after.get("detailOpen"):
                 print(

@@ -295,3 +295,203 @@ def test_focus_emulation_is_scoped_to_a_releasable_debug_session(monkeypatch):
     client.release_recommend_page()
     client.release_recommend_page()
     socket.close.assert_called_once()
+
+
+def test_capture_recommend_canvas_ocr_pipelines_ocr_during_scrolling(monkeypatch):
+    import threading
+    import time
+
+    client = ChromeDebugClient("http://127.0.0.1:9222")
+    monkeypatch.setattr(client, "_find_tesseract", lambda: "tesseract")
+    monkeypatch.setattr("boss_agent.chrome_debug.time.sleep", lambda _: None)
+
+    views = iter([
+        {
+            "found": True,
+            "width": 800,
+            "height": 1200,
+            "clip": {"x": 300.0, "y": 100.0, "width": 700.0, "height": 500.0},
+            "scrollContainer": {
+                "scrollTop": 0,
+                "scrollHeight": 900,
+                "clientHeight": 500,
+                "wheelTarget": {"x": 650.0, "y": 350.0, "width": 700.0, "height": 500.0},
+            },
+        },
+        {
+            "found": True,
+            "width": 800,
+            "height": 1200,
+            "clip": {"x": 300.0, "y": 100.0, "width": 700.0, "height": 500.0},
+            "scrollContainer": {
+                "scrollTop": 400,
+                "scrollHeight": 900,
+                "clientHeight": 500,
+                "wheelTarget": {"x": 650.0, "y": 350.0, "width": 700.0, "height": 500.0},
+            },
+        },
+    ])
+    monkeypatch.setattr(client, "_evaluate_json", lambda *args, **kw: next(views))
+    shot_count = 0
+
+    def fake_clip(ws, clip, scale=1.0):
+        nonlocal shot_count
+        idx = shot_count
+        shot_count += 1
+        return f"data:image/png;base64,seg{idx}"
+
+    monkeypatch.setattr(client, "_capture_clip_screenshot", fake_clip)
+
+    first_ocr_started = threading.Event()
+    saw_overlap_during_wheel = False
+
+    def fake_wheel(ws, x, y, delta_y, width=0.0, height=0.0):
+        nonlocal saw_overlap_during_wheel
+        if delta_y > 0:
+            saw_overlap_during_wheel = first_ocr_started.wait(timeout=1.0)
+
+    monkeypatch.setattr(client, "_dispatch_human_mouse_wheel", fake_wheel)
+
+    def fake_ocr(segment, tesseract):
+        top = segment["scrollTop"]
+        if top == 0:
+            first_ocr_started.set()
+            time.sleep(0.05)
+        return {"status": "ok", "scrollTop": top, "text": f"流水线段{top}"}
+
+    monkeypatch.setattr(client, "_ocr_canvas_data_url_segment", fake_ocr)
+    result = client._capture_recommend_canvas_ocr("ws://mock")
+
+    assert saw_overlap_during_wheel is True
+    assert result["status"] == "ok"
+    assert result["scrollContainer"]["reachedBottom"] is True
+    assert result["text"].index("流水线段0") < result["text"].index("流水线段400")
+
+
+def test_vision_ocr_allows_deepseek_by_default_respects_disable_flag_and_persists_400_circuit(monkeypatch):
+    from urllib.error import HTTPError
+
+    ChromeDebugClient._UNSUPPORTED_VISION_ENDPOINTS.clear()
+    calls = []
+
+    def fake_urlopen(request, timeout=45):
+        calls.append(request.full_url)
+        raise HTTPError(request.full_url, 400, "Bad Request", {}, None)
+
+    monkeypatch.setattr("boss_agent.chrome_debug.urlopen", fake_urlopen)
+    monkeypatch.setenv("BOSS_AGENT_LLM_MODEL", "deepseek-flash")
+    monkeypatch.setenv("BOSS_AGENT_LLM_API_KEY", "test-key")
+    monkeypatch.delenv("BOSS_VISION_OCR_ENABLED", raising=False)
+
+    try:
+        # DeepSeek Flash 支持视觉输入，默认允许走视觉 OCR
+        monkeypatch.setenv("BOSS_AGENT_LLM_BASE_URL", "https://api.deepseek.com")
+        client = ChromeDebugClient("http://127.0.0.1:9222")
+        client._vision_budget = 8
+        assert client._has_vision_model_config() is True
+
+        # 显式关闭开关对任意端点生效，直接跳过视觉请求
+        monkeypatch.setenv("BOSS_VISION_OCR_ENABLED", "0")
+        assert client._has_vision_model_config() is False
+        assert client._model_transcribe_image("data:image/png;base64,a") == ""
+        assert calls == []
+
+        # 实际返回 400 后跨实例永久熔断，后续简历自动降级到本地 Tesseract
+        monkeypatch.delenv("BOSS_VISION_OCR_ENABLED", raising=False)
+        monkeypatch.setenv("BOSS_AGENT_LLM_BASE_URL", "https://api.custom-text.test/v1")
+        client1 = ChromeDebugClient("http://127.0.0.1:9222")
+        client1._vision_budget = 8
+        assert client1._model_transcribe_image("data:image/png;base64,a") == ""
+        assert len(calls) == 1
+
+        client2 = ChromeDebugClient("http://127.0.0.1:9222")
+        monkeypatch.setattr(client2, "_find_tesseract", lambda: "tesseract")
+        monkeypatch.setattr(client2, "_evaluate_json", lambda *args, **kw: {
+            "found": True,
+            "scrollContainer": {"positions": [0]},
+            "segments": [{"dataUrl": "data:image/png;base64,YWJj", "scrollTop": 0, "width": 10, "height": 10}],
+        })
+        monkeypatch.setattr(
+            "boss_agent.chrome_debug.subprocess.run",
+            lambda *args, **kw: SimpleNamespace(returncode=0, stdout="教育经历 本科".encode("utf-8"), stderr=b""),
+        )
+        res = client2._capture_recommend_canvas_ocr("ws://mock")
+        assert res["status"] == "ok"
+        assert res["text"] == "教育经历本科"
+        assert len(calls) == 1
+    finally:
+        ChromeDebugClient._UNSUPPORTED_VISION_ENDPOINTS.clear()
+
+
+def test_prepare_tesseract_image_bytes_downscales_and_grayscales():
+    from io import BytesIO
+    from PIL import Image
+
+    raw = BytesIO()
+    Image.new("RGBA", (2000, 1000), (255, 128, 64, 255)).save(raw, format="PNG")
+    prepared_bytes = ChromeDebugClient._prepare_tesseract_image_bytes(raw.getvalue())
+
+    with Image.open(BytesIO(prepared_bytes)) as img:
+        assert img.mode == "L"
+        assert img.size == (1400, 700)
+
+    bad_bytes = b"not-a-png"
+    assert ChromeDebugClient._prepare_tesseract_image_bytes(bad_bytes) == bad_bytes
+
+
+def test_vision_ocr_default_priority_jpeg_compression_and_tesseract_fallback(monkeypatch):
+    import base64
+    from io import BytesIO
+    from PIL import Image
+
+    # 校验高分屏 RGBA PNG 会被转为白底、降采样至 1280 宽的 JPEG Data URL，显著减小上传体积
+    raw = BytesIO()
+    img = Image.new("RGBA", (2000, 1000), (245, 245, 245, 255))
+    for x in range(0, 2000, 40):
+        img.putpixel((x, 500), (x % 255, (x * 3) % 255, 80, 255))
+    img.save(raw, format="PNG")
+    png_data_url = "data:image/png;base64," + base64.b64encode(raw.getvalue()).decode("ascii")
+    jpeg_data_url = ChromeDebugClient._prepare_vision_image_data_url(png_data_url)
+    assert jpeg_data_url.startswith("data:image/jpeg;base64,")
+    jpeg_bytes = base64.b64decode(jpeg_data_url.split(",", 1)[1])
+    with Image.open(BytesIO(jpeg_bytes)) as converted:
+        assert converted.format == "JPEG"
+        assert converted.mode == "RGB"
+        assert converted.size == (1280, 640)
+    assert len(jpeg_data_url) < len(png_data_url)
+
+    bad_url = "data:image/png;base64,not-valid-base64!!!"
+    assert ChromeDebugClient._prepare_vision_image_data_url(bad_url) == bad_url
+
+    # 校验默认优先调用视觉模型，视觉返回空串时自动降级到本地 Tesseract
+    client = ChromeDebugClient("http://127.0.0.1:9222")
+    monkeypatch.setenv("BOSS_AGENT_LLM_MODEL", "deepseek-flash")
+    monkeypatch.setenv("BOSS_AGENT_LLM_BASE_URL", "https://api.deepseek.com")
+    monkeypatch.setenv("BOSS_AGENT_LLM_API_KEY", "test-key")
+    monkeypatch.delenv("BOSS_VISION_OCR_ENABLED", raising=False)
+
+    vision_reply = {"text": "DeepSeek视觉转写"}
+    vision_calls = []
+    monkeypatch.setattr(
+        client,
+        "_model_transcribe_image",
+        lambda *args, **kw: (vision_calls.append(args), vision_reply["text"])[1],
+    )
+    monkeypatch.setattr(
+        "boss_agent.chrome_debug.subprocess.run",
+        lambda *args, **kw: SimpleNamespace(returncode=0, stdout="本地Tesseract文本".encode("utf-8"), stderr=b""),
+    )
+
+    seg = {"dataUrl": "data:image/png;base64,YWJj", "scrollTop": 0, "width": 10, "height": 10}
+    default_res = client._ocr_canvas_data_url_segment(seg, tesseract="tesseract")
+    assert default_res["status"] == "ok"
+    assert default_res["text"] == "DeepSeek视觉转写"
+    assert default_res.get("vision") is True
+    assert len(vision_calls) == 1
+
+    # 视觉返回空串（如失败或触发熔断）时自动降级 Tesseract
+    vision_reply["text"] = ""
+    fallback_res = client._ocr_canvas_data_url_segment(seg, tesseract="tesseract")
+    assert fallback_res["status"] == "ok"
+    assert fallback_res["text"] == "本地Tesseract文本"
+    assert len(vision_calls) == 2

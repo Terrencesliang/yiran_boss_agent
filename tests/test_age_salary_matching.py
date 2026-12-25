@@ -248,6 +248,119 @@ def test_new_greeting_end_to_end_age_and_salary(tmp_path):
     assert [item["status"] for item in rejected["decision"]["conditions"]] == ["FAIL", "PASS"]
 
 
+def test_deterministic_age_or_salary_fail_short_circuits_llm():
+    # 1. strict_core：年龄确定性 FAIL 直接跳过大模型，并保留准确短因
+    strict_task = RecruitmentTask(
+        job="运营",
+        hard_filters=[
+            Criterion("age", "between", [25, 35], "25-35岁"),
+            Criterion("job_related_requirement", "verify", "熟悉电商运营", "熟悉电商运营"),
+        ],
+        soft_preferences=[Criterion("job_related_preference", "verify", "有美妆经验", "有美妆经验")],
+        max_checks=10,
+        target_success_count=None,
+        action="screen",
+        decision_mode="strict_core",
+    )
+    fail_sources = {"ocr": "38岁 | 本科 | 5年经验\n求职期望\n运营 | 12-15K"}
+    fail_resume = extract_resume_evidence(fail_sources, candidate_id="c-age-fail")
+    model = Mock(return_value=json.dumps({"education": [], "work": [], "decisions": []}))
+    updated, findings, status = with_recognized_resume_for_task(fail_resume, "c-age-fail", model, strict_task)
+    assert status == "completed"
+    assert model.call_count == 0
+    report = rank_recruitment_preview(strict_task, [{
+        "candidate_id": "c-age-fail",
+        "sources": fail_sources,
+        "capture_status": "complete",
+        "structured_evidence": updated,
+        "model_findings": findings,
+    }])
+    assert len(report["rejected_candidates"]) == 1
+    assert report["rejected_candidates"][0]["hard_filters"][0]["status"] == "FAIL"
+    assert report["rejected_candidates"][0]["hard_filters"][0]["short_reason"]
+
+    # 2. matrix：必选项年龄 FAIL 直接一票否决跳过 LLM
+    must_matrix = RecruitmentTask(
+        job="运营",
+        hard_filters=[
+            Criterion("age", "between", [25, 35], "25-35岁", must_pass=True),
+            Criterion("job_related_requirement", "verify", "熟悉电商运营", "熟悉电商运营", weight=8),
+        ],
+        soft_preferences=[Criterion("job_related_preference", "verify", "有美妆经验", "有美妆经验")],
+        max_checks=10,
+        target_success_count=None,
+        action="screen",
+        decision_mode="matrix",
+        min_core_percent=60,
+    )
+    _, _, status = with_recognized_resume_for_task(fail_resume, "c-age-fail", model, must_matrix)
+    assert status == "completed"
+    assert model.call_count == 0
+
+    # 3. matrix：非必选高权期望薪资 FAIL 导致核心最大占比不足熔断线，跳过 LLM
+    weighted_matrix = RecruitmentTask(
+        job="运营",
+        hard_filters=[
+            Criterion("expected_salary", "lte", 15000, "期望薪资不超过15K", weight=6),
+            Criterion("job_related_requirement", "verify", "熟悉电商运营", "熟悉电商运营", weight=4),
+        ],
+        soft_preferences=[],
+        max_checks=10,
+        target_success_count=None,
+        action="screen",
+        decision_mode="matrix",
+        min_core_percent=70,
+    )
+    salary_fail = extract_resume_evidence({"ocr": "28岁\n求职期望\n运营 | 20-25K"}, candidate_id="c-sal-fail")
+    _, _, status = with_recognized_resume_for_task(salary_fail, "c-sal-fail", model, weighted_matrix)
+    assert status == "completed"
+    assert model.call_count == 0
+
+    # 4. weighted：核心最大满足率低于阈值跳过 LLM
+    weighted_task = RecruitmentTask(
+        job="运营",
+        hard_filters=[
+            Criterion("age", "between", [25, 35], "25-35岁"),
+            Criterion("job_related_requirement", "verify", "熟悉电商运营", "熟悉电商运营"),
+        ],
+        soft_preferences=[],
+        max_checks=10,
+        target_success_count=None,
+        action="screen",
+        decision_mode="weighted",
+        min_core_percent=70,
+    )
+    _, _, status = with_recognized_resume_for_task(fail_resume, "c-age-fail", model, weighted_task)
+    assert status == "completed"
+    assert model.call_count == 0
+
+    # 5. 纯确定性任务（即使全部 PASS）也无需调用 LLM
+    pure_task = RecruitmentTask(
+        job="运营",
+        hard_filters=[
+            Criterion("age", "between", [25, 35], "25-35岁"),
+            Criterion("expected_salary", "lte", 15000, "期望薪资不超过15K"),
+        ],
+        soft_preferences=[],
+        max_checks=10,
+        target_success_count=None,
+        action="screen",
+        decision_mode="strict_core",
+    )
+    pass_resume = extract_resume_evidence({"ocr": "28岁\n求职期望\n运营 | 12-15K"}, candidate_id="c-pass")
+    _, _, status = with_recognized_resume_for_task(pass_resume, "c-pass", model, pure_task)
+    assert status == "completed"
+    assert model.call_count == 0
+
+    # 6. 年龄为 UNKNOWN 或 PASS 时，仍需正常调用 LLM 判断语义条件
+    for text in ("本科 | 5年经验", "28岁 | 本科 | 5年经验"):
+        resume = extract_resume_evidence({"ocr": text}, candidate_id="c-need-llm")
+        model.reset_mock()
+        _, _, status = with_recognized_resume_for_task(resume, "c-need-llm", model, strict_task)
+        assert status == "completed"
+        assert model.call_count == 1
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [

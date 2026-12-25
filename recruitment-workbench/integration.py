@@ -1205,13 +1205,18 @@ class Workbench:
             isinstance(req, dict) and req.get("field") == "hr_experience_months"
             for req in (payload.get("requirements") or ())
         )
-        work_rule = (
-            '工作包含所有可辨认经历；根据实际职责判断人力资源相关性，混合职责或证据不足填 unclear。'
-            if need_hr else
-            '工作包含所有可辨认经历；若本次不考核人力资源岗位，hr 字段统一填 unclear。'
-        )
         duration_ids = [req["id"] for req in (payload.get("requirements") or ())
                         if isinstance(req, dict) and "id" in req and is_duration_field(req.get("field", ""))]
+        if need_hr:
+            work_rule = '工作包含所有可辨认经历；根据实际职责判断人力资源相关性，混合职责或证据不足填 unclear。'
+            work_quote_hint = '包含职责和起止日期的连续逐字原文'
+        elif duration_ids:
+            work_rule = '工作包含所有可辨认经历；若本次不考核人力资源岗位，hr 字段统一填 unclear。'
+            work_quote_hint = '包含职责和起止日期的连续逐字原文'
+        else:
+            # 不考核年限与 HR 相关性时只摘录标题行，显著降低大模型输出 token 与耗时
+            work_rule = '工作仅提取各段经历的标题行（公司、职位与起止日期，勿抄录冗长职责正文）；本次不考核人力资源岗位，hr 字段统一填 unclear。'
+            work_quote_hint = '仅摘录每段工作经历的标题行（公司、职位与起止日期，无需抄录详细职责正文）'
         if duration_ids:
             work_rule += (
                 f'年限条件 {duration_ids} 的每条 decisions 必须增加 periods 数组，格式为'
@@ -1228,9 +1233,10 @@ class Workbench:
             '{"education":[{"source":SOURCE_KEY,"quote":"逐字原文","fields":{"school":"原文",'
             '"major":"原文","education_level":"原文","education_mode":"原文","degree":"原文",'
             '"education_start_year":"原文年份","graduation_year":"原文年份"}}],'
-            '"work":[{"source":SOURCE_KEY,"quote":"包含职责和起止日期的连续逐字原文","hr":"yes/no/unclear"}],'
-            f'"decisions":[{{"id":0,"status":"{status_enum}","reason":"简短中文原因","short_reason":"4-12字精简短因","evidence":[{{"source":SOURCE_KEY,"quote":"简历原文片段"}}]}}]'
+            f'"work":[{{"source":SOURCE_KEY,"quote":"{work_quote_hint}","hr":"yes/no/unclear"}}],'
+            f'"decisions":[{{"id":0,"status":"{status_enum}","reason":"30字内简短中文原因","short_reason":"4-12字精简短因","evidence":[{{"source":SOURCE_KEY,"quote":"简历原文片段"}}]}}]'
             '}。'
+            '每条 decision 的 reason 控制在 30 字以内，evidence 最多引用 1-2 条最关键的简短连续原句，不要大段抄录简历。'
             '非 PASS 的判定必须填写 short_reason，用 4-12 字自然精简概括具体原因（如“未达本科学历”“非全日制学历”“缺少AI自动化经验”“未提及数据分析工具”“运营年限不足”），'
             '禁止直接照抄完整要求原文，禁止写“招聘条件不符合”“任选一项不符合”“未提供证据”等空泛模版，也避免“XX要求不匹配”类机械拼接；PASS 时可省略或填空字符串。'
             '字段值必须出现在相同 quote；缺失字段省略。每段教育经历独立，同一经历出现冲突时分别保留。'
@@ -1411,13 +1417,8 @@ class Workbench:
     def evaluate_new_greeting(self, task, candidate_id, text):
         sources = {"ocr_text": text}
         resume = extract_resume_evidence(sources, candidate_id=candidate_id, capture_status="complete")
-        # matrix 模式下启用两阶段识别，核心熔断时跳过加分项调用
-        if getattr(task, "decision_mode", "strict_all") == "matrix":
-            resume, findings, status = with_recognized_resume_for_task(resume, candidate_id, self.recognize_resume, task)
-        else:
-            requirements = [rule for condition in [*task.hard_filters, *task.soft_preferences]
-                            for rule in iter_criteria(condition)]
-            resume, findings, status = with_recognized_resume(resume, candidate_id, self.recognize_resume, requirements)
+        # 统一走任务级识别入口，所有模式均享受确定性规则前置短路与条件去重
+        resume, findings, status = with_recognized_resume_for_task(resume, candidate_id, self.recognize_resume, task)
         if status != "completed":
             return {"agent": "model_unavailable", "meetsCriteria": False}
         ranked = rank_recruitment_preview(task, [{"candidate_id": candidate_id, "sources": sources,
@@ -1786,7 +1787,7 @@ if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         desk = Workbench(Path(directory), Path(directory), "mock://test", mock_dir=Path(directory))
         sample = desk.new_greeting_task({"job": "测试", "criteria": "本科或硕士", "preferences": ""})
-        with patch("__main__.with_recognized_resume", side_effect=lambda resume, *args: (resume, {}, "completed")):
+        with patch("__main__.with_recognized_resume_for_task", side_effect=lambda resume, *args: (resume, {}, "completed")):
             print("组合条件", desk.evaluate_new_greeting(sample, "demo", "学历：本科")["decision"]["conditions"])
         with patch.object(desk, "operation", return_value={"reason": "job_selection_unverified"}):
             demo_run = {"id": "demo", "action": "preview"}

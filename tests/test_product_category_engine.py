@@ -206,7 +206,7 @@ def test_default_search_timeout_and_snippets(monkeypatch):
     request = Mock(side_effect=TimeoutError)
     monkeypatch.setattr(brands, "urlopen", request)
     assert brands._web_search("示例") == []
-    assert request.call_args.kwargs["timeout"] == 6
+    assert request.call_args.kwargs["timeout"] == 2.5
     response = Mock()
     response.read.return_value = '<a class="result__snippet">主营<b>面膜</b>&amp;精华</a>'.encode()
     request.side_effect = None

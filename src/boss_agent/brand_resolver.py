@@ -94,11 +94,19 @@ def find_cached_brands_in_text(text: str, cache_path=None) -> list[tuple[dict, i
 
 
 def _web_search(brand: str) -> list[str]:
+    # 支持通过环境变量关闭公网品牌检索，默认收紧超时减少国内网络阻塞
+    flag = os.environ.get("BOSS_BRAND_WEB_SEARCH", "1").strip().lower()
+    if flag in {"0", "false", "no", "off"}:
+        return []
+    try:
+        timeout = max(0.5, min(15.0, float(os.environ.get("BOSS_BRAND_WEB_SEARCH_TIMEOUT", "2.5"))))
+    except ValueError:
+        timeout = 2.5
     # 公网检索只发送品牌名，不拼接简历原文。
     query = urlencode({"q": f"{brand} 品牌简介 主营产品"})
     request = Request(f"https://html.duckduckgo.com/html/?{query}", headers={"User-Agent": "Mozilla/5.0"})
     try:
-        with urlopen(request, timeout=6) as response:
+        with urlopen(request, timeout=timeout) as response:
             page = response.read().decode("utf-8", errors="replace")
     except (OSError, HTTPException):
         return []

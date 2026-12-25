@@ -1,5 +1,6 @@
 """Run a structured recommendation preview via the existing Chrome client."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields, replace
 from datetime import date
 from hashlib import sha256
@@ -165,6 +166,8 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
     if payload.get("identityUnavailable") is True:
         batch.stop_reason = "recommend_card_identity_unavailable"
         return
+    # 记录上一个候选人是否已确认关闭弹窗，避免相邻候选人重复做关窗校验
+    detail_verified_closed = False
     for card in payload.get("candidates", []):
         if batch.checked >= budget:
             break
@@ -192,11 +195,15 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
         current_index = batch.checked + 1
         _emit_progress(on_progress, batch, candidate_id, stage="opening", current=current_index)
         detail_reason: str | None = None
+        detail_opened_at: float | None = None
+        greetings_before = len(batch.greetings)
         try:
-            if not _detail_closed(client, url_contains):
-                batch.failed.append({"candidate_id": candidate_id, "capture_status": "failed", "reason": "prior_detail_not_closed"})
-                batch.stop_reason = "prior_detail_not_closed"
-                break
+            if not detail_verified_closed:
+                if not _detail_closed(client, url_contains):
+                    batch.failed.append({"candidate_id": candidate_id, "capture_status": "failed", "reason": "prior_detail_not_closed"})
+                    batch.stop_reason = "prior_detail_not_closed"
+                    break
+                detail_verified_closed = True
             opened = client.open_recommend_candidate(candidate_id, url_contains=url_contains, strict_identity=True)
             if opened.get("opened") is not True or opened.get("candidateId") != candidate_id:
                 detail = {}
@@ -204,6 +211,8 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
                 if isinstance(raw_reason, str) and re.fullmatch(r"[a-z0-9_]{1,64}", raw_reason):
                     detail_reason = raw_reason
             else:
+                detail_verified_closed = False
+                detail_opened_at = time.monotonic()
                 _emit_progress(on_progress, batch, candidate_id, stage="reading", current=current_index)
                 capture_kwargs = {}
                 if on_progress is not None:
@@ -266,10 +275,17 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
         _emit_progress(on_progress, batch, candidate_id, stage="waiting", current=None)
         if batch.stop_reason:
             break
+        # 单份详情最低驻留护栏：避免短简历或短路淘汰秒开秒关触发风控
+        if detail_opened_at is not None and len(batch.greetings) == greetings_before:
+            target_dwell = _min_detail_dwell(client)
+            remaining = target_dwell - (time.monotonic() - detail_opened_at)
+            if remaining > 0:
+                time.sleep(remaining)
         # 候选人判定完成后立即关闭简历弹窗，回到列表页再做间隔等待
         if not _detail_closed(client, url_contains):
             batch.stop_reason = "detail_cleanup_unverified"
             break
+        detail_verified_closed = True
         wait = delay if delay > 0 else _human_delay(client)
         if wait:
             time.sleep(wait)
@@ -366,15 +382,14 @@ def run_recommend_preview(
         rule for item in _scoring_dimensions(planned_task, dimensions) for rule in iter_criteria(item.condition)
     ] if resume_model is not None else []
 
+    def recognize_candidate(candidate):
+        # 统一走任务级识别入口，所有模式均享受确定性规则前置短路与条件去重
+        return with_recognized_resume_for_task(
+            candidate["structured_evidence"], candidate["candidate_id"], resume_model, planned_task, extra_requirements
+        )
+
     def apply_model(candidate):
-        # matrix 模式下启用两阶段识别，核心熔断时跳过加分项模型调用
-        if getattr(planned_task, "decision_mode", "strict_all") == "matrix":
-            resume, findings, status = with_recognized_resume_for_task(
-                candidate["structured_evidence"], candidate["candidate_id"], resume_model, planned_task, extra_requirements
-            )
-        else:
-            resume, findings, status = with_recognized_resume(candidate["structured_evidence"], candidate["candidate_id"],
-                                                              resume_model, requirements)
+        resume, findings, status = recognize_candidate(candidate)
         candidate.update(structured_evidence=resume, resume_model_status=status, model_findings=findings)
     if planned_task.job and SENSITIVE.search(planned_task.job):
         raise ValueError("invalid_job")
@@ -448,6 +463,9 @@ def run_recommend_preview(
                 if stop_reason is None and client.wait_for_recommend_results_stable(url_contains).get("stable") is not True:
                     stop_reason = "recommend_results_unstable"
                 if stop_reason is None:
+                    llm_executor: ThreadPoolExecutor | None = None
+                    llm_cancelled = False
+                    pending_models: dict[str, Any] = {}
                     try:
                         on_progress = None
                         if progress is not None:
@@ -456,57 +474,97 @@ def run_recommend_preview(
                                          budget=_budget, candidate=candidate_id,
                                          **({"greeted": sum(item["greeted"] for item in batch.greetings)}
                                             if greet_current is not None else {}))
-                        def on_candidate(current_batch, candidate):
-                            if progress is not None:
-                                progress(phase="ranking", stage="evaluating", current=current_batch.checked,
-                                         checked=current_batch.checked, budget=budget,
-                                         candidate=candidate["candidate_id"])
-                            if resume_model is not None:
-                                apply_model(candidate)
-                            # 仅设联系上限时，用完额度仍继续筛选，后续候选人不再发起联系。
-                            sent = sum(item["greeted"] for item in current_batch.greetings)
-                            if sent >= planned_task.target_success_count:
-                                return
-                            preview = rank_recruitment_preview(requested, [candidate], profile=profile,
-                                                               template=template, judge=judge, as_of=started_on)
-                            if not preview["contact_preview"]:
-                                return
-                            if progress is not None:
-                                progress(phase="contact", stage="greeting", current=current_batch.checked,
-                                         checked=current_batch.checked, budget=budget,
-                                         candidate=candidate["candidate_id"])
-                            candidate_id = candidate["candidate_id"]
-                            try:
-                                event, reason = greet_current(client, candidate_id, planned_task.job, job_id, url_contains)
-                            except (OSError, ValueError):
-                                reason = "send_state_unverified"
-                                event = {"candidate_id": candidate_id, "greeted": False, "reason": reason}
-                            current_batch.greetings.append(event)
-                            current_batch.stop_reason = reason
-                            if (not reason and not planned_task.contact_limit_only
-                                    and sent + event["greeted"] >= planned_task.target_success_count):
-                                current_batch.stop_reason = "contact_target_reached"
 
-                        batch = _collect(client, budget, url_contains, planned_task.job, job_id,
-                                         operation_delay, max_scrolls, no_new_limit, on_progress=on_progress,
-                                         on_candidate=on_candidate if greet_current is not None else None)
-                        stop_reason = batch.stop_reason
-                    finally:
+                        if greet_current is not None:
+                            def on_candidate(current_batch, candidate):
+                                if progress is not None:
+                                    progress(phase="ranking", stage="evaluating", current=current_batch.checked,
+                                             checked=current_batch.checked, budget=budget,
+                                             candidate=candidate["candidate_id"])
+                                if resume_model is not None:
+                                    apply_model(candidate)
+                                # 仅设联系上限时，用完额度仍继续筛选，后续候选人不再发起联系。
+                                sent = sum(item["greeted"] for item in current_batch.greetings)
+                                if sent >= planned_task.target_success_count:
+                                    return
+                                preview = rank_recruitment_preview(requested, [candidate], profile=profile,
+                                                                   template=template, judge=judge, as_of=started_on)
+                                if not preview["contact_preview"]:
+                                    return
+                                if progress is not None:
+                                    progress(phase="contact", stage="greeting", current=current_batch.checked,
+                                             checked=current_batch.checked, budget=budget,
+                                             candidate=candidate["candidate_id"])
+                                candidate_id = candidate["candidate_id"]
+                                try:
+                                    event, reason = greet_current(client, candidate_id, planned_task.job, job_id, url_contains)
+                                except (OSError, ValueError):
+                                    reason = "send_state_unverified"
+                                    event = {"candidate_id": candidate_id, "greeted": False, "reason": reason}
+                                current_batch.greetings.append(event)
+                                current_batch.stop_reason = reason
+                                if (not reason and not planned_task.contact_limit_only
+                                        and sent + event["greeted"] >= planned_task.target_success_count):
+                                    current_batch.stop_reason = "contact_target_reached"
+                        elif resume_model is not None:
+                            # 纯筛选模式下边采集边后台并发调 LLM，避免采集完毕后再串行等待
+                            llm_executor = ThreadPoolExecutor(max_workers=_llm_workers())
+
+                            def on_candidate(_current_batch, candidate):
+                                cid = candidate["candidate_id"]
+                                pending_models[cid] = llm_executor.submit(recognize_candidate, candidate)
+                        else:
+                            on_candidate = None
+
                         try:
-                            if stop_reason not in {"page_challenge_detected", "job_context_changed", "session_expired"}:
-                                if client.has_recommend_challenge(url_contains):
-                                    stop_reason = "page_challenge_detected"
-                                elif not _detail_closed(client, url_contains):
-                                    stop_reason = "detail_cleanup_unverified"
-                        except Exception:
-                            stop_reason = "detail_cleanup_failed"
+                            batch = _collect(client, budget, url_contains, planned_task.job, job_id,
+                                             operation_delay, max_scrolls, no_new_limit, on_progress=on_progress,
+                                             on_candidate=on_candidate)
+                            stop_reason = batch.stop_reason
+                        finally:
+                            try:
+                                if stop_reason not in {"page_challenge_detected", "job_context_changed", "session_expired"}:
+                                    if client.has_recommend_challenge(url_contains):
+                                        stop_reason = "page_challenge_detected"
+                                    elif not _detail_closed(client, url_contains):
+                                        stop_reason = "detail_cleanup_unverified"
+                            except Exception:
+                                stop_reason = "detail_cleanup_failed"
 
-        if progress is not None:
+                        if progress is not None:
+                            progress(phase="ranking", stage="evaluating", current=None, checked=batch.checked, budget=budget)
+                        if resume_model is not None:
+                            for candidate in batch.observed:
+                                if "model_findings" not in candidate:
+                                    # 批量大模型识别期间逐人上报心跳，防止看门狗误判并及时响应取消
+                                    cid = candidate.get("candidate_id")
+                                    if progress is not None:
+                                        progress(phase="ranking", stage="evaluating", current=None,
+                                                 checked=batch.checked, budget=budget, candidate=cid)
+                                    future = pending_models.pop(cid, None)
+                                    if future is not None:
+                                        resume, findings, status = future.result()
+                                        candidate.update(
+                                            structured_evidence=resume,
+                                            resume_model_status=status,
+                                            model_findings=findings,
+                                        )
+                                    else:
+                                        apply_model(candidate)
+                    except BaseException:
+                        if llm_executor is not None:
+                            llm_cancelled = True
+                            llm_executor.shutdown(wait=False, cancel_futures=True)
+                        raise
+                    finally:
+                        if llm_executor is not None and not llm_cancelled:
+                            llm_executor.shutdown(wait=True)
+
+        if progress is not None and resume_model is None:
             progress(phase="ranking", stage="evaluating", current=None, checked=batch.checked, budget=budget)
         if resume_model is not None:
             for candidate in batch.observed:
                 if "model_findings" not in candidate:
-                    # 批量大模型识别期间逐人上报心跳，防止看门狗误判并及时响应取消
                     if progress is not None:
                         progress(phase="ranking", stage="evaluating", current=None, checked=batch.checked,
                                  budget=budget, candidate=candidate.get("candidate_id"))
@@ -601,18 +659,44 @@ def profile_fingerprint(data: dict) -> str:
     return sha256(json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
+def _llm_workers() -> int:
+    try:
+        workers = int(os.environ.get("BOSS_AGENT_LLM_WORKERS", "3"))
+    except ValueError:
+        workers = 3
+    return max(1, min(6, workers))
+
+
+def _min_detail_dwell(client: ChromeDebugClient) -> float:
+    """真人节奏：单份简历详情最低驻留 5.5–8.5 秒，防止短简历或短路秒开秒关。"""
+    if client.mock_dir is not None:
+        return 0.0
+    try:
+        low = float(os.environ.get("BOSS_AGENT_MIN_DETAIL_DWELL_MIN", "5.5"))
+        high = float(os.environ.get("BOSS_AGENT_MIN_DETAIL_DWELL_MAX", "8.5"))
+    except ValueError:
+        low, high = 5.5, 8.5
+    if high <= 0:
+        return 0.0
+    if high < low:
+        low = high
+    return random.uniform(low, high)
+
+
 def _human_delay(client: ChromeDebugClient) -> float:
-    """真人节奏：默认列表页候选人之间停 2 秒，可用环境变量调整。"""
+    """真人节奏：默认列表页候选人之间随机停 1.5–3.0 秒，消除固定周期特征。"""
     if client.mock_dir is not None:
         return 0
     try:
-        low = float(os.environ.get("BOSS_AGENT_CANDIDATE_DELAY_MIN", "2"))
-        high = float(os.environ.get("BOSS_AGENT_CANDIDATE_DELAY_MAX", "2"))
+        low = float(os.environ.get("BOSS_AGENT_CANDIDATE_DELAY_MIN", "1.5"))
+        high = float(os.environ.get("BOSS_AGENT_CANDIDATE_DELAY_MAX", "3.0"))
     except ValueError:
-        low, high = 2.0, 2.0
+        low, high = 1.5, 3.0
+    if high <= 0:
+        return 0
     if high < low:
-        low, high = high, low
-    return random.uniform(low, high) if high > 0 else 0
+        low = high
+    return random.uniform(low, high)
 
 
 if __name__ == "__main__":
