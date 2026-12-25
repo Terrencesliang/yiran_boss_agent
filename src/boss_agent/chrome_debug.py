@@ -5260,7 +5260,15 @@ class ChromeDebugClient:
                     ocr = latest.get("ocr") or {}
                     scroll = ocr.get("scrollContainer") or {}
                     positions = scroll.get("positions") or []
-                    if scroll and positions:
+                    ocr_text = str(ocr.get("text") or "")
+                    # 判据一：采集循环当次已判定触底（reachedBottom），直接视为完整，
+                    # 不再用滚动结束后重新读取的 scrollHeight 反推——BOSS 简历面板懒加载会使高度在采集后继续增长。
+                    if scroll and scroll.get("reachedBottom"):
+                        latest["ocrTruncated"] = False
+                    # 判据二：OCR 文本已包含页面底部特征（免责声明/牛人分析器），同样视为已采到末尾。
+                    elif ocr_text and self._ocr_text_reached_page_bottom(ocr_text):
+                        latest["ocrTruncated"] = False
+                    elif scroll and positions:
                         expected_end = max(0, scroll.get("scrollHeight", 0) - scroll.get("clientHeight", 0))
                         latest["ocrTruncated"] = positions[-1] < expected_end - 2
                     elif ocr.get("scrolledFallbackReason"):
@@ -5282,6 +5290,19 @@ class ChromeDebugClient:
             **latest, "captureReason": latest.get("captureStatus"),
             "captureStatus": "detail_not_ready_or_identity_unverified",
         }
+
+    @staticmethod
+    def _ocr_text_reached_page_bottom(text: str) -> bool:
+        """OCR 文本已包含 BOSS 简历面板底部特征时，判定采集已到达页面末尾（避免滚动高度误判截断）。"""
+        raw = str(text or "")
+        if not raw.strip():
+            return False
+        bottom_markers = (
+            "为妥善保护牛人",           # BOSS 简历底部免责声明开头
+            "牛人分析器",               # 简历面板底部「牛人分析器」模块
+            "未经BOSS直聘及牛人本人书面授权",  # 免责声明正文
+        )
+        return any(marker in raw for marker in bottom_markers)
 
     @staticmethod
     def _resume_detail_preview_ready(preview: str) -> bool:
@@ -5390,6 +5411,7 @@ class ChromeDebugClient:
         segments: list[dict[str, Any]] = []
         positions: list[float] = []
         last_scroll_container: dict[str, Any] = {}
+        reached_bottom = False
         fallback_reason = ""
         max_segments = 24
         previous_scroll_top: float | None = None
@@ -5477,11 +5499,15 @@ class ChromeDebugClient:
                 "dataUrl": data_url,
             })
             if scroll_info:
-                last_scroll_container = {**scroll_info, "positions": list(positions)}
+                last_scroll_container = {**scroll_info, "positions": list(positions), "reachedBottom": False}
             # 无可滚动容器或已滚动至底部时结束采集
             if not scroll_info or scroll_height <= client_height + 6:
+                # 无可滚动容器（内容本就不足一屏）或内容高度不超过视口：整份简历一屏可见，视为已到底
+                reached_bottom = True
                 break
             if current_top + client_height >= scroll_height - 6:
+                # 当次判定已触底：采完这一屏即视为完整，避免后续懒加载增长被误判为截断
+                reached_bottom = True
                 # 触底采集完成后回滚至简历中部（35%-55%），贴合人工复看核心经历的阅读习惯
                 max_scroll_top = max(0.0, scroll_height - client_height)
                 back_delta = current_top - max_scroll_top * random.uniform(0.35, 0.55)
@@ -5573,6 +5599,7 @@ class ChromeDebugClient:
                             merged_text = self._merge_ocr_segment_texts([retry_text])
             if merged_text:
                 status = "ok" if not errors else "partial"
+                scroll_payload = {**last_scroll_container, "reachedBottom": reached_bottom}
                 return {
                     "status": status,
                     "text": merged_text,
@@ -5580,7 +5607,7 @@ class ChromeDebugClient:
                     "segments": ocr_segments,
                     "segmentCount": len(ocr_segments),
                     "successfulSegmentCount": len([item for item in ocr_segments if item.get("status") == "ok"]),
-                    "scrollContainer": last_scroll_container,
+                    "scrollContainer": scroll_payload,
                     "resumeSource": "detail+canvas_ocr_scrolled",
                     "tesseract": tesseract,
                 }
