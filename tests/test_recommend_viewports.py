@@ -251,3 +251,29 @@ console.log(JSON.stringify({{overlayOut, overlayScrollTop, shortDownOut, shortTo
     assert payload["overlayScrollTop"] == 480
     assert payload["shortDownOut"] == {"advanced": False, "reason": "end_of_list"}
     assert payload["shortTopOut"] == {"advanced": True, "reason": ""}
+
+
+def test_preview_reports_stage_and_current_index(tmp_path):
+    cards = [{"candidateId": "c1", "cardIndex": 0}, {"candidateId": "c2", "cardIndex": 1}]
+    write_mock_data(tmp_path, cards, {
+        "c1": detail("c1", "学历：本科\n工作经历：负责天猫运营"),
+        "c2": detail("c2", "学历：本科\n工作经历：负责淘宝运营"),
+    })
+    client = ChromeDebugClient("http://localhost:9222", tmp_path)
+    updates = []
+    run_recommend_preview(
+        client,
+        parse_recruitment_task("岗位：运营，本科，最多检查2份简历"),
+        progress=lambda **update: updates.append(update),
+    )
+    collect_stages = [(u.get("candidate"), u.get("stage"), u.get("current"), u.get("checked"))
+                      for u in updates if u.get("phase") == "collect"]
+    assert ("c1", "opening", 1, 0) in collect_stages
+    assert ("c1", "reading", 1, 0) in collect_stages
+    assert ("c1", "waiting", None, 1) in collect_stages
+    assert ("c2", "opening", 2, 1) in collect_stages
+    assert ("c2", "reading", 2, 1) in collect_stages
+    assert ("c2", "waiting", None, 2) in collect_stages
+    ranking_updates = [u for u in updates if u.get("phase") == "ranking"]
+    assert ranking_updates
+    assert all(u.get("stage") == "evaluating" and u.get("current") is None for u in ranking_updates)

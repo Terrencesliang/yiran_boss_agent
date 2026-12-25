@@ -238,3 +238,84 @@ def test_sweep_stalled_marks_cancelled_and_stops_abandoned_worker(tmp_path, monk
     with pytest.raises(integration_mod.RunCancelled):
         desk.report_progress(run, phase="ranking", checked=20)
     assert "没有进展" in run["error"]
+
+
+def test_workspace_summarizes_preview_runs_and_serves_full_detail(tmp_path, monkeypatch):
+    import json
+    from threading import Thread
+    from urllib.request import ProxyHandler, Request, build_opener
+
+    module = load_server(monkeypatch)
+    desk = module.Workbench(tmp_path / "data", tmp_path, "http://example.invalid", tmp_path)
+    full_result = {
+        "summary": {"checked": 2, "qualified": 1, "actual_successful_contacts": 1},
+        "shortlist": ["cand-1"],
+        "inline_greetings": [{"candidate_id": "cand-1", "greeted": True, "reason": "confirmed"}],
+        "ranked_candidates": [{"candidate_id": "cand-1", "score": 100}],
+        "review_candidates": [{"candidate_id": "cand-2"}],
+        "rejected_candidates": [],
+        "capture_failed_candidates": [],
+    }
+    desk.state["runs"].append({
+        "id": "abcdef123456",
+        "action": "preview",
+        "status": "completed",
+        "result": full_result,
+    })
+    desk.state["runs"].append({
+        "id": "owned9999999",
+        "action": "preview",
+        "status": "completed",
+        "_snapshot_execution": {"owner": "other-owner"},
+        "result": full_result,
+    })
+    server = module.ThreadingHTTPServer(("127.0.0.1", 0), module.Handler)
+    server.workbench = desk
+    thread = Thread(target=server.serve_forever)
+    thread.start()
+    opener = build_opener(ProxyHandler({}))
+    base = f"http://127.0.0.1:{server.server_port}"
+
+    def get_json(path, cookie=None):
+        headers = {"Cookie": cookie} if cookie else {}
+        with opener.open(Request(base + path, headers=headers), timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        expect_http(403, lambda: get_json("/api/runs/abcdef123456"))
+        with opener.open(base + "/", timeout=5) as home:
+            cookie = home.headers["Set-Cookie"].split(";", 1)[0]
+        summary_runs = get_json("/api/workspace", cookie=cookie)["runs"]
+        run_summary = next(item for item in summary_runs if item["id"] == "abcdef123456")
+        assert run_summary["result_truncated"] is True
+        assert run_summary["result"]["summary"] == full_result["summary"]
+        assert run_summary["result"]["shortlist"] == ["cand-1"]
+        assert run_summary["result"]["inline_greetings"] == full_result["inline_greetings"]
+        for heavy_key in ("ranked_candidates", "review_candidates", "rejected_candidates", "capture_failed_candidates"):
+            assert heavy_key not in run_summary["result"]
+
+        detail = get_json("/api/runs/abcdef123456", cookie=cookie)
+        assert "result_truncated" not in detail
+        assert detail["result"]["ranked_candidates"] == full_result["ranked_candidates"]
+        expect_http(404, lambda: get_json("/api/runs/nonexistent1", cookie=cookie))
+        expect_http(404, lambda: get_json("/api/runs/owned9999999", cookie=cookie))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+        desk.executor.shutdown(wait=True)
+
+
+def test_report_progress_sets_and_clears_stage_and_current(tmp_path, monkeypatch):
+    module = load_server(monkeypatch)
+    desk = module.Workbench(tmp_path / "state", tmp_path, "mock://test", tmp_path)
+    run = {"id": "prog-1", "action": "preview", "status": "running"}
+    desk.state["runs"].append(run)
+    desk.report_progress(run, phase="collect", stage="reading", current=2, checked=1, budget=20)
+    assert run["progress"]["stage"] == "reading"
+    assert run["progress"]["current"] == 2
+    assert run["progress"]["budget"] == 20
+    desk.report_progress(run, phase="ranking", stage="evaluating", current=None, checked=2, budget=20)
+    assert run["progress"]["stage"] == "evaluating"
+    assert "current" not in run["progress"]
+    assert run["progress"]["budget"] == 20

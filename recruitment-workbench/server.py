@@ -37,6 +37,7 @@ from reviews import BlindStudy, ReviewAccessError, ReviewConflict
 
 
 RUN_REVIEW = re.compile(r"/api/runs/([a-f0-9]{12})/(candidates|differences|reviews|education-reviews)(?:/([^/]+))?")
+RUN_READ = re.compile(r"/api/runs/([A-Za-z0-9_-]{1,64})")
 STUDY_REVIEW = re.compile(r"/api/review-study(?:/([a-f0-9]{32})(?:/(annotate|adjudicate))?)?")
 PLAN_READ = re.compile(r"/api/plans/([a-f0-9]{32})")
 
@@ -143,6 +144,16 @@ class Handler(BaseHTTPRequestHandler):
         run, study = RUN_REVIEW.fullmatch(path), STUDY_REVIEW.fullmatch(path)
         if run or study:
             self.review_reply(run, study)
+            return
+        run_read = RUN_READ.fullmatch(path)
+        if run_read:
+            try:
+                owner = self.review_owner()
+                self.reply(self.server.workbench.run_detail(run_read[1], owner=owner))
+            except ReviewAccessError as error:
+                self.reply({"error": str(error)}, 403)
+            except KeyError:
+                self.reply({"error": "未找到对应的运行记录"}, 404)
             return
         plan = PLAN_READ.fullmatch(path)
         if plan:

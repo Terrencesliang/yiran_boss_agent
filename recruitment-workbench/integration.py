@@ -58,6 +58,12 @@ CHAT = "/web/chat/index"
 KNOWLEDGE_REPLY_ACTIONS = {"knowledge-reply-preview", "knowledge-reply-send"}
 NEW_GREETING_ACTIONS = {"new-greeting-preview", "new-greeting-reply"}
 WRITE_ACTIONS = {"greet", "send", "request-resume", "new-greeting-reply", "knowledge-reply-send"}
+PREVIEW_HEAVY_RESULT_KEYS = (
+    "ranked_candidates",
+    "review_candidates",
+    "rejected_candidates",
+    "capture_failed_candidates",
+)
 # 仅调用模型 API、不操作本机 Chrome 标签页的后台任务
 NON_BROWSER_ACTIONS = {"jd", "model-test"}
 FRIENDLY_BROWSER_ERRORS = {
@@ -227,13 +233,29 @@ class Workbench:
         temporary.write_text(json.dumps(self.state, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(self.file)
 
+    @staticmethod
+    def _public_run(run, *, summary_only=False):
+        public = {k: v for k, v in run.items() if not k.startswith("_")}
+        if (
+            summary_only
+            and public.get("action") == "preview"
+            and isinstance(public.get("result"), dict)
+            and any(key in public["result"] for key in PREVIEW_HEAVY_RESULT_KEYS)
+        ):
+            # 轮询列表只返回摘要与短名单等轻量字段，避免单次 /api/workspace 传输数 MB 候选人明细
+            public["result"] = {
+                k: v for k, v in public["result"].items() if k not in PREVIEW_HEAVY_RESULT_KEYS
+            }
+            public["result_truncated"] = True
+        return public
+
     def overview(self, *, owner=None):
         with self.lock:
             return {"jobs": [dict(job) for job in self.state["jobs"]],
                     "published_jobs": list(self.state["published_jobs"]),
                     "job_records": self.snapshots.jobs(),
                     "category_catalog": load_category_catalog(),
-                    "runs": [{k: v for k, v in run.items() if not k.startswith("_")}
+                    "runs": [self._public_run(run, summary_only=True)
                              for run in reversed(self.state["runs"][-60:])
                              if not run.get("_snapshot_execution") or run["_snapshot_execution"]["owner"] == owner],
                     "scheduler": self.state["scheduler"], "dispositions": dict(self.state["dispositions"]),
@@ -244,6 +266,16 @@ class Workbench:
                     "demo": self.demo, "example_request": DEMO_REQUEST if self.demo else None,
                     "configured_parser": ("ai" if not self.demo and os.environ.get("BOSS_TASK_AI_ENABLED", "").lower().strip()
                                           in {"1", "true", "yes"} else "rule")}
+
+    def run_detail(self, run_id, *, owner=None):
+        with self.lock:
+            for run in reversed(self.state["runs"]):
+                if run.get("id") != run_id:
+                    continue
+                if run.get("_snapshot_execution") and run["_snapshot_execution"]["owner"] != owner:
+                    raise KeyError(run_id)
+                return self._public_run(run, summary_only=False)
+        raise KeyError(run_id)
 
     def client(self):
         return ChromeDebugClient(self.endpoint, mock_dir=self.mock_dir)
@@ -834,10 +866,19 @@ class Workbench:
             if run.get("_cancelled") or run.get("_abandoned"):
                 raise RunCancelled()
             previous = run.get("progress") or {}
-            progress = {**previous, **{key: value for key, value in update.items() if value is not None},
-                        "updated": now}
-            changed = (progress.get("checked") != previous.get("checked")
-                       or progress.get("phase") != previous.get("phase"))
+            progress = dict(previous)
+            for key, value in update.items():
+                if value is None:
+                    # 阶段切换时显式传入 None 用于清空上一位候选人的单人序号或阶段标签
+                    if key in {"current", "stage"}:
+                        progress.pop(key, None)
+                else:
+                    progress[key] = value
+            progress["updated"] = now
+            changed = any(
+                progress.get(key) != previous.get(key)
+                for key in ("checked", "phase", "stage", "current", "greeted")
+            )
             run["progress"] = progress
             run["heartbeat"] = now
             if changed and now - run.get("_progress_written", 0) >= 2:

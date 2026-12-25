@@ -1,6 +1,25 @@
 const operationPages = {};
 const workspace = {jobs:[], published_jobs:[], job_records:[], job_requirements:{}, runs:[], scheduler:false, mode:"live", browser:null, selectedRun:"",
-  conversation:"", message:"", jd:"", edit:null, connection:"pending", runQuery:""};
+  conversation:"", message:"", jd:"", edit:null, connection:"pending", runQuery:"",
+  lastSyncedAt:0, runDetails:{}, runDetailLoading:{}};
+let workspaceRefreshPromise=null;
+function isWorkspaceStale(now=Date.now()) {
+  if(workspace.connection==="offline" || !Number.isFinite(workspace.lastSyncedAt) || workspace.lastSyncedAt<=0)return false;
+  return (typeof document!=="undefined" && document.hidden===true) || now-workspace.lastSyncedAt>6000;
+}
+async function loadRunDetail(runId) {
+  if(!runId)return null;
+  if(workspace.runDetails[runId])return workspace.runDetails[runId];
+  if(workspace.runDetailLoading[runId])return workspace.runDetailLoading[runId];
+  const pending=api("/api/runs/"+encodeURIComponent(runId)).then(detail=>{
+    workspace.runDetails[runId]=detail;
+    return detail;
+  }).finally(()=>{
+    delete workspace.runDetailLoading[runId];
+  });
+  workspace.runDetailLoading[runId]=pending;
+  return pending;
+}
 const greetingDraftKey="workbench-new-greeting-draft";
 try {
   const saved=JSON.parse(sessionStorage.getItem(greetingDraftKey)||"null");
@@ -258,54 +277,66 @@ async function post(url, data) {
   return api(url,{method:"POST",headers:{"Content-Type":"application/json","X-Workbench":"local-ui"},body:JSON.stringify(data)});
 }
 async function refreshWorkspace(renderNow=false) {
-  let data;
-  const firstLoad=workspace.connection!=="online";
-  try {data=await api("/api/workspace");workspace.connection="online";}
-  catch(error){workspace.connection="offline";if(typeof updateWorkspaceStatus==="function")updateWorkspaceStatus();throw error;}
-  // 会话 Cookie 过期时后端仅返回精简字段，先提示刷新并阻断后续 diff，避免每轮轮询误触发整页重绘
-  const sessionBanner=$("#session-expired-banner");
-  if(data.session_required){
-    workspace.session_required=true;
-    if(sessionBanner)sessionBanner.hidden=false;
-    if(typeof updateWorkspaceStatus==="function")updateWorkspaceStatus();
+  // 对定时轮询与切回前台的并发请求去重，避免重复拉取与竞态覆写
+  if(workspaceRefreshPromise) {
+    await workspaceRefreshPromise;
+    if(renderNow && !workspace.session_required)render();
     return;
   }
-  workspace.session_required=false;
-  if(sessionBanner)sessionBanner.hidden=true;
-  const jobsChanged=JSON.stringify(workspace.job_records)!==JSON.stringify(data.job_records);
-  const publishedChanged=JSON.stringify(workspace.published_jobs)!==JSON.stringify(data.published_jobs);
-  const exampleChanged=workspace.example_request!==data.example_request;
-  const filtersChanged=Boolean(workspace.boss_page_filter_options)!==Boolean(data.boss_page_filter_options);
-  Object.assign(workspace,data);
-  if(pendingJobReqSaves.size){
-    workspace.job_requirements={...(workspace.job_requirements||{})};
-    for(const [name,pending] of pendingJobReqSaves.entries()){
-      workspace.job_requirements[name]={...(workspace.job_requirements[name]||{}),...pending.snapshot};
+  const task=(async ()=>{
+    let data;
+    const firstLoad=workspace.connection!=="online";
+    try {data=await api("/api/workspace");workspace.connection="online";}
+    catch(error){workspace.connection="offline";if(typeof updateWorkspaceStatus==="function")updateWorkspaceStatus();throw error;}
+    workspace.lastSyncedAt=Date.now();
+    // 会话 Cookie 过期时后端仅返回精简字段，先提示刷新并阻断后续 diff，避免每轮轮询误触发整页重绘
+    const sessionBanner=$("#session-expired-banner");
+    if(data.session_required){
+      workspace.session_required=true;
+      if(sessionBanner)sessionBanner.hidden=false;
+      if(typeof updateWorkspaceStatus==="function")updateWorkspaceStatus();
+      return;
     }
-  }
-  if (typeof reviewWorkspaceReady==="function") reviewWorkspaceReady();
-  if (state.job && !workspace.job_records.some(job=>job.job_id===state.job)) {
-    state.job="";
-    scheduleTaskParse(false);
-  }
-  if (renderNow || (firstLoad && (state.page==="chat" || state.page==="knowledge-reply" || state.page==="knowledge-faq")) ||
-      ((jobsChanged || publishedChanged) && (state.page==="chat" || state.page==="knowledge-reply" || state.page==="knowledge-faq")) ||
-      ((jobsChanged || exampleChanged || filtersChanged) && state.page==="tasks")) render();
-  else if ($("#run-list") && typeof productRunList==="function") $("#run-list").innerHTML=productRunList();
-  if(typeof updateWorkspaceStatus==="function")updateWorkspaceStatus();
-  if(firstLoad && workspace.mode!=="mock"){
-    if(state.page==="chat"){
-      const draft=workspace.newGreetingDraft||{};
-      const selectedJob=workspace.published_jobs.includes(draft.job)?draft.job:"";
-      if(selectedJob && !String(draft.criteria||"").trim() && !String(draft.preferences||"").trim() && !jobReqSyncing.chat){
-        syncJobRequirements({target:"chat",jobName:selectedJob});
-      }
-    }else if(state.page==="tasks" && state.job){
-      if(!String(state.coreLines||"").trim() && !String(state.bonusLines||"").trim() && !jobReqSyncing.tasks){
-        syncJobRequirements({target:"tasks",jobId:state.job});
+    workspace.session_required=false;
+    if(sessionBanner)sessionBanner.hidden=true;
+    const jobsChanged=JSON.stringify(workspace.job_records)!==JSON.stringify(data.job_records);
+    const publishedChanged=JSON.stringify(workspace.published_jobs)!==JSON.stringify(data.published_jobs);
+    const exampleChanged=workspace.example_request!==data.example_request;
+    const filtersChanged=Boolean(workspace.boss_page_filter_options)!==Boolean(data.boss_page_filter_options);
+    Object.assign(workspace,data);
+    if(pendingJobReqSaves.size){
+      workspace.job_requirements={...(workspace.job_requirements||{})};
+      for(const [name,pending] of pendingJobReqSaves.entries()){
+        workspace.job_requirements[name]={...(workspace.job_requirements[name]||{}),...pending.snapshot};
       }
     }
-  }
+    if (typeof reviewWorkspaceReady==="function") reviewWorkspaceReady();
+    if (state.job && !workspace.job_records.some(job=>job.job_id===state.job)) {
+      state.job="";
+      scheduleTaskParse(false);
+    }
+    if (renderNow || (firstLoad && (state.page==="chat" || state.page==="knowledge-reply" || state.page==="knowledge-faq")) ||
+        ((jobsChanged || publishedChanged) && (state.page==="chat" || state.page==="knowledge-reply" || state.page==="knowledge-faq")) ||
+        ((jobsChanged || exampleChanged || filtersChanged) && state.page==="tasks")) render();
+    else if ($("#run-list") && typeof productRunList==="function") $("#run-list").innerHTML=productRunList();
+    if(typeof updateWorkspaceStatus==="function")updateWorkspaceStatus();
+    if(firstLoad && workspace.mode!=="mock"){
+      if(state.page==="chat"){
+        const draft=workspace.newGreetingDraft||{};
+        const selectedJob=workspace.published_jobs.includes(draft.job)?draft.job:"";
+        if(selectedJob && !String(draft.criteria||"").trim() && !String(draft.preferences||"").trim() && !jobReqSyncing.chat){
+          syncJobRequirements({target:"chat",jobName:selectedJob});
+        }
+      }else if(state.page==="tasks" && state.job){
+        if(!String(state.coreLines||"").trim() && !String(state.bonusLines||"").trim() && !jobReqSyncing.tasks){
+          syncJobRequirements({target:"tasks",jobId:state.job});
+        }
+      }
+    }
+  })();
+  workspaceRefreshPromise=task;
+  try {await task;}
+  finally {if(workspaceRefreshPromise===task)workspaceRefreshPromise=null;}
 }
 function actionPanel(name,body) {
   return '<section class="panel"><div class="panel-top"><h2>'+name+'</h2></div><div class="form">'+body+'</div></section>';
@@ -330,7 +361,8 @@ function greetingProgress(run) {
   const label=run.status==="queued"?"等待执行":updates[progress.phase]||"正在执行";
   return '<div class="greeting-progress"><div><strong>'+escape(label)+'</strong>'+
     (total?'<span>已处理 '+checked+' / '+total+' 人</span>':'')+'</div>'+
-    '<progress aria-label="新招呼运行进度" '+(total?'value="'+checked+'" max="'+total+'"':'')+'></progress></div>';
+    '<progress aria-label="新招呼运行进度" '+(total?'value="'+checked+'" max="'+total+'"':'')+'></progress>'+
+    (isWorkspaceStale()?'<p class="subtitle">页面在后台，进度可能滞后</p>':"")+'</div>';
 }
 function newGreetingResults(rows, reasons, dryRun) {
   const html=rows.map((row,index)=>{
@@ -376,8 +408,15 @@ function newGreetingResults(rows, reasons, dryRun) {
 }
 function renderRun(item=selectedRun(), inline=false) {
   if (!item) return "";
-  let body=item.error?'<p class="danger">'+escape(item.error)+'</p>':item.result?
-    '<details><summary>高级运行详情</summary>'+output(item.result)+'</details>':'<p>'+escape(phases[item.status])+'</p>';
+  const cached=workspace.runDetails?.[item.id];
+  const fullItem=cached || item;
+  const truncated=Boolean(item.result_truncated && !cached);
+  const loadingDetail=Boolean(workspace.runDetailLoading?.[item.id]);
+  let body=fullItem.error?'<p class="danger">'+escape(fullItem.error)+'</p>':truncated?
+    '<div class="controls">'+(loadingDetail?'<p class="subtitle">正在加载完整运行详情…</p>':
+      button("加载完整运行详情","load-run-detail",fullItem.id))+'</div>':fullItem.result?
+    '<details><summary>高级运行详情</summary>'+output(fullItem.result)+'</details>':'<p>'+escape(phases[fullItem.status])+'</p>';
+  item=fullItem;
   const completedPreview=item.action==="preview" && item.status==="completed" && item.result;
   if (completedPreview) body=button("在候选人页复核","review-run",item.id)+body;
   if (item.action.startsWith("knowledge-reply-") && ["queued","running"].includes(item.status)) {
@@ -1048,7 +1087,8 @@ function knowledgeReplyProgress(run) {
   const countText=total?("已处理 "+Math.min(checked,total)+" / "+total+" 条"):(checked>0?("已核对 "+checked+" 条"):"");
   return '<div class="greeting-progress"><div><strong>'+escape(label)+'</strong>'+
     (countText?'<span>'+escape(countText)+'</span>':'')+'</div>'+
-    '<progress aria-label="知识库回复运行进度" '+(total?'value="'+Math.min(checked,total)+'" max="'+total+'"':'')+'></progress></div>';
+    '<progress aria-label="知识库回复运行进度" '+(total?'value="'+Math.min(checked,total)+'" max="'+total+'"':'')+'></progress>'+
+    (isWorkspaceStale()?'<p class="subtitle">页面在后台，进度可能滞后</p>':"")+'</div>';
 }
 // 渲染沟通知识库回复的结果明细表（带状态药丸标签与来源层级）
 function knowledgeReplyResults(rows, reasons) {
@@ -1434,14 +1474,30 @@ document.addEventListener("click",async event=>{
       }
       return;
     }
-    if(data.run) {workspace.selectedRun=data.run;render();}
+    if(data.run) {
+      workspace.selectedRun=data.run;
+      render();
+      const targetRun=workspace.runs.find(item=>item.id===data.run);
+      if(targetRun?.result_truncated && !workspace.runDetails[data.run]){
+        loadRunDetail(data.run).then(()=>{if(workspace.selectedRun===data.run)render();})
+          .catch(error=>{state.message=error.message;render();});
+      }
+      return;
+    }
+    if(data.loadRunDetail){
+      await loadRunDetail(data.loadRunDetail);
+      render();
+      return;
+    }
     if(data.reviewRun){
-      const run=workspace.runs.find(item=>item.id===data.reviewRun), result=run?.result;
+      const run=workspace.runs.find(item=>item.id===data.reviewRun);
       if(run?.plan_id && typeof openReviewRun==="function") {
         navigate("review");
         await openReviewRun(run.id);
         return;
       }
+      const detail=run?.result_truncated && !workspace.runDetails[run.id]?await loadRunDetail(run.id):(workspace.runDetails[run?.id] || run);
+      const result=detail?.result;
       const rows=["ranked_candidates","rejected_candidates","review_candidates","capture_failed_candidates"]
         .flatMap(key=>result?.[key]||[]).map((row,index)=>({...row,id:"R"+String(index+1).padStart(2,"0"),
           eligibility:row.eligibility_status||row.hard_filter_status||"CAPTURE_FAILED"}));
@@ -1786,7 +1842,7 @@ content.addEventListener("submit",async event=>{
 });
 $("#session-reload-btn")?.addEventListener("click",()=>location.reload());
 refreshWorkspace().catch(()=>{});
-setInterval(async ()=>{
+async function pollWorkspace() {
   const wasRunning=running(), active=selectedRun()?.status;
   try {
     await refreshWorkspace();
@@ -1806,4 +1862,19 @@ setInterval(async ()=>{
     const finished=active && ["queued","running"].includes(active) && !["queued","running"].includes(selectedRun()?.status);
     if((wasRunning&&!running()||finished)&&(["runs","chat","knowledge-reply","jd","settings","jobs"].includes(state.page) || (state.page==="knowledge-faq" && !faqEditor.dirty)))render();
   } catch {}
-},2500);
+}
+setInterval(()=>{pollWorkspace();},2500);
+if(typeof document!=="undefined" && typeof document.addEventListener==="function"){
+  document.addEventListener("visibilitychange",()=>{
+    if(!document.hidden){
+      pollWorkspace();
+    }else if(typeof state!=="undefined" && state.page==="tasks" && typeof updateTaskStatus==="function"){
+      updateTaskStatus();
+    }
+  });
+}
+if(typeof window!=="undefined" && typeof window.addEventListener==="function"){
+  window.addEventListener("focus",()=>{
+    if(!workspace.lastSyncedAt || Date.now()-workspace.lastSyncedAt>=1000)pollWorkspace();
+  });
+}

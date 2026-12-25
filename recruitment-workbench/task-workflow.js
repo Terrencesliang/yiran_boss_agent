@@ -114,20 +114,46 @@ function formatElapsed(milliseconds) {
   const seconds=total%60;
   return "已用 "+minutes+":"+String(seconds).padStart(2,"0");
 }
+const runStageLabels={
+  opening:"打开简历",
+  reading:"读取/OCR 简历",
+  evaluating:"评估筛选条件",
+  greeting:"发送招呼",
+  scrolling:"滚动加载更多候选人",
+  waiting:"准备下一位",
+};
 function runProgress(run, offline) {
   if(!["queued","running"].includes(run.status))return "";
   const progress=run.progress || {};
+  const now=Date.now();
+  const lastSynced=Number.isFinite(workspace.lastSyncedAt) && workspace.lastSyncedAt>0?workspace.lastSyncedAt:0;
+  const stale=typeof isWorkspaceStale==="function"
+    ?isWorkspaceStale(now)
+    :(!offline && Boolean(lastSynced) && ((typeof document!=="undefined" && document.hidden===true) || now-lastSynced>6000));
   const checked=Number.isFinite(progress.checked)?progress.checked:null;
   const budget=Number.isFinite(progress.budget)?progress.budget:(state.plan?.task?.max_checks ?? null);
-  const percent=checked!=null && budget?Math.min(96, Math.round(checked/budget*100)):run.status==="queued"?0:8;
-  const label=progress.phase==="contact"?"候选人已通过，正在当前卡片发送招呼":
-    progress.phase==="ranking"?"正在判定筛选要求":
-    checked!=null?"正在核验候选人 "+checked+(budget?" / "+budget:"")+" 位":
-    run.status==="queued"?"任务已提交，正在等待执行":"正在打开 BOSS 页面，准备筛选";
-  const elapsed=formatElapsed(run.started?Date.now()-new Date(run.started).getTime():NaN);
+  const current=Number.isInteger(progress.current) && progress.current>0?progress.current:null;
+  // 内联评估/打招呼时 checked 已包含当前候选人，反推已完成人数避免文案自相矛盾
+  const completed=checked==null?null:(current!=null && current<=checked?Math.max(0,current-1):checked);
+  const percent=completed!=null && budget?Math.min(96, Math.round(completed/budget*100)):run.status==="queued"?0:8;
+  const doneText=completed!=null?"已完成 "+completed+(budget?" / "+budget:"")+" 人":"";
+  const stageText=runStageLabels[progress.stage] || "";
+  let label;
+  if(run.status==="queued")label="任务已提交，正在等待执行";
+  else if(progress.phase==="starting" || completed==null)label="正在打开 BOSS 页面，准备筛选";
+  else if(current!=null)label=doneText+" · 正在核验第 "+current+" 人"+(stageText?"（"+stageText+"）":"");
+  else if(progress.stage==="scrolling")label=doneText+" · 正在滚动加载更多候选人";
+  else if(progress.phase==="ranking")label=doneText+" · 正在汇总评估筛选结果";
+  else if(progress.phase==="contact")label=doneText+" · 正在发送招呼";
+  else if(budget && completed>=budget)label=doneText+" · 正在汇总筛选结果";
+  else label=doneText+" · 正在核验第 "+(completed+1)+" 人";
+  // 离线或后台滞后时冻结计时在最后一次成功同步时刻，避免出现「已用十几分钟但人数没动」的误导
+  const clockEnd=(offline || stale) && lastSynced?lastSynced:now;
+  const elapsed=formatElapsed(run.started?clockEnd-new Date(run.started).getTime():NaN);
   return '<div class="run-progress"><div class="run-progress-head"><span>'+(offline?"最后已知 · ":"")+escape(label)+
     (Number.isFinite(progress.greeted)?" · 已打招呼 "+escape(progress.greeted)+" 位":"")+'</span><span>'+
-    escape(elapsed)+'</span></div><progress class="run-progress-bar" max="100" value="'+percent+'" aria-label="筛选进度"></progress></div>';
+    escape(elapsed)+'</span></div><progress class="run-progress-bar" max="100" value="'+percent+'" aria-label="筛选进度"></progress>'+
+    (stale?'<p class="subtitle">页面在后台，进度可能滞后</p>':"")+'</div>';
 }
 function friendlyRunError(raw) {
   const text=String(raw || "").trim();

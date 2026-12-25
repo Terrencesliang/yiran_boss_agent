@@ -241,3 +241,140 @@ test("年龄与期望薪资在预览、复核和条件编辑器中的展示与�
   editorContext.state.editPlan.hard[1].value = [0, 15000];
   assert.throws(() => editorContext.editedConditions({}), /期望薪资必须是 1 到 1000000 之间的正整数/);
 });
+
+test("筛选进度文案区分已完成人数与当前阶段，后台滞后时冻结已用时间", () => {
+  const startMs = Date.UTC(2026, 11, 25, 8, 0, 0);
+  const lastSyncMs = startMs + 50_000;
+  let nowMs = lastSyncMs + 2_000;
+  const fakeDate = class extends Date {
+    constructor(...args) { super(...args); }
+    static now() { return nowMs; }
+  };
+  const workspace = {runs: [], lastSyncedAt: lastSyncMs, connection: "online"};
+  const doc = {hidden: false};
+  const context = vm.createContext({
+    workspace,
+    state: {previewRun: "r1", plan: {task: {max_checks: 20}}},
+    content: {addEventListener() {}},
+    operationPages: {},
+    escape: String,
+    button: String,
+    phases: {running: "正在执行"},
+    document: doc,
+    Date: fakeDate,
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "task-workflow.js"), "utf8"), context);
+
+  const started = new Date(startMs).toISOString();
+  const htmlOpening = context.runProgress({
+    status: "running", started,
+    progress: {phase: "collect", stage: "opening", current: 2, checked: 1, budget: 20},
+  }, false);
+  assert.match(htmlOpening, /已完成 1 \/ 20 人 · 正在核验第 2 人（打开简历）/);
+  assert.match(htmlOpening, /value="5"/);
+  assert.match(htmlOpening, /已用 0:52/);
+  assert.doesNotMatch(htmlOpening, /页面在后台，进度可能滞后/);
+
+  const htmlReading = context.runProgress({
+    status: "running", started,
+    progress: {phase: "collect", stage: "reading", current: 3, checked: 2, budget: 20},
+  }, false);
+  assert.match(htmlReading, /已完成 2 \/ 20 人 · 正在核验第 3 人（读取\/OCR 简历）/);
+
+  const htmlEval = context.runProgress({
+    status: "running", started,
+    progress: {phase: "ranking", stage: "evaluating", current: 2, checked: 2, budget: 20},
+  }, false);
+  assert.match(htmlEval, /已完成 1 \/ 20 人 · 正在核验第 2 人（评估筛选条件）/);
+
+  const htmlGreet = context.runProgress({
+    status: "running", started,
+    progress: {phase: "contact", stage: "greeting", current: 2, checked: 2, budget: 20, greeted: 1},
+  }, false);
+  assert.match(htmlGreet, /已完成 1 \/ 20 人 · 正在核验第 2 人（发送招呼）/);
+  assert.match(htmlGreet, /已打招呼 1 位/);
+
+  const htmlScroll = context.runProgress({
+    status: "running", started,
+    progress: {phase: "collect", stage: "scrolling", checked: 4, budget: 20},
+  }, false);
+  assert.match(htmlScroll, /已完成 4 \/ 20 人 · 正在滚动加载更多候选人/);
+
+  const htmlLegacy = context.runProgress({
+    status: "running", started,
+    progress: {phase: "collect", checked: 1, budget: 20},
+  }, false);
+  assert.match(htmlLegacy, /已完成 1 \/ 20 人 · 正在核验第 2 人/);
+
+  // 超过 6 秒未成功刷新时，冻结「已用」在 lastSyncedAt（0:50）并提示滞后
+  nowMs = lastSyncMs + 120_000;
+  const htmlStale = context.runProgress({
+    status: "running", started,
+    progress: {phase: "collect", stage: "reading", current: 2, checked: 1, budget: 20},
+  }, false);
+  assert.match(htmlStale, /已用 0:50/);
+  assert.match(htmlStale, /页面在后台，进度可能滞后/);
+});
+
+test("visibilitychange 切回前台立即刷新状态，并按需加载精简的运行详情", async () => {
+  const docHandlers = {};
+  const winHandlers = {};
+  const fetched = [];
+  const doc = {
+    hidden: true,
+    addEventListener: (event, handler) => { docHandlers[event] = handler; },
+  };
+  const win = {
+    addEventListener: (event, handler) => { winHandlers[event] = handler; },
+  };
+  const events = {addEventListener() {}};
+  const context = vm.createContext({
+    labels: {},
+    document: doc,
+    window: win,
+    content: events,
+    $: () => events,
+    state: {page: "runs", job: ""},
+    render() {},
+    escape: String,
+    api: async url => {
+      fetched.push(url);
+      if (url === "/api/workspace") return {runs: [], job_records: [], published_jobs: []};
+      if (url === "/api/runs/run123456789") {
+        return {
+          id: "run123456789", action: "preview", status: "completed",
+          result: {summary: {checked: 1, qualified: 1}, ranked_candidates: [{candidate_id: "c1"}]},
+        };
+      }
+      throw new Error("unexpected url: " + url);
+    },
+    setInterval() {},
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "operations.js"), "utf8"), context);
+  // 等待初始化 refreshWorkspace 完成
+  await new Promise(resolve => setImmediate(resolve));
+  const initialCount = fetched.length;
+  assert.equal(initialCount, 1);
+  assert.ok(vm.runInContext("workspace.lastSyncedAt", context) > 0);
+
+  // 切回前台触发 visibilitychange，立即发起一次 /api/workspace 请求
+  doc.hidden = false;
+  docHandlers.visibilitychange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fetched.length, initialCount + 1);
+  assert.equal(fetched[fetched.length - 1], "/api/workspace");
+
+  // 精简运行在未缓存详情前显示按需加载按钮；加载后显示完整明细
+  const truncatedRun = {
+    id: "run123456789", action: "preview", status: "completed", result_truncated: true,
+    result: {summary: {checked: 1, qualified: 1}, shortlist: ["c1"]},
+  };
+  context.output = value => JSON.stringify(value);
+  const beforeHtml = context.renderRun(truncatedRun, "body");
+  assert.match(beforeHtml, /data-load-run-detail="run123456789"/);
+  assert.match(beforeHtml, /review-run/);
+  await context.loadRunDetail("run123456789");
+  const afterHtml = context.renderRun(truncatedRun, "body");
+  assert.match(afterHtml, /ranked_candidates/);
+  assert.equal(fetched.filter(u => u === "/api/runs/run123456789").length, 1);
+});

@@ -138,6 +138,25 @@ def _record_capture_failure(
             batch.stop_reason = "consecutive_capture_failures"
 
 
+def _emit_progress(
+    on_progress,
+    batch: CaptureBatch,
+    candidate_id: str | None,
+    *,
+    stage: str | None = None,
+    current: int | None = None,
+) -> None:
+    if on_progress is None:
+        return
+    # 兼容只接受 (batch, candidate_id) 两个位置参数的旧回调
+    params = inspect.signature(on_progress).parameters
+    accepts_stage = "stage" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if accepts_stage:
+        on_progress(batch, candidate_id, stage=stage, current=current)
+    else:
+        on_progress(batch, candidate_id)
+
+
 def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget: int,
                           url_contains: str, job_id: str | None, delay: float, on_progress=None, on_candidate=None,
                           max_consecutive_failures: int = 3) -> None:
@@ -170,6 +189,8 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
             batch.skipped_viewed += 1
             continue
         batch.seen.add(candidate_id)
+        current_index = batch.checked + 1
+        _emit_progress(on_progress, batch, candidate_id, stage="opening", current=current_index)
         detail_reason: str | None = None
         try:
             if not _detail_closed(client, url_contains):
@@ -183,11 +204,14 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
                 if isinstance(raw_reason, str) and re.fullmatch(r"[a-z0-9_]{1,64}", raw_reason):
                     detail_reason = raw_reason
             else:
+                _emit_progress(on_progress, batch, candidate_id, stage="reading", current=current_index)
                 capture_kwargs = {}
                 if on_progress is not None:
                     params = inspect.signature(client.capture_candidate_resume).parameters
                     if "on_heartbeat" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                        capture_kwargs["on_heartbeat"] = lambda cid=candidate_id: on_progress(batch, cid)
+                        capture_kwargs["on_heartbeat"] = lambda cid=candidate_id, idx=current_index: _emit_progress(
+                            on_progress, batch, cid, stage="reading", current=idx,
+                        )
                 detail = client.capture_candidate_resume(
                     url_contains, expected_candidate_id=candidate_id, **capture_kwargs,
                 )
@@ -239,8 +263,7 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
         else:
             if on_candidate is not None:
                 on_candidate(batch, batch.observed[-1])
-        if on_progress is not None:
-            on_progress(batch, candidate_id)
+        _emit_progress(on_progress, batch, candidate_id, stage="waiting", current=None)
         if batch.stop_reason:
             break
         # 候选人判定完成后立即关闭简历弹窗，回到列表页再做间隔等待
@@ -309,8 +332,7 @@ def _collect(client: ChromeDebugClient, budget: int, url_contains: str, job_titl
             batch.stop_reason = "recommend_viewport_capture_error"
             break
         # 每次滑屏后刷新进度心跳并响应手动中断，避免连续滑过大量已读简历时触发无进展超时
-        if on_progress is not None:
-            on_progress(batch, None)
+        _emit_progress(on_progress, batch, None, stage="scrolling", current=None)
     return batch
 
 
@@ -429,13 +451,16 @@ def run_recommend_preview(
                     try:
                         on_progress = None
                         if progress is not None:
-                            def on_progress(batch, candidate_id, _budget=budget):
-                                progress(phase="collect", checked=batch.checked, budget=_budget, candidate=candidate_id,
+                            def on_progress(batch, candidate_id, *, stage=None, current=None, _budget=budget):
+                                progress(phase="collect", stage=stage, current=current, checked=batch.checked,
+                                         budget=_budget, candidate=candidate_id,
                                          **({"greeted": sum(item["greeted"] for item in batch.greetings)}
                                             if greet_current is not None else {}))
                         def on_candidate(current_batch, candidate):
                             if progress is not None:
-                                progress(phase="ranking", checked=current_batch.checked, budget=budget)
+                                progress(phase="ranking", stage="evaluating", current=current_batch.checked,
+                                         checked=current_batch.checked, budget=budget,
+                                         candidate=candidate["candidate_id"])
                             if resume_model is not None:
                                 apply_model(candidate)
                             # 仅设联系上限时，用完额度仍继续筛选，后续候选人不再发起联系。
@@ -447,7 +472,9 @@ def run_recommend_preview(
                             if not preview["contact_preview"]:
                                 return
                             if progress is not None:
-                                progress(phase="contact", checked=current_batch.checked, budget=budget)
+                                progress(phase="contact", stage="greeting", current=current_batch.checked,
+                                         checked=current_batch.checked, budget=budget,
+                                         candidate=candidate["candidate_id"])
                             candidate_id = candidate["candidate_id"]
                             try:
                                 event, reason = greet_current(client, candidate_id, planned_task.job, job_id, url_contains)
@@ -475,18 +502,18 @@ def run_recommend_preview(
                             stop_reason = "detail_cleanup_failed"
 
         if progress is not None:
-            progress(phase="ranking", checked=batch.checked, budget=budget)
+            progress(phase="ranking", stage="evaluating", current=None, checked=batch.checked, budget=budget)
         if resume_model is not None:
             for candidate in batch.observed:
                 if "model_findings" not in candidate:
                     # 批量大模型识别期间逐人上报心跳，防止看门狗误判并及时响应取消
                     if progress is not None:
-                        progress(phase="ranking", checked=batch.checked, budget=budget,
-                                 candidate=candidate.get("candidate_id"))
+                        progress(phase="ranking", stage="evaluating", current=None, checked=batch.checked,
+                                 budget=budget, candidate=candidate.get("candidate_id"))
                     apply_model(candidate)
         on_rank_progress = (
-            (lambda candidate_id: progress(phase="ranking", checked=batch.checked, budget=budget,
-                                           candidate=candidate_id))
+            (lambda candidate_id: progress(phase="ranking", stage="evaluating", current=None, checked=batch.checked,
+                                           budget=budget, candidate=candidate_id))
             if progress is not None else None
         )
         result = rank_recruitment_preview(
@@ -500,7 +527,8 @@ def run_recommend_preview(
         for key in ("ranked_candidates", "rejected_candidates", "review_candidates"):
             for row in result[key]:
                 if progress is not None and education_model is not None:
-                    progress(phase="ranking", checked=batch.checked, budget=budget, candidate=row["candidate_id"])
+                    progress(phase="ranking", stage="evaluating", current=None, checked=batch.checked,
+                             budget=budget, candidate=row["candidate_id"])
                 row["job"] = planned_task.job
                 candidate = observed[row["candidate_id"]]
                 row["candidate_evidence"] = evidence_report(candidate, capture_batch_id, started_on, task=planned_task,
