@@ -27,9 +27,10 @@ reports/
 *.xls
 *.csv
 
-# Local environment and secrets
+# Local environment and secrets（模板文件需入库，真实 .env 不提交）
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 *.p12

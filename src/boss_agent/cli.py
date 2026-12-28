@@ -60,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     contact_parser = subparsers.add_parser("contact-recruitment", help="Contact an explicit qualified preview shortlist")
     contact_parser.add_argument("--preview-report", required=True)
     contact_parser.add_argument("--candidate-id", action="append", required=True)
-    contact_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    contact_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     contact_parser.add_argument("--state-file", default="reports/recommend_contact_state.json")
     contact_parser.add_argument("--send", action="store_true")
     contact_parser.add_argument("--use-llm", action="store_true")
@@ -75,49 +75,49 @@ def build_parser() -> argparse.ArgumentParser:
     action_subparsers = action_parser.add_subparsers(dest="action_command", required=True)
 
     conversation_parser = capture_subparsers.add_parser("conversation")
-    conversation_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    conversation_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     conversation_parser.add_argument("--mock-dir")
     conversation_parser.add_argument("--url-contains", default="/web/geek/chat")
 
     structured_parser = capture_subparsers.add_parser("conversation-structured")
-    structured_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    structured_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     structured_parser.add_argument("--mock-dir")
     structured_parser.add_argument("--url-contains", default="/web/geek/chat")
 
     attachment_link_parser = capture_subparsers.add_parser("attachment-link")
-    attachment_link_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    attachment_link_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     attachment_link_parser.add_argument("--mock-dir")
     attachment_link_parser.add_argument("--url-contains", default="/web/chat/index")
 
     inbox_unread_parser = capture_subparsers.add_parser("inbox-unread")
-    inbox_unread_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    inbox_unread_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     inbox_unread_parser.add_argument("--mock-dir")
     inbox_unread_parser.add_argument("--url-contains", default="/web/chat/index")
 
     job_filter_options_parser = capture_subparsers.add_parser("job-filter-options")
-    job_filter_options_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    job_filter_options_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     job_filter_options_parser.add_argument("--mock-dir")
     job_filter_options_parser.add_argument("--url-contains", default="/web/chat/index")
 
     recommend_candidates_parser = capture_subparsers.add_parser("recommend-candidates")
-    recommend_candidates_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    recommend_candidates_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     recommend_candidates_parser.add_argument("--mock-dir")
     recommend_candidates_parser.add_argument("--url-contains", default="/web/chat/recommend")
     recommend_candidates_parser.add_argument("--max-count", type=int, default=20)
 
     recommend_resume_cards_parser = capture_subparsers.add_parser("recommend-resume-cards")
-    recommend_resume_cards_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    recommend_resume_cards_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     recommend_resume_cards_parser.add_argument("--mock-dir")
     recommend_resume_cards_parser.add_argument("--url-contains", default="/web/chat/recommend")
     recommend_resume_cards_parser.add_argument("--max-scrolls", type=int, default=12)
 
     score_conversation_parser = score_subparsers.add_parser("conversation")
-    score_conversation_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    score_conversation_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     score_conversation_parser.add_argument("--mock-dir")
     score_conversation_parser.add_argument("--url-contains", default="/web/geek/chat")
 
     score_recommendation_parser = score_subparsers.add_parser("recommendation")
-    score_recommendation_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    score_recommendation_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     score_recommendation_parser.add_argument("--mock-dir")
     score_recommendation_parser.add_argument("--url-contains", default="/web/chat/recommend")
     score_recommendation_parser.add_argument("--job-title", required=True)
@@ -125,55 +125,55 @@ def build_parser() -> argparse.ArgumentParser:
     score_recommendation_parser.add_argument("--min-score", type=int, default=70)
 
     draft_reply_parser = draft_subparsers.add_parser("reply")
-    draft_reply_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    draft_reply_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     draft_reply_parser.add_argument("--mock-dir")
     draft_reply_parser.add_argument("--url-contains", default="/web/geek/chat")
     draft_reply_parser.add_argument("--knowledge-dir", default=str((Path.cwd() / "knowledge").resolve()))
 
     draft_fill_parser = draft_subparsers.add_parser("fill")
-    draft_fill_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    draft_fill_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     draft_fill_parser.add_argument("--mock-dir")
     draft_fill_parser.add_argument("--url-contains", default="/web/geek/chat")
     draft_fill_parser.add_argument("--knowledge-dir", default=str((Path.cwd() / "knowledge").resolve()))
 
     resume_consent_parser = action_subparsers.add_parser("resume-consent")
-    resume_consent_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    resume_consent_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     resume_consent_parser.add_argument("--mock-dir")
     resume_consent_parser.add_argument("--url-contains", default="/web/chat/index")
 
     download_resume_parser = action_subparsers.add_parser("download-resume")
-    download_resume_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    download_resume_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     download_resume_parser.add_argument("--mock-dir")
     download_resume_parser.add_argument("--url-contains", default="/web/chat/index")
     download_resume_parser.add_argument("--downloads-dir", default=str(Path.home() / "Downloads"))
 
     open_conversation_parser = action_subparsers.add_parser("open-conversation")
-    open_conversation_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    open_conversation_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     open_conversation_parser.add_argument("--mock-dir")
     open_conversation_parser.add_argument("--url-contains", default="/web/chat/index")
     open_conversation_parser.add_argument("--data-id")
     open_conversation_parser.add_argument("--candidate-name")
 
     prepare_reply_parser = action_subparsers.add_parser("prepare-reply")
-    prepare_reply_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    prepare_reply_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     prepare_reply_parser.add_argument("--mock-dir")
     prepare_reply_parser.add_argument("--url-contains", default="/web/chat/index")
     prepare_reply_parser.add_argument("--downloads-dir", default=str(Path.home() / "Downloads"))
     prepare_reply_parser.add_argument("--knowledge-dir", default=str((Path.cwd() / "knowledge").resolve()))
 
     close_attachment_preview_parser = action_subparsers.add_parser("close-attachment-preview")
-    close_attachment_preview_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    close_attachment_preview_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     close_attachment_preview_parser.add_argument("--mock-dir")
     close_attachment_preview_parser.add_argument("--url-contains", default="/web/chat/index")
 
     switch_job_filter_parser = action_subparsers.add_parser("switch-job-filter")
-    switch_job_filter_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    switch_job_filter_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     switch_job_filter_parser.add_argument("--mock-dir")
     switch_job_filter_parser.add_argument("--url-contains", default="/web/chat/index")
     switch_job_filter_parser.add_argument("--job-text", required=True)
 
     traverse_job_search_parser = action_subparsers.add_parser("traverse-job-search")
-    traverse_job_search_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    traverse_job_search_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     traverse_job_search_parser.add_argument("--mock-dir")
     traverse_job_search_parser.add_argument("--url-contains", default="zhipin.com")
     traverse_job_search_parser.add_argument("--max-count", type=int, default=20)
@@ -186,7 +186,7 @@ def build_parser() -> argparse.ArgumentParser:
     traverse_job_search_parser.add_argument("--expectation")
 
     process_unread_parser = action_subparsers.add_parser("process-unread")
-    process_unread_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    process_unread_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     process_unread_parser.add_argument("--mock-dir")
     process_unread_parser.add_argument("--url-contains", default="/web/chat/index")
     process_unread_parser.add_argument("--downloads-dir", default=str(Path.home() / "Downloads"))
@@ -197,7 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
     process_unread_parser.add_argument("--fallback-today", action="store_true")
 
     send_unread_message_parser = action_subparsers.add_parser("send-unread-message")
-    send_unread_message_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    send_unread_message_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     send_unread_message_parser.add_argument("--mock-dir")
     send_unread_message_parser.add_argument("--url-contains", default="/web/chat/index")
     send_unread_message_parser.add_argument("--job-text", required=True)
@@ -208,7 +208,7 @@ def build_parser() -> argparse.ArgumentParser:
     send_unread_message_parser.add_argument("--dry-run", action="store_true")
 
     request_resume_parser = action_subparsers.add_parser("request-resume-new-greetings")
-    request_resume_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    request_resume_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     request_resume_parser.add_argument("--mock-dir")
     request_resume_parser.add_argument("--url-contains", default="/web/chat/index")
     request_resume_parser.add_argument("--job-text", required=True)
@@ -221,7 +221,7 @@ def build_parser() -> argparse.ArgumentParser:
     request_resume_parser.add_argument("--send", action="store_true")
 
     knowledge_reply_parser = action_subparsers.add_parser("reply-unread-with-knowledge")
-    knowledge_reply_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    knowledge_reply_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     knowledge_reply_parser.add_argument("--mock-dir")
     knowledge_reply_parser.add_argument("--url-contains", default="/web/chat/index")
     knowledge_reply_parser.add_argument("--job-text", required=True)
@@ -233,7 +233,7 @@ def build_parser() -> argparse.ArgumentParser:
     knowledge_reply_parser.add_argument("--send", action="store_true")
 
     process_all_today_parser = action_subparsers.add_parser("process-all-today")
-    process_all_today_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    process_all_today_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     process_all_today_parser.add_argument("--mock-dir")
     process_all_today_parser.add_argument("--url-contains", default="/web/chat/index")
     process_all_today_parser.add_argument("--downloads-dir", default=str(Path.home() / "Downloads"))
@@ -244,7 +244,7 @@ def build_parser() -> argparse.ArgumentParser:
     process_all_today_parser.add_argument("--send", action="store_true")
 
     search_recommendations_parser = action_subparsers.add_parser("search-recommendations")
-    search_recommendations_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    search_recommendations_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     search_recommendations_parser.add_argument("--mock-dir")
     search_recommendations_parser.add_argument("--url-contains", default="/web/chat/recommend")
     search_recommendations_parser.add_argument("--job-title", required=True)
@@ -252,7 +252,7 @@ def build_parser() -> argparse.ArgumentParser:
     search_recommendations_parser.add_argument("--filter", action="append", default=[])
 
     process_recommendations_parser = action_subparsers.add_parser("process-recommendations")
-    process_recommendations_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    process_recommendations_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     process_recommendations_parser.add_argument("--mock-dir")
     process_recommendations_parser.add_argument("--url-contains", default="/web/chat/recommend")
     process_recommendations_parser.add_argument("--job-title", required=True)
@@ -264,7 +264,7 @@ def build_parser() -> argparse.ArgumentParser:
     process_recommendations_parser.add_argument("--send", action="store_true")
 
     filter_recommendations_parser = action_subparsers.add_parser("filter-recommendations")
-    filter_recommendations_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    filter_recommendations_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     filter_recommendations_parser.add_argument("--mock-dir")
     filter_recommendations_parser.add_argument("--url-contains", default="/web/chat/recommend")
     filter_recommendations_parser.add_argument("--criteria", required=True)
@@ -272,13 +272,13 @@ def build_parser() -> argparse.ArgumentParser:
     filter_recommendations_parser.add_argument("--model")
 
     greet_recommendations_parser = action_subparsers.add_parser("greet-recommendations")
-    greet_recommendations_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    greet_recommendations_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     greet_recommendations_parser.add_argument("--mock-dir")
     greet_recommendations_parser.add_argument("--url-contains", default="/web/chat/recommend")
     greet_recommendations_parser.add_argument("--name", action="append", default=[])
 
     screen_and_greet_parser = action_subparsers.add_parser("screen-and-greet-recommendations")
-    screen_and_greet_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    screen_and_greet_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     screen_and_greet_parser.add_argument("--mock-dir")
     screen_and_greet_parser.add_argument("--url-contains", default="/web/chat/recommend")
     screen_and_greet_parser.add_argument("--criteria", required=True)
@@ -288,7 +288,7 @@ def build_parser() -> argparse.ArgumentParser:
     screen_and_greet_parser.add_argument("--dry-run", action="store_true")
 
     capability_greet_parser = action_subparsers.add_parser("screen-and-greet-capability")
-    capability_greet_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    capability_greet_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     capability_greet_parser.add_argument("--mock-dir")
     capability_greet_parser.add_argument("--url-contains", default="/web/chat/recommend")
     capability_greet_parser.add_argument("--criteria", required=True)
@@ -309,7 +309,7 @@ def build_parser() -> argparse.ArgumentParser:
     detail_greet_parser.add_argument("--max-scrolls", type=int)
     detail_greet_parser.add_argument("--no-new-viewports", type=int)
     detail_greet_parser.add_argument("--use-llm", action="store_true")
-    detail_greet_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    detail_greet_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     detail_greet_parser.add_argument("--mock-dir")
     detail_greet_parser.add_argument("--url-contains", default="/web/chat/recommend")
     detail_greet_parser.add_argument("--job-title", default="")
@@ -330,15 +330,15 @@ def build_parser() -> argparse.ArgumentParser:
     debug_subparsers = debug_parser.add_subparsers(dest="debug_command", required=True)
 
     version_parser = debug_subparsers.add_parser("version")
-    version_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    version_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     version_parser.add_argument("--mock-file")
 
     pages_parser = debug_subparsers.add_parser("pages")
-    pages_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    pages_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     pages_parser.add_argument("--mock-dir")
 
     detect_parser = debug_subparsers.add_parser("detect-page")
-    detect_parser.add_argument("--endpoint", default="http://127.0.0.1:9222")
+    detect_parser.add_argument("--endpoint", default="http://127.0.0.1:9445")
     detect_parser.add_argument("--mock-dir")
 
     launch_parser = debug_subparsers.add_parser("launch-chrome")
@@ -350,7 +350,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--user-data-dir",
         default=str((Path.cwd() / ".chrome-profile").resolve()),
     )
-    launch_parser.add_argument("--port", type=int, default=9222)
+    launch_parser.add_argument("--port", type=int, default=9445)
     launch_parser.add_argument("--dry-run", action="store_true")
 
     open_boss_parser = debug_subparsers.add_parser("open-boss")
@@ -362,7 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--user-data-dir",
         default=str((Path.cwd() / ".chrome-profile").resolve()),
     )
-    open_boss_parser.add_argument("--port", type=int, default=9222)
+    open_boss_parser.add_argument("--port", type=int, default=9445)
     open_boss_parser.add_argument(
         "--page",
         choices=["recommend", "chat"],
@@ -1168,7 +1168,7 @@ def _load_screen_recommend_detail_config(args: argparse.Namespace) -> dict[str, 
         report_path = file_config.get("reportPath") or file_config.get("report_path") or args.report_path
 
     return {
-        "endpoint": args.endpoint or file_config.get("endpoint") or "http://127.0.0.1:9222",
+        "endpoint": args.endpoint or file_config.get("endpoint") or "http://127.0.0.1:9445",
         "mock_dir": args.mock_dir or file_config.get("mockDir") or file_config.get("mock_dir"),
         "url_contains": args.url_contains or file_config.get("urlContains") or file_config.get("url_contains") or "/web/chat/recommend",
         "job_title": args.job_title or file_config.get("jobTitle") or file_config.get("job_title") or "",

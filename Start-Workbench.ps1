@@ -3,7 +3,8 @@
     [switch]$Demo,
     [switch]$NoOpen,
     [switch]$SetupOnly,
-    [ValidateRange(1, 65535)][int]$Port
+    [ValidateRange(1, 65535)][int]$Port,
+    [ValidateRange(1, 65535)][int]$DebugPort = 9445
 )
 
 # 启用严格错误中止模式
@@ -556,7 +557,7 @@ try {
     New-Item -Path $runtime -ItemType Directory -Force | Out-Null
     $log = Join-Path $runtime "launcher-$Port.stderr.log"
     $mode = if ($Demo) { '--demo' } else { '--model-only' }
-    $worker = Start-Process -FilePath $script:PythonExe -ArgumentList @("`"$server`"", '--port', $Port, $mode) `
+    $worker = Start-Process -FilePath $script:PythonExe -ArgumentList @("`"$server`"", '--port', $Port, '--debug-port', $DebugPort, $mode) `
         -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -RedirectStandardError $log -PassThru
     Set-Content -LiteralPath $pidFile -Value $worker.Id -Encoding Ascii
 

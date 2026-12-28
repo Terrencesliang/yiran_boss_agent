@@ -27,6 +27,16 @@
 
 打开 [本地工作台](http://127.0.0.1:8766/)。
 
+### 新电脑首次配置（拉代码后必做）
+
+1. **模型密钥**：把 `boss-agent/.env.example` 复制为 `boss-agent/.env`，填入自己的 `BOSS_AGENT_LLM_API_KEY`（`BASE_URL`/`MODEL` 保持默认即可）。`.env` 不随 git 同步，缺它会退回规则模式。
+2. **Python 依赖**：`pip install -e boss-agent`（或直接跑 `Start-Workbench.cmd`，会自动补齐 `websocket-client`、`pypdf`）。
+3. **浏览器调试端口统一为 9445**：工作台、`Start-Workbench.ps1` 和 CLI 都默认连 `http://127.0.0.1:9445`。
+   - 推荐直接用工作台「连接浏览器」按钮，它会自动以 `--remote-debugging-port=9445` 启动专用 Chrome；
+   - 手动启动 Chrome 时必须带这个端口，例如
+     `chrome.exe --remote-debugging-port=9445 --user-data-dir="D:\BOSS直聘\boss-agent\.chrome-profile-9445"`；
+   - 不要用 9222 等其他端口，否则工作台连不上（CLI 的 `--endpoint` / `--port` 默认值已统一为 9445）。
+
 - 岗位管理支持读取 BOSS 岗位、本地编辑、启停和配置预览间隔。
 - 任务解析接受自然语言，解析成功后可提交筛选预览。队列保留状态和错误，调度默认关闭，定时只运行预览。
 - 候选人页可查看筛选证据、维护本地处置状态、导入匿名报告，并查询专业目录。
