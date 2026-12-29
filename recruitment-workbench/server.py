@@ -212,6 +212,7 @@ class Handler(BaseHTTPRequestHandler):
                   "/vendor/app.css": ("vendor/app.css", "text/css"),
                   "/vendor/favicon.svg": ("vendor/favicon.svg", "image/svg+xml"),
                   "/experience.js": ("experience.js", "text/javascript"),
+                  "/experience.css": ("experience.css", "text/css"),
                   "/app.js": ("app.js", "text/javascript"), "/operations.js": ("operations.js", "text/javascript"),
                   "/reviews.js": ("reviews.js", "text/javascript"),
                   "/condition-editor.js": ("condition-editor.js", "text/javascript"),
