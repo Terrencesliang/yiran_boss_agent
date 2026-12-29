@@ -285,6 +285,13 @@ function Ensure-PythonDependencies {
         return
     }
 
+    # 锁文件指纹变了但核心依赖其实已完整（例如 venv 缺 pip 元数据）时，直接复用并刷新指纹，避免无谓的 pip 安装失败
+    if (Test-PythonDependenciesReady) {
+        try { Set-Content -LiteralPath $stampFile -Value $currentHash -Encoding ASCII -NoNewline } catch {}
+        Write-Host 'Python 核心依赖已就绪，跳过安装。'
+        return
+    }
+
     Write-Host '正在安装或更新项目 Python 依赖...'
     Push-Location -LiteralPath $PSScriptRoot
     try {
