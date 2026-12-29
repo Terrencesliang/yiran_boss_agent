@@ -1708,3 +1708,39 @@
   border: 3px solid #dff3da; border-top-color: #2b6d3b;
   animation: spin-slow .75s linear infinite;
 }
+
+/* ===== 相关经验认定标准面板 ===== */
+.xp-panel { @apply rounded-xl2 border border-line bg-surface p-4 shadow-card; }
+.xp-panel > summary { @apply cursor-pointer list-none text-[13.5px] font-semibold text-ink; }
+.xp-panel > summary::-webkit-details-marker { display: none; }
+.xp-panel > summary::before { content: '▸'; @apply mr-1.5 inline-block text-ink-mute transition-transform; }
+.xp-panel[open] > summary::before { transform: rotate(90deg); }
+.xp-panel-head { @apply flex flex-wrap items-center gap-2; }
+.xp-title { @apply text-[13.5px] font-semibold text-ink; }
+.xp-badge { @apply rounded-full px-2 py-0.5 text-[11px] font-semibold; }
+.xp-badge.is-on { background: #e6f4ec; color: #127a52; }
+.xp-badge.is-off { background: #eef2f7; color: #647a6a; }
+.xp-ver { @apply text-[11px] text-ink-mute; }
+.xp-help { @apply mt-2 mb-0 text-[12px] leading-relaxed text-ink-mute; }
+.xp-toolbar { @apply mt-3 flex flex-wrap items-center justify-between gap-2; }
+.xp-switch { @apply inline-flex cursor-pointer items-center gap-1.5 text-[12.5px] font-medium text-ink; }
+.xp-actions { @apply flex flex-wrap items-center gap-1.5; }
+.xp-card { @apply mt-3 grid gap-2.5 rounded-[10px] border border-line bg-[#fbfdfb] p-3.5; }
+.xp-card-head { @apply flex flex-wrap items-end gap-2.5; }
+.xp-field { @apply grid gap-1 text-[12px] text-ink-mute; }
+.xp-field > span { @apply text-[12px] font-medium text-ink-mute; }
+.xp-field.is-grow { @apply min-w-[180px] flex-1; }
+.xp-field.is-block { @apply w-full; }
+.xp-field input, .xp-field select, .xp-field textarea { @apply h-9 w-full text-[13px] text-ink; }
+.xp-field textarea { @apply h-auto py-2 leading-relaxed; }
+.xp-advanced { @apply mt-1 text-[12px]; }
+.xp-advanced > summary { @apply cursor-pointer text-[12.5px] font-medium text-brand-600; }
+.xp-dim { @apply mt-2 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-2 rounded-[8px] border border-line bg-white p-2.5; }
+.xp-dim > *:nth-child(3), .xp-dim > *:nth-child(4) { @apply col-span-1; }
+.xp-dim > button { @apply justify-self-end; }
+.xp-adv-actions { @apply mt-2; }
+.xp-field-row { @apply mt-2 grid grid-cols-2 gap-2.5; }
+.xp-empty { @apply mt-3 rounded-[10px] border border-dashed border-line bg-[#fafdf9] px-3.5 py-4 text-[12.5px] text-ink-mute; }
+.xp-hint { @apply m-0 text-[12px] text-ink-mute; }
+.xp-footer { @apply mt-3 flex flex-wrap items-center gap-2.5; }
+.xp-status { @apply text-[12px] text-ink-mute; }

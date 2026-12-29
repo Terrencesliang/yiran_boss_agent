@@ -454,8 +454,15 @@ class Workbench:
                 reason = str(detail.get("reason") or "")
                 if reason == "job_not_found":
                     raise ValueError(f"未在 BOSS 职位管理中找到岗位「{job_name}」，请确认岗位状态后重试")
-                if reason == "description_empty":
-                    raise ValueError(f"岗位「{job_name}」在 BOSS 职位管理中暂无职位描述内容")
+                messages = {
+                    "description_empty": "已找到职位描述框，但读取到的内容为空",
+                    "description_field_missing": "无法唯一定位职位描述输入框",
+                    "edit_frame_unavailable": "无法读取职位编辑页内嵌表单",
+                    "edit_timeout": "职位编辑页未打开或加载超时",
+                    "edit_job_mismatch": "编辑页岗位名称与所选岗位不一致，已停止同步",
+                }
+                if reason in messages:
+                    raise ValueError(f"{messages[reason]}。请检查 BOSS 职位编辑页后重新同步，或手动导入 JD。")
                 raise ValueError(f"读取 BOSS 岗位「{job_name}」JD 失败，请确认 Chrome 已连接并登录 BOSS")
 
             # 调用大模型将 BOSS JD 文本拆解为核心要求与加分项
@@ -1495,6 +1502,11 @@ class Workbench:
                     options["education_model"] = extract_education_fields
             if audit and payload.get("auto_greet") and self.mock_dir is None:
                 options["greet_current"] = partial(greet_current_candidate, state_path=self.directory / "contact-state.json")
+            # HR 自定义经验认定标准（启用时）：作为正式经验年限判定口径传入
+            # 通过 raw hook 让 run_recommend_preview 用当前已加载的模型调用；未启用则不传
+            if audit and row["metadata"].get("experience_policy"):
+                options["experience_policy"] = row["metadata"]["experience_policy"]
+                options["experience_model"] = (os.getenv("BOSS_AGENT_LLM_MODEL") if not self.mock_dir else None)
             result = run_recommend_preview(client, task, original_request=raw,
                                            default_max_checks=20, allow_live_preview=True,
                                            include_candidate_profile=bool(audit), progress=progress, **options)
@@ -1502,6 +1514,9 @@ class Workbench:
                 if digest(result["task"]) != audit["task_hash"]:
                     raise ValueError("运行报告规则哈希不一致")
                 result["snapshot_execution"] = audit
+                from boss_agent.experience_policy import attach
+                attach(result, row["metadata"].get("experience_policy"),
+                       os.getenv("BOSS_AGENT_LLM_MODEL") if not self.mock_dir else None)
             (self.directory / f"{identifier}-preview.json").write_text(
                 json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
             buckets = ("ranked_candidates", "review_candidates", "rejected_candidates", "capture_failed_candidates")

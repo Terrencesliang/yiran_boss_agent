@@ -1110,6 +1110,7 @@ function renderReviewDetail() {
     '<div class="candidate-actions"><button class="button is-primary" type="button" data-candidate-section="resume">查看简历</button>'+
     '<button class="button" type="button" data-candidate-section="review">人工复核</button></div></section>'+
     reasonLines(row)+
+    (typeof experiencePanel==='function'?experiencePanel(row):'')+
     shadowPanel(row)+
     '<div class="candidate-layout"><div class="candidate-main">'+
     '<section class="candidate-card candidate-education">'+educationPanel(raw,evidence,row,educationHistory)+'</section>'+

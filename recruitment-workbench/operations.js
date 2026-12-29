@@ -41,6 +41,7 @@ function saveKnowledgeReplyDraft(fields) {
   try {sessionStorage.setItem(knowledgeReplyDraftKey,JSON.stringify(fields));} catch {}
 }
 // 岗位核心要求与加分项同步的竞态序号、加载态、保存提示态与防抖回写队列
+const failedJdSync=new Map();
 const jobReqSyncSeq={tasks:0,chat:0};
 const jobReqSyncing={tasks:"",chat:""};
 const jobReqSaveState={tasks:"",chat:""};
@@ -164,7 +165,10 @@ async function syncJobRequirements({target, jobId="", jobName="", force=false}) 
   setJobReqSaveState(target,"");
   const name=jobName || resolveTaskJobName(jobId);
   if(!name)return;
+  const retryKey=JSON.stringify([target,jobId || name]);
+  if(!force && jobReqSyncing[target]===name)return;
   const seq=++jobReqSyncSeq[target];
+  jobReqSyncing[target]="";
   const cached=!force && workspace.job_requirements?.[name];
   const hasCached=Boolean(cached && (
     String(cached.criteria||"").trim() ||
@@ -182,6 +186,13 @@ async function syncJobRequirements({target, jobId="", jobName="", force=false}) 
     return;
   }
   if(workspace.demo===true)return;
+  const lastFailure=failedJdSync.get(retryKey);
+  if(!force && lastFailure && Date.now()-lastFailure.time<60000){
+    if(target==="tasks"){state.jdImportNote=lastFailure.note;state.jdImportError=true;}
+    else{workspace.greetingJdImportNote=lastFailure.note;workspace.greetingJdImportError=true;}
+    render();
+    return;
+  }
   jobReqSyncing[target]=name;
   const loadingNote="正在从 BOSS 职位管理同步「"+name+"」JD 并 AI 拆解…";
   if(target==="tasks"){
@@ -197,6 +208,7 @@ async function syncJobRequirements({target, jobId="", jobName="", force=false}) 
     const reqBody=jobId?{job_id:jobId,force}:{job:name,force};
     const data=await post("/api/job-requirements/sync",reqBody);
     if(seq!==jobReqSyncSeq[target])return;
+    failedJdSync.delete(retryKey);
     const resolvedName=data.job || name;
     workspace.job_requirements={...(workspace.job_requirements||{}),[resolvedName]:data};
     const coreCount=(data.core_requirements||[]).length;
@@ -209,6 +221,7 @@ async function syncJobRequirements({target, jobId="", jobName="", force=false}) 
   }catch(error){
     if(seq!==jobReqSyncSeq[target])return;
     const errNote="同步岗位 JD 失败："+(error.message || "请重试");
+    failedJdSync.set(retryKey,{time:Date.now(),note:errNote});
     if(target==="tasks"){
       state.jdImportNote=errNote;
       state.jdImportError=true;
@@ -514,7 +527,9 @@ operationPages.jobs=()=>{
     '"></label><label>筛选要求<textarea name="request" rows="3">'+escape(job.request)+
     '</textarea></label><label>预览间隔（分钟，0 为手动）<input name="interval" type="number" min="0" max="1440" value="'+escape(job.interval)+
     '"></label><label class="check"><input name="enabled" type="checkbox" '+(job.enabled?"checked":"")+
-    '>允许按计划生成预览</label><button class="button is-primary" type="submit">保存岗位</button></form></section>';
+    '>允许按计划生成预览</label>'+
+    '<div id="xp-manage-slot" data-xp-job="'+escape((()=>{const m=(workspace.job_records||[]).filter(r=>r.job_name===job.name);return m.length===1?m[0].job_id:""})())+'" data-xp-jobname="'+escape(job.name||"")+'"></div>'+
+    '<button class="button is-primary" type="submit">保存岗位</button></form></section>';
 };
 function dispositionControl(id) {
   const key=(state.reports[state.report]?.stamp || "当前报告")+":"+id;

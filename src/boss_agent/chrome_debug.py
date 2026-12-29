@@ -1459,6 +1459,8 @@ class ChromeDebugClient:
                 if stable and now >= retry_at:
                     if attempts == len(waits) or now >= deadline:
                         break
+                    # 点击前确认窗口未最小化：最小化时 CDP 点击不生效，下拉不会展开
+                    self._bring_recommend_to_front(websocket_url)
                     self._dispatch_mouse_click(websocket_url, trigger["x"], trigger["y"])
                     retry_at = time.monotonic() + waits[attempts]
                     attempts += 1
@@ -2232,31 +2234,77 @@ class ChromeDebugClient:
         # 在职位管理页执行脚本并返回按钮坐标信息
         return self._evaluate_json(websocket_url, expression)
 
+    def _job_edit_page_opened(self, tab_id: str, timeout: float = 2.0) -> bool:
+        """轮询判断是否已进入职位编辑页（URL 或 iframe 指向 /job/edit）。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            page = self._find_zhipin_tab("/web/chat/job", tab_id=tab_id)
+            if page and page.get("webSocketDebuggerUrl"):
+                try:
+                    state = self._job_management_edit_state(page["webSocketDebuggerUrl"])
+                    if state.get("isEditPage"):
+                        return True
+                except (RuntimeError, WebSocketException, OSError):
+                    pass
+            time.sleep(0.3)
+        return False
+
+    def _dom_click_job_management_edit_button(self, websocket_url: str, card_index: int) -> None:
+        """在 iframe 内直接调用「编辑」按钮的 DOM click，作为坐标点击失效时的兜底。"""
+        expression = f"""
+(() => {{
+  const frame = document.querySelector('iframe[src*="/web/frame/job"]');
+  const doc = frame?.contentDocument || document;
+  const cards = Array.from(doc?.querySelectorAll('li.job-item-container') || []);
+  const card = cards[{int(card_index)}];
+  if (!card) return JSON.stringify({{ clicked: false, reason: 'card_not_found' }});
+  const buttons = Array.from(card.querySelectorAll('.operation-container .operate-btn'));
+  const editBtn = buttons.find((node) => String(node.innerText || '').trim() === '编辑');
+  if (!editBtn) return JSON.stringify({{ clicked: false, reason: 'edit_button_not_found' }});
+  editBtn.click();
+  return JSON.stringify({{ clicked: true }});
+}})()
+""".strip()
+        try:
+            self._evaluate_json(websocket_url, expression)
+        except (RuntimeError, WebSocketException, OSError):
+            pass
+
     def _job_management_edit_state(self, websocket_url: str) -> dict[str, Any]:
         """读取 BOSS 职位编辑页中的岗位名称与完整职位描述（JD）正文。"""
         # 构造在职位编辑页 iframe 内提取岗位名与描述文本的脚本
         expression = r"""
 (() => {
-  const frame = document.querySelector('iframe[src*="/web/frame/job/edit"]')
-    || document.querySelector('iframe[src*="/web/frame/job"]');
-  const doc = frame?.contentDocument || document;
+  const frames = Array.from(document.querySelectorAll('iframe[src*="/web/frame/job"]'))
+    .filter(f=>f.getClientRects().length);
+  const frame = frames.find(f=>f.src.includes('/job/edit')) || frames[0];
+  const doc = frame ? frame.contentDocument : document;
   const frameUrl = frame?.src || '';
-  const isEditPage = location.href.includes('/job/edit') || frameUrl.includes('/job/edit');
-  const bodyText = String(doc?.body?.innerText || '');
-  const loading = bodyText.includes('正在加载中');
-  const jobNameInput = doc?.querySelector('input[name="jobName"]');
-  const textareas = Array.from(doc?.querySelectorAll('textarea') || [])
-    .map((node) => String(node.value || '').trim())
-    .filter(Boolean);
-  const description = textareas.sort((a, b) => b.length - a.length)[0] || '';
-  return JSON.stringify({
-    url: location.href,
-    frameUrl,
-    isEditPage,
-    loading,
-    jobName: String(jobNameInput?.value || '').trim(),
-    description
+  const visible = n => n.getClientRects().length && n.ownerDocument.defaultView.getComputedStyle(n).visibility !== 'hidden';
+  const jobName = doc?.querySelector('input[name="jobName"]')?.value?.trim() || '';
+  const editors = Array.from(doc?.querySelectorAll('textarea,[contenteditable="true"],[contenteditable=""],[role="textbox"]:not(input)') || [])
+    .filter(visible);
+  const explicit = editors.filter(n=>{
+    // 除自身属性外，还检查父级容器 class（BOSS 用 .job-description-textarea 包描述框，自身无 name/class）
+    const parentCls = (n.parentElement?.getAttribute?.('class') || '') + ' '
+      + (n.closest('[class*="description"], [class*="job-desc"]')?.getAttribute?.('class') || '');
+    const hint = ['name','id','placeholder','data-placeholder','aria-label','class']
+      .map(k=>n.getAttribute(k)||'').join(' ') + ' ' + parentCls + ' '
+      + (n.closest('.form-item,.form-group,.el-form-item')?.querySelector('label')?.innerText||'');
+    return /职位描述|岗位描述|岗位职责|职位职责|工作内容|job[-_]?desc|description|\bjd\b/i.test(hint);
   });
+  const isEditPage = location.pathname.includes('/job/edit') || frameUrl.includes('/job/edit')
+    || Boolean(jobName && explicit.length);
+  const loading = !doc?.body || doc.readyState==='loading' || doc.body.innerText.includes('正在加载中');
+  // 兜底：BOSS 描述框常带「请勿填写QQ…」等提示性 placeholder，不能因有 placeholder 就排除；
+  // 只要无 name 且内容含 JD 关键词，仍可认定为职位描述框。
+  const fields = explicit.length ? explicit : editors.filter(n=>!n.getAttribute('name')
+    && /岗位职责|任职要求|职位描述|工作内容|岗位要求|职位要求/.test(n.value || n.innerText || ''));
+  const node = fields.length===1 ? fields[0] : null;
+  const description = String(node?.value ?? node?.innerText ?? '').replace(/[\u200b\ufeff]/g,'').trim();
+  return JSON.stringify({isEditPage, loading, jobName, description,
+    fieldFound: Boolean(node && explicit.length), ambiguous: fields.length>1,
+    frameUnavailable: Boolean(frame && !doc)});
 })()
 """.strip()
         # 在编辑页执行脚本并返回采集到的 JD 状态
@@ -2370,6 +2418,11 @@ class ChromeDebugClient:
                 }
 
             self._dispatch_mouse_click(websocket_url, edit_btn["x"], edit_btn["y"])
+            # 某些 Chrome 版本下 CDP 坐标点击可能无法穿透 iframe 命中「编辑」按钮，导致永远进不到编辑页。
+            # 坐标点击后短暂等待；若仍未进入编辑页，则用 DOM click 兜底（已验证在 iframe 内可触发跳转）。
+            if not self._job_edit_page_opened(target_tab_id, timeout=2.0):
+                self._dom_click_job_management_edit_button(websocket_url, matched_card["cardIndex"])
+            failure = "edit_timeout"
             edit_deadline = time.monotonic() + timeout
             while time.monotonic() < edit_deadline:
                 page = self._find_zhipin_tab("/web/chat/job", tab_id=target_tab_id)
@@ -2384,8 +2437,20 @@ class ChromeDebugClient:
                 except (RuntimeError, WebSocketException, OSError):
                     time.sleep(0.3)
                     continue
-                if edit_state.get("isEditPage") and not edit_state.get("loading") and edit_state.get("description"):
+                title_seen = "".join(str(edit_state.get("jobName") or "").split())
+                if edit_state.get("frameUnavailable"):
+                    failure = "edit_frame_unavailable"
+                elif not edit_state.get("isEditPage") or edit_state.get("loading"):
+                    failure = "edit_timeout"
+                elif title_seen and title_seen != "".join(matched_card["title"].split()):
+                    failure = "edit_job_mismatch"
+                elif str(edit_state.get("description") or "").strip():
+                    failure = ""
                     break
+                elif edit_state.get("fieldFound"):
+                    failure = "description_empty"
+                else:
+                    failure = "description_field_missing"
                 time.sleep(0.3)
         finally:
             if tab_info["created"]:
@@ -2408,10 +2473,10 @@ class ChromeDebugClient:
 
         # 提取职位描述正文并校验非空
         description = str(edit_state.get("description") or "").strip()
-        if not description:
+        if failure or not description:
             return {
                 "loaded": False,
-                "reason": "description_empty",
+                "reason": failure or "description_empty",
                 "jobName": matched_card["displayName"],
                 "description": "",
                 "jdText": "",
@@ -2494,6 +2559,8 @@ class ChromeDebugClient:
 
         if websocket_url:
             self._check_recommend_tab(websocket_url)
+            # 推荐页若不在前台，CDP 坐标点击不会触发下拉展开；先置前再操作。
+            self._bring_recommend_to_front(websocket_url)
             state = self._open_chat_job_menu(websocket_url, recommend=True)
         if state.get("reason"):
             state["options"] = []
@@ -3025,6 +3092,34 @@ class ChromeDebugClient:
             raise ValueError("unique_recommendation_tab_required")
         self._recommend_page_id = matches[0]["id"]
 
+    def _bring_recommend_to_front(self, websocket_url: str) -> None:
+        """将推荐页标签置前；若 Chrome 窗口最小化则先恢复，确保 CDP 坐标点击能命中页面元素。
+
+        窗口最小化时 Chrome 不处理 Input.dispatchMouseEvent 模拟输入，会导致点击下拉框
+        「无反应」→ 下拉未展开（dropdown_open_failed）。这里用 getWindowForTarget 检查状态，
+        最小化时用 setWindowBounds 恢复（最大化），再 Page.bringToFront。
+        """
+        if self.mock_dir is not None:
+            return
+        ws = None
+        try:
+            ws = self._connect_cdp(websocket_url, timeout=5)
+            window = self._send_cdp_command(ws, "Browser.getWindowForTarget", {})
+            window_id = (window.get("result") or {}).get("windowId")
+            bounds = (window.get("result") or {}).get("bounds") or {}
+            if window_id is not None and bounds.get("windowState") == "minimized":
+                # 最小化 -> 先 normal 再 maximized（部分 Chrome 版本直接设 maximized 不生效）
+                self._send_cdp_command(ws, "Browser.setWindowBounds",
+                                       {"windowId": window_id, "bounds": {"windowState": "normal"}})
+                self._send_cdp_command(ws, "Browser.setWindowBounds",
+                                       {"windowId": window_id, "bounds": {"windowState": "maximized"}})
+            self._send_cdp_command(ws, "Page.bringToFront", {})
+        except (OSError, WebSocketException, RuntimeError, ValueError):
+            pass
+        finally:
+            if ws is not None:
+                ws.close()
+
     def activate_recommend_page(self, url_contains: str) -> None:
         if self.mock_dir is not None:
             return
@@ -3032,6 +3127,15 @@ class ChromeDebugClient:
         page = self._select_page(self.list_pages(), url_contains=url_contains)
         ws = self._connect_cdp(page["webSocketDebuggerUrl"], timeout=10)
         try:
+            # 窗口最小化时 CDP 坐标点击不生效：先恢复窗口再置前
+            window = self._send_cdp_command(ws, "Browser.getWindowForTarget", {})
+            window_id = (window.get("result") or {}).get("windowId")
+            bounds = (window.get("result") or {}).get("bounds") or {}
+            if window_id is not None and bounds.get("windowState") == "minimized":
+                self._send_cdp_command(ws, "Browser.setWindowBounds",
+                                       {"windowId": window_id, "bounds": {"windowState": "normal"}})
+                self._send_cdp_command(ws, "Browser.setWindowBounds",
+                                       {"windowId": window_id, "bounds": {"windowState": "maximized"}})
             response = self._send_cdp_command(ws, "Page.bringToFront", {})
             if response.get("error"):
                 raise RuntimeError("recommendation_tab_activation_failed")

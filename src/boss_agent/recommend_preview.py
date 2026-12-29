@@ -366,6 +366,8 @@ def run_recommend_preview(
     resume_model=None,
     progress=None,
     greet_current=None,
+    experience_policy=None,
+    experience_model=None,
 ) -> dict:
     if shadow_evaluation and client.mock_dir is None:
         raise ValueError("shadow_evaluation_requires_simulated_browser")
@@ -488,7 +490,9 @@ def run_recommend_preview(
                                 if sent >= planned_task.target_success_count:
                                     return
                                 preview = rank_recruitment_preview(requested, [candidate], profile=profile,
-                                                                   template=template, judge=judge, as_of=started_on)
+                                                                   template=template, judge=judge, as_of=started_on,
+                                                                   experience_policy=experience_policy,
+                                                                   experience_model=experience_model)
                                 if not preview["contact_preview"]:
                                     return
                                 if progress is not None:
@@ -577,6 +581,7 @@ def run_recommend_preview(
         result = rank_recruitment_preview(
             requested, batch.observed, profile=profile, template=template, judge=judge,
             default_max_checks=default_max_checks, as_of=started_on, on_progress=on_rank_progress,
+            experience_policy=experience_policy, experience_model=experience_model,
         )
         for rank, row in enumerate(result["ranked_candidates"], 1):
             row["rank"] = rank

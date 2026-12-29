@@ -190,6 +190,7 @@ function planResult() {
       (quotes.length?'<details><summary>原文依据</summary>'+renderList(quotes)+'</details>':'')+'</li>';
   }).join("")+'</ul>':'<p class="subtitle">暂无</p>';
   return '<section class="condition-summary"><div class="section-heading"><div><h2>确认筛选条件</h2>'+modeNotice+
+    (output.experience_version?'<p class="subtitle">经验认定影子验证 · v'+escape(output.experience_version)+'</p>':'')+
     '<p class="subtitle">'+t.hard_filters.length+' 项核心要求 · '+t.soft_preferences.length+' 项加分项 · 判定：'+
       escape(policyLabel({decision_mode:t.decision_mode,min_core_percent:t.min_core_percent,min_bonus_count:t.min_bonus_count,min_bonus_percent:t.min_bonus_percent}))+'</p>'+
     '</div><span class="pill '+(pendingList.length?"UNKNOWN":"PASS")+'">'+(pendingList.length?"需要补充信息":"解析完成")+'</span></div>'+

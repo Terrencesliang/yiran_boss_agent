@@ -211,6 +211,7 @@ class ReviewStore:
                 diff = bool(alternative and alternative["status"] != status)
                 yield dict(candidate_id=row["candidate_id"] or f"unidentified-{bucket}-{index}",
                            candidate_name=profile.get("name"), candidate_number=number,
+                           experience_shadow=row.get("experience_shadow"),
                            resume_sources=profile.get("resume_sources", {}),
                            education_summary=latest_education_summary(raw),
                            official_status=status, hard_filter_status=row.get("hard_filter_status"),
@@ -269,6 +270,9 @@ class ReviewStore:
             row = next((item for item in rows if item["candidate_id"] == candidate), None)
             if not row:
                 raise ReviewAccessError("候选人不属于该运行")
+            if row.get("experience_shadow"):
+                from boss_agent.experience_policy import corrections
+                corrections(self.db, run_id, candidate, row["experience_shadow"])
             return {"candidate": row, "history": history, "task": report["task"],
                     "education_history": education_history.get(candidate, [])}
         latest = {item["candidate_id"]: item for item in history}
@@ -286,6 +290,7 @@ class ReviewStore:
             current = latest.get(row["candidate_id"], {})
             row.update(review_status=current_status(row), review_version=current.get("version", 0))
             row.pop("resume_sources")
+            row.pop("experience_shadow", None)
             if endpoint != "differences":
                 row.pop("evidence")
                 row.pop("candidate_evidence")

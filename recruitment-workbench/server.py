@@ -21,6 +21,7 @@ AGENT_ROOT = ROOT / "boss-agent" if (ROOT / "boss-agent" / "src").is_dir() else 
 AGENT = AGENT_ROOT / "src"
 sys.path.insert(0, str(AGENT))
 
+from boss_agent import experience_policy as xp
 from boss_agent.category_catalog import load_category_catalog
 from boss_agent.school_catalog import CATALOG as SCHOOL_CATALOG
 from boss_agent.semantic_task_parser import execution_matches, parse_task_with_metadata
@@ -210,6 +211,7 @@ class Handler(BaseHTTPRequestHandler):
         assets = {"/": ("index.html", "text/html"), "/motion.js": ("motion.js", "text/javascript"),
                   "/vendor/app.css": ("vendor/app.css", "text/css"),
                   "/vendor/favicon.svg": ("vendor/favicon.svg", "image/svg+xml"),
+                  "/experience.js": ("experience.js", "text/javascript"),
                   "/app.js": ("app.js", "text/javascript"), "/operations.js": ("operations.js", "text/javascript"),
                   "/reviews.js": ("reviews.js", "text/javascript"),
                   "/condition-editor.js": ("condition-editor.js", "text/javascript"),
@@ -237,7 +239,7 @@ class Handler(BaseHTTPRequestHandler):
         cancel_run = re.fullmatch(r"/api/runs/([A-Za-z0-9_-]{1,64})/cancel", self.path)
         run, study = RUN_REVIEW.fullmatch(self.path), STUDY_REVIEW.fullmatch(self.path)
         if not (plan_action or cancel_run or run or study) and self.path not in {
-            "/api/plan", "/api/jobs", "/api/runs", "/api/scheduler", "/api/disposition", "/api/plans/invalidate",
+            "/api/experience", "/api/plan", "/api/jobs", "/api/runs", "/api/scheduler", "/api/disposition", "/api/plans/invalidate",
             "/api/browser/connect", "/api/knowledge-faq", "/api/job-policy", "/api/job-requirements",
             "/api/job-requirements/sync", "/api/rewrite", "/api/jd-import",
             "/api/brand-categories", "/api/brand-categories/delete",
@@ -255,7 +257,7 @@ class Handler(BaseHTTPRequestHandler):
                 max_length = 10_000_000
             elif self.path == "/api/knowledge-faq":
                 max_length = 600_000
-            elif self.path in {"/api/job-requirements", "/api/job-requirements/sync"}:
+            elif self.path in {"/api/experience", "/api/job-requirements", "/api/job-requirements/sync"}:
                 max_length = 100_000
             else:
                 max_length = 20_000
@@ -278,6 +280,18 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if cancel_run:
                     self.reply(workspace.cancel(cancel_run[1], owner=owner))
+                    return
+                if self.path == "/api/experience":
+                    try:
+                        if workspace.mock_dir and payload.get("action") in ("generate", "suggest"):
+                            raise ValueError("离线模式不调用模型，请手动编辑标准")
+                        if payload.get("action") in ("correct", "suggest"):
+                            result = xp.review_api(workspace, owner, payload)
+                        else:
+                            result = xp.config(workspace.snapshots, payload["job_id"], payload)
+                    except (OSError, IndexError, RuntimeError) as exc:
+                        raise ValueError("经验服务暂不可用，未保存修改") from exc
+                    self.reply(result)
                     return
                 if self.path == "/api/job-policy":
                     self.reply(workspace.save_job_policy(payload))
@@ -381,7 +395,12 @@ class Handler(BaseHTTPRequestHandler):
             plan = plan_recruitment_task(task, preview_only=True)
             result = {"task": task.to_dict(), "plan": plan, "parsing_metadata": parsed.metadata}
             if record:
-                draft = workspace.snapshots.draft(owner, tab, generation, record, text, task, parsed.metadata)
+                metadata = dict(parsed.metadata)
+                policy = xp.config(workspace.snapshots, record["job_id"], {})
+                if policy["enabled"]:
+                    metadata["experience_policy"] = policy
+                    result["experience_version"] = policy["version"]
+                draft = workspace.snapshots.draft(owner, tab, generation, record, text, task, metadata)
                 result.update(snapshot=public_snapshot(draft))
                 if not anchors_complete(task, parsed.metadata):
                     plan["blockers"].append("source_evidence_incomplete")
@@ -421,6 +440,8 @@ class Handler(BaseHTTPRequestHandler):
             plan["blockers"].append("source_evidence_incomplete")
             plan["status"] = "needs_clarification"
         return {"snapshot": public_snapshot(row), "task": row["task"],
+                **({"experience_version": row["metadata"]["experience_policy"]["version"]}
+                   if "experience_policy" in row["metadata"] else {}),
                 "parsing_metadata": row["metadata"], "plan": plan}
 
 

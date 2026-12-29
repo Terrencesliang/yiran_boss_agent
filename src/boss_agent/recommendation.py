@@ -532,6 +532,8 @@ def rank_recruitment_preview(
     default_max_checks: int = 200,
     as_of: date | None = None,
     on_progress=None,
+    experience_policy=None,
+    experience_model=None,
 ) -> dict:
     """Evaluate a bounded candidate list without involving a browser or sending."""
     task, configured_dimensions = prepare_recruitment_preview(task, profile, template)
@@ -574,6 +576,23 @@ def rank_recruitment_preview(
         model_findings = candidate.get("model_findings")
         resume = scope_education_evidence(resume, task.hard_filters, model_findings=model_findings)
         findings = [evaluate_condition(rule, resume, judge, model_findings=model_findings) for rule in task.hard_filters]
+        # HR 自定义经验认定标准（启用时）：对经验年限规则用 policy 判定替换官方判定；失败回退官方判定
+        if experience_policy and experience_policy.get("enabled") and experience_policy.get("policies"):
+            try:
+                from boss_agent.experience_policy import evaluate_rule as _xp_evaluate_rule
+            except Exception:
+                _xp_evaluate_rule = None
+            if _xp_evaluate_rule is not None:
+                replaced = []
+                for rule, finding in zip(task.hard_filters, findings):
+                    new_finding = None
+                    try:
+                        new_finding = _xp_evaluate_rule(resume.sources, capture_status or "complete", rule,
+                                                        experience_policy, experience_model, as_of)
+                    except Exception:
+                        new_finding = None
+                    replaced.append(new_finding if new_finding is not None else finding)
+                findings = replaced
         status = combine_status("AND", [finding.status for finding in findings])
         mode = getattr(task, "decision_mode", "strict_all")
         min_core = getattr(task, "min_core_percent", 70 if mode == "matrix" else 100)
