@@ -58,26 +58,36 @@ def review_form(browser, reason):
 
 
 def exercise(browser, url, desk):
-    browser.command("Page.navigate", url=url)
+    import shutil
+    desk.mock_dir=shutil.copytree(desk.mock_dir,desk.directory.parent/"workflow-fixtures")
+    path=desk.mock_dir/"recommend_candidates.json"
+    fixture=json.loads(path.read_text("utf8"))
+    cards=fixture["candidates"]
+    # Interleave errors with valid cards so a full batch exercises all four failure cases.
+    for pos,cid in enumerate(("mock-27","mock-28"),22):
+        cards.insert(pos,cards.pop(next(i for i,r in enumerate(cards) if r["candidateId"]==cid)))
+    path.write_text(json.dumps(fixture),"utf8")
+    browser.until("typeof workspace!=='undefined' && workspace.mode==='mock'")
+    browser.click('[data-page=tasks]')
+    browser.js("state.autoGreet=false;sessionStorage.setItem('workbench-auto-greet','0')")
     browser.until("document.querySelector('#mode-label')?.innerText.includes('模拟数据')")
     browser.until("document.querySelector('#parse-button')?.disabled && document.querySelector('#job').options.length===1")
     browser.click("[data-sync-task]")
     browser.until("document.querySelector('#job').options.length===3")
     browser.choose("#job", browser.js("document.querySelector('#job').options[1].value"))
-    fill(browser, "#request", "本科及以上，背景合适")
+    fill(browser, ".cond-text", "本科及以上，背景合适")
     browser.until("Boolean(state.plan?.task)")
-    assert browser.js("(state.plan.task.reference_conditions||[]).length>0")
-    assert browser.js("document.querySelector('#plan-result').innerText.includes('暂未自动识别')")
-    browser.click(".task-example summary")
+    assert browser.js("state.plan.task.hard_filters.some(r=>r.source.includes('背景合适') && r.operator==='verify')")
+    assert browser.js("document.querySelector('#plan-result').textContent.includes('背景合适')")
     browser.click("[data-use-example]")
     browser.until("document.querySelector('#plan-result')?.innerText.includes('模拟接口暂不可用')")
-    assert browser.js("document.querySelector('#request').value") == DEMO_REQUEST
+    assert browser.js("combinedRequest(false)") == DEMO_REQUEST
     browser.command("Network.emulateNetworkConditions",offline=True,latency=0,downloadThroughput=0,uploadThroughput=0)
     browser.click("#parse-button")
     browser.until("document.querySelector('#plan-result')?.innerText.includes('无法连接工作台')")
     browser.command("Network.emulateNetworkConditions",offline=False,latency=0,downloadThroughput=-1,uploadThroughput=-1)
     browser.click("#parse-button")
-    browser.until("document.querySelector('#plan-result')?.innerText.includes('本地规则')")
+    browser.until("state.plan?.parsing_metadata?.mode==='rule' && !!state.plan.snapshot")
     original = browser.js("state.plan.snapshot.plan_id")
     browser.js("window.scrollTo(0,0)")
     browser.screenshot("01-recruitment-task.png")
@@ -202,7 +212,7 @@ def exercise(browser, url, desk):
         snapshot_module.time = SimpleNamespace(time=lambda: original_clock.time()+7200)
         browser.command("Page.reload")
         browser.until("document.querySelector('#plan-result')?.innerText.includes('已过期')")
-        assert browser.js("document.querySelector('#request').value") == DEMO_REQUEST
+        assert browser.js("combinedRequest(false)") == DEMO_REQUEST
         assert not browser.js("Boolean(document.querySelector('[data-run-plan]'))")
     finally:
         snapshot_module.time = original_clock
@@ -217,7 +227,7 @@ def exercise(browser, url, desk):
         document.querySelector('[data-boss-major][value="'+name+'"]').click();
     }})()""")
     browser.until("state.plan?.task?.boss_page_filters?.['专业']==='电子信息类,计算机类'")
-    assert browser.js("state.previewRun==='' && document.querySelector('#request').value") == DEMO_REQUEST
+    assert browser.js("state.previewRun==='' && combinedRequest(false)") == DEMO_REQUEST
     fill(browser, '#preview-count-input', "12")
     browser.click("[data-run-plan]")
     browser.until("document.querySelector('#confirm-dialog').open")

@@ -394,7 +394,7 @@ function categoryFilterEditor(mode) {
     '<div class="category-settings"><div class="category-level" role="group" aria-label="类目级别">'+
       [["hard","硬性要求"],["soft","优先加分"]].map(([key,label])=>'<button type="button" data-category-level="'+key+
         '" aria-pressed="'+(level===key)+'">'+label+'</button>').join("")+'</div>'+
-    (matrix && level==="hard"?'<label class="matrix-toggle"><input id="category-must" type="checkbox"'+(must_pass?' checked':'')+
+    (matrix && level==="hard"?'<label class="matrix-toggle" title="必须满足"><input aria-label="必须满足" id="category-must" type="checkbox"'+(must_pass?' checked':'')+
       '><span class="matrix-switch" aria-hidden="true"></span><span>必须满足</span></label>':"")+
     (matrix?'<label class="matrix-weight-wrap">权重分<input class="matrix-weight" id="category-weight" type="number" min="1" max="10" step="1" required value="'+
       escape(weight)+'"'+(must_pass?' disabled':'')+'>'+(must_pass?'不计权重':count?
@@ -416,16 +416,16 @@ function activePolicyMode() {
 function ensureMatrixRows() {
   if(!Array.isArray(state.matrixCore)) {
     const lines=String(state.coreLines || "").split("\n").map(item=>item.trim()).filter(Boolean);
-    state.matrixCore=lines.length?lines.map((text,idx)=>({text,must_pass:idx===0,weight:idx===0?1:5})):
-      [{text:"",must_pass:false,weight:5}];
+    state.matrixCore=lines.length?lines.map((text,idx)=>({text,must_pass:idx===0,weight:idx===0?1:5,condition_id:crNewId()})):
+      [{text:"",must_pass:false,weight:5,condition_id:crNewId()}];
   }
   if(!Array.isArray(state.matrixBonus)) {
     const lines=String(state.bonusLines || "").split("\n").map(item=>item.trim()).filter(Boolean);
-    state.matrixBonus=lines.length?lines.map(text=>({text,weight:5})):[{text:"",weight:5}];
+    state.matrixBonus=lines.length?lines.map((text,idx)=>({text,weight:5,condition_id:crNewId()})):[{text:"",weight:5,condition_id:crNewId()}];
   }
   // 兼容旧缓存中可能残留的小于 1 的权重，统一归一化到 1~10
-  state.matrixCore.forEach(row=>{row.weight=Math.max(1,Math.min(10,Math.round(Number(row.weight) || 1)));});
-  state.matrixBonus.forEach(row=>{row.weight=Math.max(1,Math.min(10,Math.round(Number(row.weight) || 1)));});
+  state.matrixCore.forEach(row=>{row.condition_id ||= crNewId();row.weight=Math.max(1,Math.min(10,Math.round(Number(row.weight) || 1)));});
+  state.matrixBonus.forEach(row=>{row.condition_id ||= crNewId();row.weight=Math.max(1,Math.min(10,Math.round(Number(row.weight) || 1)));});
 }
 function syncMatrixToLines() {
   state.coreLines=(state.matrixCore || []).map(item=>String(item.text || "").trim()).filter(Boolean).join("\n");
@@ -442,29 +442,13 @@ function renderMatrixSection(kind) {
   ensureMatrixRows();
   const isCore=kind==="core";
   const rows=isCore?state.matrixCore:state.matrixBonus;
-  const totalWeight=matrixTotalWeight(kind);
-  const rowHtml=rows.map((row,index)=>{
-    const mustPass=isCore && Boolean(row.must_pass);
-    const weightVal=Number(row.weight) || 0;
-    // 所有非红线行均实时展示当前权重占比
-    const pct=totalWeight>0 && !mustPass && String(row.text || "").trim()?Math.round(weightVal*100/totalWeight):0;
-    return '<div class="matrix-row'+(mustPass?' is-veto':'')+'" data-matrix-kind="'+kind+'" data-matrix-index="'+index+'">'+
-      '<span class="matrix-idx">'+(index+1)+'</span>'+
-      '<input class="matrix-text" type="text" data-matrix-field="text" placeholder="'+
-        (isCore?'例如：本科及以上、熟悉 LangGraph 框架':'例如：做过 RAG 项目、有大厂 AI 团队背景')+'" value="'+escape(row.text || "")+'">'+
-      (isCore?'<label class="matrix-toggle"><input type="checkbox" data-matrix-field="must_pass"'+(mustPass?' checked':'')+'>'+
-        '<span class="matrix-switch" aria-hidden="true"></span><span>必须满足</span></label>':'')+
-      (mustPass?'<div class="matrix-locked">硬性必选 · 不计权重</div>':
-        '<div class="matrix-weight-wrap"><input class="matrix-weight" type="number" min="1" max="10" step="1" data-matrix-field="weight" value="'+
-        escape(row.weight ?? 1)+'"><span>分</span><span class="matrix-pct">'+pct+'%</span></div>')+
-      '<button type="button" class="matrix-del" data-matrix-remove="'+kind+':'+index+'" aria-label="删除">×</button>'+
-    '</div>';
-  }).join("");
+  const rowHtml=rows.map((row,index)=>condRowMatrix(kind,index,row)).join("");
   return '<div class="matrix-section" data-matrix-section="'+kind+'">'+
     '<div class="matrix-head"><div class="matrix-title"><span class="matrix-dot '+(isCore?'is-core':'is-bonus')+'"></span>'+
       '<strong>'+(isCore?'核心要求':'加分项（优先考虑）')+'</strong>'+
       (isCore?'<span class="matrix-sub">“必须满足”项为硬红线，不参与权重打分；单条分值范围 1-10</span>':'<span class="matrix-sub">单条分值范围 1-10</span>')+
     '</div></div>'+
+    (isCore?'<div class="matrix-columns"><span>条件内容</span><span>必须满足</span><span>分值</span><span>组内占比</span><span>认定规则</span></div>':'')+
     '<div class="matrix-list">'+rowHtml+'</div>'+
     '<button type="button" class="matrix-add" data-matrix-add="'+kind+'">+ 添加'+(isCore?'核心要求':'加分项')+'</button>'+
   '</div>';
@@ -490,18 +474,84 @@ function refreshMatrixMetrics(kind) {
     pctEl.textContent=pct+"%";
   });
 }
+/* 条件行：稳定 condition_id（不依赖下标/文本/排序）+ 高级编辑入口 + 规则摘要 */
+function condRows(kind) {
+  ensureMatrixRows();
+  return kind==="core"?state.matrixCore:state.matrixBonus;
+}
+function condAdvButton(kind, idx, text, custom) {
+  const menu='<details class="row-tools"><summary title="调整顺序或复制">⋮</summary><div>'+["上移","下移","复制"].map((title,i)=>'<button type="button" data-row-action="'+kind+':'+idx+':'+["up","down","copy"][i]+'">'+title+'</button>').join("")+'</div></details>';
+  return menu+'<button type="button" class="cond-adv' + (custom ? " is-custom" : "") + '" data-cr-open="' + kind + ":" + idx + '" title="高级编辑：自定义这条条件的认定规则">' +
+    '<svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M1 5h9m5 0h4M1 15h4m5 0h9"/><circle cx="12.5" cy="5" r="2.5"/><circle cx="7.5" cy="15" r="2.5"/></svg><span class="cond-adv-tx">高级编辑</span></button>';
+}
+// 根据条件行定位（普通模式/矩阵模式）取出当前文本与稳定 id
+function condTextAt(kind,i){return condRows(kind)[i]?.text || "";}
+function condIdAt(kind,i){return condRows(kind)[i]?.condition_id || "";}
+function condRowNormal(kind, idx, row) {
+  const text = String(row.text || "");
+  const id = row.condition_id;
+  const rule = crRuleFor(id);
+  const label = kind === "core" ? "核心要求" : "加分项";
+  const ph = kind === "core" ? "例如：本科及以上、熟悉 LangGraph 框架" : "例如：做过 RAG 项目、有大厂 AI 团队背景";
+  return '<div class="cond-row' + (rule ? " is-custom" : "") + '" data-cond-kind="' + kind + '" data-cond-index="' + idx + '" data-cond-id="' + escape(id) + '">' +
+    '<span class="cond-idx">' + (idx + 1) + "</span>" +
+    '<div class="cond-main">' +
+      '<div class="cond-textwrap">' +
+        '<input class="cond-text" type="text" data-cond-field="text" placeholder="' + escape(ph) + '" value="' + escape(text) + '" aria-label="' + label + '">' +
+        (rule ? '<span class="cond-custom-flag">已自定义</span>' : "") +
+      "</div>" +
+      (rule ? '<div class="cond-summary">' + escape(crSummary(rule)) + "</div>" : "") +
+    "</div>" +
+    condAdvButton(kind, idx, text, Boolean(rule)) +
+    '<button type="button" class="cond-del" data-cond-del="' + kind + ":" + idx + '" aria-label="删除">✕</button>' +
+  "</div>";
+}
+function condRowsNormal(kind) {
+  const rows=condRows(kind);
+  return rows.map((r, i) => condRowNormal(kind, i, r)).join("") +
+    '<button type="button" class="cond-add" data-cond-add="' + kind + '">＋ 添加' + (kind === "core" ? "核心要求" : "加分项") + "</button>";
+}
+function condRowMatrix(kind, idx, row) {
+  const isCore = kind === "core";
+  const text = String(row.text || "");
+  const id = row.condition_id;
+  if (row.condition_id !== id) row.condition_id = id;
+  const mustPass = isCore && Boolean(row.must_pass);
+  const total = matrixTotalWeight(kind);
+  const w = Number(row.weight) || 0;
+  const pct = total > 0 && !mustPass && text.trim() ? Math.round(w * 100 / total) : 0;
+  const rule = crRuleFor(id);
+  return '<div class="matrix-row' + (mustPass ? " is-veto" : "") + (rule ? " is-custom" : "") + '" data-matrix-kind="' + kind + '" data-matrix-index="' + idx + '" data-cond-id="' + escape(id) + '">' +
+    '<span class="matrix-idx">' + (idx + 1) + "</span>" +
+    '<div class="matrix-main">' +
+      '<div class="matrix-textwrap">' +
+        '<input class="matrix-text" type="text" data-matrix-field="text" placeholder="' +
+          (isCore ? "例如：本科及以上、熟悉 LangGraph 框架" : "例如：做过 RAG 项目、有大厂 AI 团队背景") + '" value="' + escape(text) + '">' +
+      "</div>" +
+      (rule ? '<div class="cond-summary"><span class="cond-custom-flag">已自定义</span>' + escape(crSummary(rule)) + "</div>" : "") +
+    "</div>" +
+    (isCore ? '<label class="matrix-toggle" title="必须满足"><input aria-label="必须满足" type="checkbox" data-matrix-field="must_pass"' + (mustPass ? " checked" : "") + '>' +
+      '<span class="matrix-switch" aria-hidden="true"></span></label>' : "") +
+    (mustPass ? '<div class="matrix-locked">硬性必选 · 不计权重</div>' :
+      '<div class="matrix-weight-wrap"><input class="matrix-weight" type="number" min="1" max="10" step="1" data-matrix-field="weight" value="' +
+      escape(row.weight ?? 1) + '"><span>分</span><span class="matrix-pct">' + pct + "%</span></div>") +
+    condAdvButton(kind, idx, text, Boolean(rule)) +
+    '<button type="button" class="matrix-del" data-matrix-remove="' + kind + ":" + idx + '" aria-label="删除">✕</button>' +
+  "</div>";
+}
 function requirementsEditor(mode) {
-  if(mode==="matrix") {
-    return renderMatrixSection("core")+renderMatrixSection("bonus");
+  ensureMatrixRows();
+  if (mode === "matrix") {
+    return renderMatrixSection("core") + renderMatrixSection("bonus");
   }
-  return '<div class="req-group"><label class="req-field" for="core-lines">'+
-      '<span class="req-label"><span>1. 核心要求</span><span class="req-badge is-core">必须满足</span></span>'+
-      '<textarea id="core-lines" rows="4" placeholder="每行一条，例如：\n本科及以上\n1 年以上电商行业经验">'+
-      escape(state.coreLines)+'</textarea></label></div>'+
-    '<div class="req-group"><label class="req-field" for="bonus-lines">'+
-      '<span class="req-label"><span>2. 加分项</span><span class="req-badge is-bonus">优先考虑</span></span>'+
-      '<textarea id="bonus-lines" rows="3" placeholder="每行一条，例如：\n会 WorkBuddy 或 Agent\n做过 RAG 项目">'+
-      escape(state.bonusLines)+'</textarea></label></div>';
+  return '<div class="cond-section" data-cond-section="core">' +
+      '<div class="cond-head"><span class="cond-dot is-core"></span><strong>核心要求</strong><span class="cond-sub">必须满足</span></div>' +
+      '<div class="cond-list" id="cond-list-core">' + condRowsNormal("core") + "</div>" +
+    "</div>" +
+    '<div class="cond-section" data-cond-section="bonus">' +
+      '<div class="cond-head"><span class="cond-dot is-bonus"></span><strong>加分项</strong><span class="cond-sub">优先考虑</span></div>' +
+      '<div class="cond-list" id="cond-list-bonus">' + condRowsNormal("bonus") + "</div>" +
+    "</div>";
 }
 function policyLabel(policy) {
   const mode=policy?.decision_mode || "strict_core";
@@ -511,8 +561,7 @@ function policyLabel(policy) {
   return "所有条件都满足才判为符合";
 }
 // 只保留两种常用规则；历史岗位若存的是旧模式，仍把它显示出来，避免选项对不上
-const decisionModeLabels={strict_core:"核心要求全部满足",strict_all:"所有条件都满足（最严）",
-  weighted:"核心差一点，加分项补足",matrix:"智能矩阵权重"};
+const decisionModeLabels={strict_core:"严格核心",strict_all:"严格全部",weighted:"加权",matrix:"矩阵"};
 const decisionModeDesc={
   strict_core:"核心要求全部满足即通过，加分项仅用于排序",
   matrix:"自定义权重与达标阈值",
@@ -520,7 +569,7 @@ const decisionModeDesc={
   strict_all:"核心与加分项全部满足才通过",
 };
 function decisionModeOptions(mode) {
-  const visible=["strict_core","matrix"];
+  const visible=["strict_core","strict_all","weighted","matrix"];
   if(!visible.includes(mode))visible.push(mode);
   return visible.map(value=>[value,decisionModeLabels[value]||value]);
 }
@@ -606,13 +655,12 @@ function tasks() {
           '</div>'+
           '<p class="task-sync-meta"><span id="task-sync" role="status">'+escape(sync)+'</span></p>'+
           (jobs.length?'':'<p class="notice">暂无岗位。请先点击「同步岗位」。</p>')+
-          '<hr class="task-card-divider">'+
-          '<div id="job-policy-slot">'+jobPolicyPanel()+'</div>'+
+
         '</section>'+
         '<section class="task-card task-criteria-card">'+
           '<div class="task-card-head">'+
             '<div class="task-card-title-group">'+
-              '<h2>填写筛选条件与加分项</h2>'+
+              '<h2>招聘筛选设置</h2>'+
               (typeof renderJobReqSaveBadge==="function"?renderJobReqSaveBadge("tasks"):'<span class="req-saved-hint" data-req-saved="tasks" role="status" aria-live="polite"></span>')+
             '</div>'+
             '<div class="controls">'+
@@ -622,10 +670,19 @@ function tasks() {
               '<button type="button" class="button is-small task-example-btn" data-use-example'+(state.jdImporting || (typeof jobReqSyncing!=="undefined" && jobReqSyncing.tasks)?' disabled':'')+'>填入示例</button>'+
             '</div>'+
           '</div>'+
-          filterHtml+'<div id="category-filter-slot">'+categoryFilterEditor(mode)+'</div>'+
+          '<div id="job-policy-slot">'+jobPolicyPanel()+'</div>'+
           '<div id="requirements-slot">'+(state.jdImporting || (typeof jobReqSyncing!=="undefined" && jobReqSyncing.tasks)?aiParsingPlaceholder():requirementsEditor(mode))+'</div>'+
           '<input type="hidden" id="request" value="'+escape(state.request)+'">'+
-          '<p class="task-helper">逐条填写自动区分必选与优先，未识别项会列为参考不阻塞流程。</p>'+
+          '<div class="cond-foot" id="cond-foot">'+
+            '<span class="cond-foot-count" data-cond-count>'+(typeof crFootCount==="function"?crFootCount():"")+'</span>'+
+            '<span class="cond-foot-note" data-cond-note role="status"></span>'+
+            '<span class="cond-foot-actions">'+
+              '<button type="button" class="button" data-cond-cancel>取消</button>'+
+              '<button type="button" class="button is-primary" data-cond-save'+(typeof state!=="undefined" && state.plan?.changing?' disabled':'')+'>保存筛选设置</button>'+
+            '</span>'+
+          '</div>'+
+          filterHtml+'<div id="category-filter-slot">'+categoryFilterEditor(mode)+'</div>'+
+          '<p class="task-helper">逐条填写自动区分必选与优先；每条条件点「高级编辑」可自定义认定规则，保存后下一轮筛选生效。</p>'+
         '</section>'+
       '</div>'+
       '<aside class="task-side-col">'+
@@ -888,6 +945,7 @@ function render() {
   if(state.page==="catalog" && $("#catalog-results")) listCatalog();
   if(state.page==="knowledge-faq" && !brandLibrary.brands && !brandLibrary.error)updateBrandLibrary();
   if(state.page==="tasks" && state.plan)updatePlanResult();
+  if(state.page==="tasks" && typeof crRefreshFoot==="function")crRefreshFoot();
 }
 document.addEventListener("click", event=>{
   const button=event.target.closest("button");
@@ -925,8 +983,12 @@ document.addEventListener("click", event=>{
     return;
   }
   if(Object.hasOwn(button.dataset,"useExample")) {
+    if(Object.keys(crAllRules()).length && !confirm("填入示例会替换当前条件和自定义规则，继续吗？"))return;
     const exampleText=workspace.example_request || "本科及以上，计算机类专业，人力资源经验不超过一年";
     state.request="";
+    state.conditionRules={};
+    state.condNote="";
+    state.pendingJd=null;
     state.coreLines=exampleText;
     state.bonusLines="";
     state.matrixCore=null;
@@ -940,16 +1002,16 @@ document.addEventListener("click", event=>{
       refreshMatrixMetrics("core");
       refreshMatrixMetrics("bonus");
     } else {
+      document.querySelector("#requirements-slot").innerHTML=requirementsEditor(mode);
       if($("#core-lines"))$("#core-lines").value=state.coreLines;
       if($("#bonus-lines"))$("#bonus-lines").value="";
     }
-    if(state.job && typeof scheduleSaveJobRequirements==="function"){
-      scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,source:"manual",immediate:true});
-    }
+
     scheduleTaskParse(true);
-    (state.job?($("#core-lines") || $("#request")):$("#job"))?.focus();
+    crRefreshFoot();
+    (state.job?$(".cond-text,.matrix-text"):$("#job"))?.focus();
   }
-  if(Object.hasOwn(button.dataset,"openJdImport")) {openJdImportDialog(button.dataset.openJdImport || "tasks");return;}
+  if(Object.hasOwn(button.dataset,"openJdImport")) {if(Object.keys(crAllRules()).length&&!confirm("导入 JD 会替换条件草稿，需重新确认认定规则。继续吗？"))return;openJdImportDialog(button.dataset.openJdImport || "tasks");return;}
   if(typeof handleEditorClick==="function")handleEditorClick(button.dataset);
 });
 $("#close-detail").addEventListener("click",()=>$("#detail").close());
@@ -1035,6 +1097,7 @@ content.addEventListener("input",event=>{
   }
 });
 content.addEventListener("compositionend",event=>{
+  if(event.target.matches?.(".cond-text,.matrix-text"))scheduleTaskParse(true);
   if(event.target.id==="request") {
     state.request=event.target.value;
     scheduleTaskParse(true);
@@ -1083,12 +1146,16 @@ content.addEventListener("change",event=>{
   }
   if(event.target.id==="job") {
     state.job=event.target.value;
+    state.requirementVersion=null;
     syncCategoryJob();
     state.request="";
     state.coreLines="";
     state.bonusLines="";
     state.matrixCore=null;
     state.matrixBonus=null;
+    state.conditionRules={};
+    state.condNote="";
+    state.pendingJd=null;
     state.jdImportNote="";
     state.jdImportError=false;
     if(typeof setJobReqSaveState==="function")setJobReqSaveState("tasks","");
@@ -1097,6 +1164,7 @@ content.addEventListener("change",event=>{
     refreshCategoryFilter();
     const reqSlot=document.querySelector("#requirements-slot");
     if(reqSlot)reqSlot.innerHTML=requirementsEditor(activePolicyMode());
+    crRefreshFoot();
     scheduleTaskParse(true);
     if(state.job && typeof syncJobRequirements==="function")syncJobRequirements({target:"tasks",jobId:state.job});
   }
@@ -1135,6 +1203,8 @@ if(state.request.trim() && !state.coreLines.trim()) {
 }
 state.matrixCore=Array.isArray(restoredTask.matrixCore)?restoredTask.matrixCore:null;
 state.matrixBonus=Array.isArray(restoredTask.matrixBonus)?restoredTask.matrixBonus:null;
+// 条件级自定义认定规则：按稳定 condition_id 存草稿（随主表单保存才落盘）
+state.conditionRules=restoredTask.conditionRules && typeof restoredTask.conditionRules==="object"?restoredTask.conditionRules:{};
 state.previewRun=typeof restoredTask.run==="string"?restoredTask.run:"";
 try{const savedAuto=sessionStorage.getItem("workbench-auto-greet");if(savedAuto!==null)state.autoGreet=savedAuto==="1";}catch{}
 state.bossPageFilters=restoredTask.bossPageFilters && typeof restoredTask.bossPageFilters==="object"?restoredTask.bossPageFilters:{};
@@ -1154,6 +1224,7 @@ function persistTask() {
   try {sessionStorage.setItem(taskStorageKey,JSON.stringify({tab:parseTab,version:parseVersion,job:state.job,
     productCategories:state.productCategories,categoryDrafts:Object.fromEntries(categoryDrafts),
     request:state.request,coreLines:state.coreLines,bonusLines:state.bonusLines,matrixCore:state.matrixCore,matrixBonus:state.matrixBonus,
+    conditionRules:crCommittedRules(),
     run:state.previewRun,snapshot:state.plan?.snapshot?.plan_id,bossPageFilters:state.bossPageFilters}));} catch {}
 }
 async function restoreSnapshot() {
@@ -1276,11 +1347,17 @@ async function parseTask() {
     bodyPayload.core_weights=(state.matrixCore || []).filter(item=>String(item.text || "").trim());
     bodyPayload.bonus_weights=(state.matrixBonus || []).filter(item=>String(item.text || "").trim());
   }
+  // 条件级自定义认定规则 + 稳定 condition_id 映射（与主表单保存同一份数据）
+  bodyPayload.condition_rules=crCommittedRules();
+  bodyPayload.condition_map=typeof crPayloadIds==="function"?crPayloadIds():{core:[],bonus:[]};
   try{result=await api("/api/plan",{method:"POST",headers:planHeaders,
     body:JSON.stringify(bodyPayload),signal:parseController?.signal});}
   catch(error){result={error:error.message};}
   if(version!==parseVersion || state.job!==job || combinedRequest(false)!==request)return;
   state.plan=result;
+  const countInput=$("#preview-count-input");
+  if(countInput && result.task?.max_checks!=null && document.activeElement!==countInput)
+    countInput.value=String(result.task.max_checks);
   if(result.snapshot) state.previewRun="";
   maybeAutoRewrite(result);
   persistTask();
@@ -1482,9 +1559,7 @@ async function submitJdImport() {
         :[{text:"",weight:5}];
       state.request="";
       syncMatrixToLines();
-      if(state.job && typeof scheduleSaveJobRequirements==="function"){
-        scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,coreRows:state.matrixCore,bonusRows:state.matrixBonus,source:"jd_import",immediate:true});
-      }
+      state.conditionRules={};
       const mustCount=coreList.filter(item=>item.must_pass===true).length;
       const mustNote=mustCount>0?"（含 "+mustCount+" 条硬性必选，可按需调整）":"（默认非必须满足，可按需勾选）";
       state.jdImportNote="已从「"+sourceLabel+"」解析出 "+coreList.length+" 条核心要求、"+bonusList.length+" 条加分项"+mustNote;
@@ -1595,13 +1670,12 @@ content.addEventListener("input",event=>{
     const field=event.target.dataset.matrixField;
     if(list[index] && field==="text") {
       list[index].text=event.target.value;
+      crRefreshFoot();
       syncMatrixToLines();
       // 文本从空变非空或清空时同步刷新总分与占比
       refreshMatrixMetrics(kind);
       persistTask();
-      if(state.job && typeof scheduleSaveJobRequirements==="function"){
-        scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,coreRows:state.matrixCore,bonusRows:state.matrixBonus,source:"manual"});
-      }
+
       scheduleTaskParse(!event.isComposing);
     } else if(list[index] && field==="weight") {
       // 校验单条分值范围必须为 1~10 的整数，非法时即时提示“请输入 1-10”
@@ -1619,26 +1693,25 @@ content.addEventListener("input",event=>{
           list[index].weight=parsed;
           refreshMatrixMetrics(kind);
           persistTask();
-          if(state.job && typeof scheduleSaveJobRequirements==="function"){
-            scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,coreRows:state.matrixCore,bonusRows:state.matrixBonus,source:"manual"});
-          }
+
           scheduleTaskParse(false);
         }
       }
     }
     return;
   }
-  if(event.target.id!=="core-lines" && event.target.id!=="bonus-lines")return;
-  if(event.target.id==="core-lines")state.coreLines=event.target.value;
-  else state.bonusLines=event.target.value;
-  state.matrixCore=null;
-  state.matrixBonus=null;
-  state.rewriteCount=0;
-  persistTask();
-  if(state.job && typeof scheduleSaveJobRequirements==="function"){
-    scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,source:"manual"});
+  // 普通模式：逐行条件输入
+  const condRow=event.target.closest?.("[data-cond-kind]");
+  if(condRow) {
+    const kind=condRow.dataset.condKind, index=Number(condRow.dataset.condIndex);
+    if(event.target.dataset.condField!=="text")return;
+    condRows(kind)[index].text=event.target.value;
+    syncMatrixToLines();
+    persistTask();
+    crRefreshFoot();
+    scheduleTaskParse(!event.isComposing);
+    return;
   }
-  scheduleTaskParse(!event.isComposing);
 });
 
 content.addEventListener("change",event=>{
@@ -1655,9 +1728,7 @@ content.addEventListener("change",event=>{
       refreshMatrixMetrics("core");
       if(scroller)scroller.scrollTop=prevTop;
       persistTask();
-      if(state.job && typeof scheduleSaveJobRequirements==="function"){
-        scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,coreRows:state.matrixCore,bonusRows:state.matrixBonus,source:"manual"});
-      }
+
       scheduleTaskParse(true);
     }
     return;
@@ -1684,9 +1755,7 @@ content.addEventListener("change",event=>{
       }
       refreshMatrixMetrics(kind);
       persistTask();
-      if(state.job && typeof scheduleSaveJobRequirements==="function"){
-        scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,coreRows:state.matrixCore,bonusRows:state.matrixBonus,source:"manual"});
-      }
+
       scheduleTaskParse(false);
     }
     return;
@@ -1759,35 +1828,38 @@ content.addEventListener("change",event=>{
 });
 
 content.addEventListener("click",event=>{
-  const addBtn=event.target.closest("[data-matrix-add]");
-  if(addBtn) {
-    ensureMatrixRows();
-    const kind=addBtn.dataset.matrixAdd;
-    // 新增矩阵条件时默认权重设为 1 分
-    if(kind==="core")state.matrixCore.push({text:"",must_pass:false,weight:1});
-    else state.matrixBonus.push({text:"",weight:1});
-    const slot=document.querySelector("#requirements-slot");
-    if(slot)slot.innerHTML=requirementsEditor("matrix");
-    persistTask();
+  // 每条条件右侧「高级编辑」：打开弹窗配置该条件的认定规则
+  const advBtn=event.target.closest("[data-cr-open]");
+  if(advBtn) {
+    const [kind,rawIdx]=advBtn.dataset.crOpen.split(":");
+    const idx=Number(rawIdx);
+    const text=condTextAt(kind,idx);
+    const id=condIdAt(kind,idx);
+    if(!id){window.alert("请先填写条件内容，再配置认定规则。");return;}
+    if(!String(text||"").trim()){window.alert("请先填写条件内容，再配置认定规则。");return;}
+    crOpenModal(id,text,kind);
     return;
   }
-  const delBtn=event.target.closest("[data-matrix-remove]");
-  if(delBtn) {
-    ensureMatrixRows();
-    const [kind,rawIdx]=delBtn.dataset.matrixRemove.split(":");
-    const list=kind==="core"?state.matrixCore:state.matrixBonus;
-    list.splice(Number(rawIdx),1);
-    // 删空最后一行自动补行时默认权重同样设为 1 分
-    if(!list.length)list.push(kind==="core"?{text:"",must_pass:false,weight:1}:{text:"",weight:1});
-    syncMatrixToLines();
-    const slot=document.querySelector("#requirements-slot");
-    if(slot)slot.innerHTML=requirementsEditor("matrix");
-    refreshMatrixMetrics(kind);
-    persistTask();
-    if(state.job && typeof scheduleSaveJobRequirements==="function"){
-      scheduleSaveJobRequirements({originTarget:"tasks",jobId:state.job,criteria:state.coreLines,preferences:state.bonusLines,coreRows:state.matrixCore,bonusRows:state.matrixBonus,source:"manual"});
+  const btn=event.target.closest("[data-cond-add],[data-matrix-add],[data-cond-del],[data-matrix-remove],[data-row-action]");
+  if(btn){
+    const [kind,index,action]= (btn.dataset.rowAction || btn.dataset.condDel || btn.dataset.matrixRemove || btn.dataset.condAdd || btn.dataset.matrixAdd).split(":");
+    const rows=condRows(kind), i=Number(index);
+    if(index===undefined) return insertConditions(kind,rows.length,[""]);
+    if(action==="copy"){
+      const copy={...rows[i],condition_id:crNewId()};
+      const rule=crRuleFor(rows[i].condition_id);
+      if(rule)crRuleSet(copy.condition_id,structuredClone(rule));
+      rows.splice(i+1,0,copy);
+    }else if(action){
+      const j=i+(action==="up"?-1:1);
+      if(!rows[j])return;
+      [rows[i],rows[j]]=[rows[j],rows[i]];
+    }else{
+      crRuleSet(rows[i].condition_id,null);
+      rows.splice(i,1);
+      if(!rows.length)return insertConditions(kind,0,[""]);
     }
-    scheduleTaskParse(true);
+    refreshConditions();
     return;
   }
   if(event.target.closest("[data-rewrite-refs]")) {
@@ -1799,4 +1871,34 @@ content.addEventListener("click",event=>{
   if(!event.target.closest("[data-force-rule]"))return;
   state.forceRule=true;
   parseTask();
+});
+
+function refreshConditions(){
+  syncMatrixToLines();
+  document.querySelector("#requirements-slot").innerHTML=requirementsEditor(activePolicyMode());
+  crRefreshFoot();
+  persistTask();
+  scheduleTaskParse(true);
+}
+function insertConditions(kind,i,lines){
+  const rows=condRows(kind);
+  rows.splice(i,0,...lines.map(text=>({text,condition_id:crNewId(),must_pass:false,weight:1})));
+  refreshConditions();
+  document.querySelectorAll('[data-cond-kind="'+kind+'"] .cond-text,[data-matrix-kind="'+kind+'"] .matrix-text')[i+lines.length-1]?.focus();
+}
+for(const evt of ["keydown","paste"])content.addEventListener(evt,e=>{
+  if(!e.target.matches?.(".cond-text,.matrix-text") || e.isComposing)return;
+  const data=e.target.closest("[data-cond-id]").dataset;
+  const kind=data.condKind||data.matrixKind, i=Number(data.condIndex??data.matrixIndex);
+  if(evt==="keydown"){
+    if(e.key!=="Enter")return;
+    e.preventDefault();
+    return insertConditions(kind,i+1,[""]);
+  }
+  const lines=e.clipboardData.getData("text/plain").split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+  if(lines.length<2)return;
+  e.preventDefault();
+  const input=e.target;
+  condRows(kind)[i].text=input.value.slice(0,input.selectionStart)+lines.shift()+input.value.slice(input.selectionEnd);
+  insertConditions(kind,i+1,lines);
 });

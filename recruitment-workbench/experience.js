@@ -4,7 +4,52 @@ const xpApi=data=>post("/api/experience",data);
 const xpDrafts=new Map();
 const xpSlotJobId=slot=>slot?.dataset?.xpJob || slot?.dataset?.job || "";
 const xpSlots=()=>[...document.querySelectorAll("#experience-slot[data-job], #xp-manage-slot[data-xp-job]")];
-const xpButton=(action,text)=>'<button type="button" class="button is-small" data-xp="'+action+'">'+text+'</button>';
+const xpBtn=(action,text)=>'<button type="button" class="button is-small" data-xp="'+action+'">'+text+'</button>';
+const xpHdBtn=(action,text)=>'<button type="button" class="xp-tool-btn" data-xp="'+action+'">'+text+'</button>';
+const xpMore=(action,text,danger)=>'<button type="button" class="xp-more-item'+(danger?' is-danger':'')+'" data-xp="'+action+'">'+text+'</button>';
+const xpBlock=(title,no,body)=>'<div class="xp-block">'+
+  '<div class="xp-block-head"><span class="xp-block-no">'+no+'</span><span class="xp-block-title">'+title+'</span><span class="xp-block-line"></span></div>'+body+'</div>';
+const xpTemplate=()=>({target_experience:"",description:"",strictness:"standard",dimensions:[],related_concepts:[],exclusions:[]});
+const xpQuick=(slot,name)=>{
+  const draft=xpDraft(slot);
+  if(!draft)return false;
+  const hit=draft.policies.findIndex(x=>x.target_experience===name);
+  if(hit>=0){slot.dataset.xpActive=hit;return true;}
+  draft.policies.push({...xpTemplate(),target_experience:name,
+    dimensions:[{name:"平台",concepts:["天猫"],aliases:["天猫店铺","天猫店"],requirement:"required"}]});
+  slot.dataset.xpActive=draft.policies.length-1;
+  return true;
+};
+const xpConfirm=async(slot,message,label="确定")=>{
+  if(typeof confirmAction==="function")return Promise.resolve(confirmAction(message,label,"请确认操作"));
+  return Promise.resolve(window.confirm(message));
+};
+async function xpHistory(slot){
+  const job_id=xpSlotJobId(slot);
+  const {history}=await xpApi({action:"history",job_id});
+  const list=history||[];
+  const dlg=$("#xp-history-dialog");
+  if(!dlg){dlg=document.createElement("dialog");dlg.id="xp-history-dialog";dlg.className="xp-dialog";document.body.appendChild(dlg);}
+  dlg.innerHTML='<h3>历史版本</h3>'+
+    (list.length?'<div class="xp-history-list">'+list.map(h=>'<button type="button" class="xp-history-row" data-xp-restore="'+h.version+'"><span class="xp-history-v">v'+h.version+(h.enabled?' · 已启用':'')+'</span><span class="xp-history-name">'+escape((h.policies||[]).map(x=>x.target_experience).join("、")||"（空）")+'</span></button>').join("")+'</div>'
+      :'<p class="xp-help">暂无历史版本。保存后会在这里保留每次记录。</p>')+
+    '<div class="xp-dialog-foot"><button type="button" class="button is-primary" data-xp-close>关闭</button></div>';
+  dlg._slot=slot;dlg._list=list;
+  dlg.showModal();
+}
+async function xpRestore(version){
+  const dlg=$("#xp-history-dialog");if(!dlg)return;
+  const slot=dlg._slot,draft=xpDraft(slot),old=(dlg._list||[]).find(h=>h.version===Number(version));
+  if(!draft||!old)return;
+  if(draft.policies.length && !await xpConfirm(slot,"恢复 v"+old.version+" 会替换当前草稿，确定继续？","恢复"))return;
+  Object.assign(draft,old,{version:draft.version});
+  slot.dataset.xpActive=0;
+  dlg.close();
+  const open=slot.querySelector("details")?.open;
+  xpEdit(slot,draft,"已恢复 v"+old.version+" 到当前草稿，请保存");
+  const d=slot.querySelector("details");if(d&&open!==false)d.open=true;
+}
+const xpPlaceholder={target_experience:"",description:"",strictness:"standard",dimensions:[],related_concepts:[],exclusions:[]};
 const xpInput=(key,title,value)=>'<label class="xp-field"><span>'+title+'</span><input data-key="'+key+'" value="'+escape(Array.isArray(value)?value.join("，"):value || "")+'"></label>';
 const xpStrictness=[["strict","严格"],["standard","标准（推荐）"],["loose","宽松"]];
 const xpStrictHint={strict:"只接受直接证据，不给同义说法放宽。",standard:"认可同义说法，如“天猫店长”。",loose:"额外接受相近业务与部分职责。"};
@@ -43,9 +88,35 @@ const xpSampleRows=(policy,offset=0)=>{
   if(!rows.some(r=>!r.bad) && all.some(r=>!r.bad))rows[rows.length-1]={t:policy?.target_experience||"相关经验",s:"负责该岗位的日常工作",bad:false};
   return rows.slice(0,3);
 };
+const xpTagHtml=row=>row.bad==="待核实"?'<span class="xp-tag is-warn">? 待核实</span>':row.bad?'<span class="xp-tag is-off">− 不计入</span>':'<span class="xp-tag is-on">✓ 计入</span>';
 const xpRowHtml=row=>{
-  const tag=row.bad==="待核实"?'<span class="xp-tag is-warn">? 待核实</span>':row.bad?'<span class="xp-tag is-off">− 不计入</span>':'<span class="xp-tag is-on">✓ 计入</span>';
+  const tag=xpTagHtml(row);
   return '<div class="xp-sample-row"><div class="xp-sample-t">'+escape(row.t||"示例")+'</div><div class="xp-sample-s">'+escape(row.s||"")+'</div>'+tag+'</div>';
+};
+/* 等价表达前后对比：同一个岗位，填等价表达前 / 填之后，命中情况怎么变 */
+const xpCompareRows=(policy,def)=>{
+  const con=(def?.concepts&&def.concepts[0])||def?.name||"";
+  const al=(def?.aliases||[]).filter(Boolean)[0]||"";
+  const t=policy?.target_experience||con;
+  return [
+    {k:"con",label:t+"（写「"+con+"」）",before:"on",after:"on"},
+    {k:"alias",label:"写了「"+(al||con)+"」的简历",before:al?"off":"none",after:al?"on":"none"},
+    {k:"miss",label:"没提「"+con+"」的简历",before:"off",after:"off"},
+  ];
+};
+const xpCmpTag=v=>v==="on"?'<span class="xp-tag is-on">✓ 命中</span>':v==="off"?'<span class="xp-tag is-off">✕ 不命中</span>':'<span class="xp-tag is-off">— 无</span>';
+const xpCompareHtml=(policy,def)=>{
+  const con=(def?.concepts&&def.concepts[0])||def?.name||"";
+  const al=(def?.aliases||[]).filter(Boolean)[0]||"";
+  const rows=xpCompareRows(policy,def);
+  return '<div class="xp-cmp">'+
+    '<div class="xp-cmp-side is-before"><div class="xp-cmp-head">现在（只有概念「'+escape(con)+'」）</div>'+
+      rows.map(r=>'<div class="xp-cmp-row"><span class="xp-cmp-t">'+escape(r.label)+'</span>'+xpCmpTag(r.before)+'</div>').join("")+
+    '</div>'+
+    '<div class="xp-cmp-side is-after"><div class="xp-cmp-head">加上等价表达「'+escape(al||"（未填）")+'」后</div>'+
+      rows.map(r=>'<div class="xp-cmp-row"><span class="xp-cmp-t">'+escape(r.label)+'</span>'+xpCmpTag(r.after)+'</div>').join("")+
+    '</div>'+
+  '</div>';
 };
 const xpSampleDialog=job_id=>{
   const policy=xpDraftFor(job_id)?.policies?.[0];
@@ -55,7 +126,7 @@ const xpSampleDialog=job_id=>{
     ? '<h3>'+escape(policy.target_experience)+' · 样例</h3>'+
       '<p class="xp-help">以下样例根据当前标准实时生成，用来快速核对认定边界。</p>'+
       '<div class="xp-sample-list">'+xpSampleRows(policy).map(xpRowHtml).join("")+'</div>'
-    : '<h3>还没有经验标准</h3><p class="xp-help">请先在左侧填写「目标经验」与「认定描述」。</p>')+
+    : '<h3>还没有经验标准</h3><p class="xp-help">请先添加一条经验再试。</p>')+
     '<div class="xp-dialog-foot"><button type="button" class="button is-primary" data-xp-close>关闭</button></div>';
   dialog.showModal();
 };
@@ -72,59 +143,78 @@ function xpEdit(slot,draft,message=""){
         '<span class="xp-title">相关经验认定标准</span>'+
         '<span class="xp-badge '+(draft.enabled?'is-on':'is-off')+'">'+(draft.enabled?'已启用':'未启用')+'</span>'+
         (draft.version?'<span class="xp-ver">v'+escape(String(draft.version))+'</span>':"")+'</span>'+
-      '<span class="xp-head-tools">'+xpButton("history","历史版本")+xpButton("more","更多")+'</span>'+
+      '<span class="xp-head-tools">'+xpHdBtn("history","历史版本")+xpHdBtn("more","更多")+'</span>'+
     '</summary>'+
     '<div class="xp-body">'+
       '<div class="xp-enable-row"><label class="xp-switch"><input type="checkbox" data-key="enabled" '+(draft.enabled?'checked':'')+'><span>启用自定义经验认定</span></label><span class="xp-enable-hint">启用后，正式筛选按此标准逐段判定并累加相关年限</span></div>'+
-      '<div class="xp-more" data-xp-more hidden><button type="button" class="xp-more-item" data-xp="default">恢复默认</button><button type="button" class="xp-more-item" data-xp="more">版本记录</button><button type="button" class="xp-more-item is-danger" data-xp="remove">移除当前经验</button></div>'+
-      '<div class="xp-tabs" role="tablist">'+
-        draft.policies.map((p,j)=>'<button type="button" role="tab" class="xp-tab '+(j===i?'is-active':'')+'" data-xp-tab="'+j+'">'+escape(p.target_experience||"（未命名经验）")+'</button>').join("")+
-        '<button type="button" class="xp-tab xp-tab-add" data-xp="add">＋ 添加经验</button>'+
-      '</div>'+
+      '<div class="xp-more" data-xp-more hidden>'+xpMore("default","恢复默认")+xpMore("remove","移除当前经验",true)+'</div>'+
+      (draft.policies.length
+        ? '<div class="xp-tabs" role="tablist">'+
+            draft.policies.map((p,j)=>'<button type="button" role="tab" class="xp-tab '+(j===i?'is-active':'')+'" data-xp-tab="'+j+'">'+escape(p.target_experience||"（未命名经验）")+'</button>').join("")+
+            '<button type="button" class="xp-tab xp-tab-add" data-xp="add">＋ 添加经验</button>'+
+          '</div>'
+        : '')+
       (draft.policies.length?
       '<div class="xp-cols">'+
         '<div class="xp-col-left"><section class="xp-card" data-policy="'+i+'">'+
-            '<div class="xp-card-top">'+
-              xpButton("generate","从招聘要求同步")+
-              '<label class="xp-field xp-target"><span class="xp-label">目标经验</span><input data-key="target_experience" placeholder="如：天猫运营" value="'+escape(String(policy.target_experience||""))+'"></label>'+
-              '<span class="xp-duration-pill" data-xp-duration>'+escape(xpDurationText(policy))+'</span>'+
-            '</div>'+
-            '<div class="xp-field xp-desc-field"><span class="xp-label">哪段经历算？</span>'+
-              '<textarea rows="3" data-key="description" data-xp-description placeholder="描述哪些岗位或职责算这类经验，哪些不算">'+escape(policy.description||"")+'</textarea>'+
-            '</div>'+
-            '<div class="xp-field"><span class="xp-label">认定方式</span>'+
+            xpBlock("目标经验","01",
+              '<div class="xp-name-row">'+
+                '<input class="xp-name-input" data-key="target_experience" placeholder="如：天猫运营" value="'+escape(String(policy.target_experience||""))+'">'+
+                '<span class="xp-duration-pill" data-xp-duration>'+escape(xpDurationText(policy))+'</span>'+
+                '<button type="button" class="xp-ghost-btn" data-xp="generate" title="从招聘要求自动提取">从招聘要求同步</button>'+
+              '</div>')+
+            xpBlock("哪段经历算？","02",
+              '<textarea rows="3" data-key="description" data-xp-description placeholder="描述哪些岗位或职责算这类经验，哪些不算">'+escape(policy.description||"")+'</textarea>')+
+            xpBlock("认定方式","03",
               '<div class="xp-strict">'+xpStrictness.map(([v,t])=>'<label class="xp-radio"><input type="radio" name="xp-strict-'+i+'" data-key="strictness" value="'+v+'" '+(policy.strictness===v?'checked':'')+'><span>'+t+'</span></label>').join("")+'</div>'+
-              '<p class="xp-hint" data-xp-strict-hint>'+escape(xpStrictHint[policy.strictness]||xpStrictHint.standard)+'</p>'+
-            '</div>'+
+              '<p class="xp-hint" data-xp-strict-hint>'+escape(xpStrictHint[policy.strictness]||xpStrictHint.standard)+'</p>')+
             '<div class="xp-adv">'+
               '<details class="xp-advanced" data-advanced '+(expanded==i?'open':'')+'><summary>高级设置 <span class="xp-adv-sub">维度 / 排除条件</span></summary>'+
-                (policy.dimensions.length?policy.dimensions.map((d,di)=>{
+                (policy.dimensions.length?'<div class="xp-dim-list">'+policy.dimensions.map((d,di)=>{
                   const key=xpDimKey(d,di),def=xpDimByKey(key)||xpDefaults[0];
+                  const con=(d.concepts&&d.concepts[0])||def.concepts?.[0]||"";
+                  const aliases=Array.isArray(d.aliases)?d.aliases:[];
                   return '<div class="xp-dim-row" data-dim="'+di+'">'+
-                    '<select data-key="key" class="xp-dim-key">'+xpDefaults.map(o=>'<option value="'+o.key+'" '+(key===o.key?'selected':'')+'>'+o.name+'</option>').join("")+'<option value="custom" '+(key.startsWith("custom")?'selected':'')+'>自定义…</option></select>'+
-                    '<div class="xp-dim-seg" role="radiogroup" aria-label="'+escape(def.name)+'">'+[["required","必须满足"],["supporting","辅助判断"],["off","不限制"]].map(([v,t])=>'<button type="button" class="xp-seg '+(d.requirement===v?'is-active':'')+'" data-dim-req="'+v+'">'+t+'</button>').join("")+'</div>'+
-                    '<button type="button" class="xp-icon-btn" data-xp="removeDim" title="删除该维度">✕</button></div>'+
-                    '<div class="xp-dim-sub"><span>等价表达</span><input data-key="aliases" value="'+escape(Array.isArray(d.aliases)?d.aliases.join("、"):d.aliases || "")+'" placeholder="如 '+escape((def.aliases||[]).slice(0,2).join("、"))+'"></div>';
-                }).join(""):'<p class="xp-hint">暂无维度，可点击下方「添加维度」配置必须满足 / 辅助判断的语义条件。</p>')+
-                '<div class="xp-adv-actions">'+xpButton("addDim","＋ 添加维度")+'</div>'+
+                    '<select data-key="key" class="xp-dim-key" title="维度：按什么方面判断">'+xpDefaults.map(o=>'<option value="'+o.key+'" '+(key===o.key?'selected':'')+'>'+o.name+'</option>').join("")+'<option value="custom" '+(key.startsWith("custom")?'selected':'')+'>自定义…</option></select>'+
+                    '<div class="xp-dim-seg" role="radiogroup" aria-label="'+escape(def.name)+'">'+[["required","必须满足"],["supporting","辅助判断"],["off","不限制"]].map(([v,t])=>'<button type="button" class="xp-seg '+(d.requirement===v?'is-active':'')+'" data-dim-req="'+v+'" title="'+({"required":"简历里要明确写到，缺了就不算","supporting":"只用来加分，不影响是否算数","off":"这一项忽略，不作为条件"}[v])+'">'+t+'</button>').join("")+'</div>'+
+                    '<button type="button" class="xp-icon-btn" data-xp="removeDim" title="删除该维度">✕</button>'+
+                    '<div class="xp-dim-sub"><span>等价表达</span><input data-key="aliases" value="'+escape(aliases.join("、"))+'" placeholder="如 '+escape((def.aliases||[]).slice(0,2).join("、"))+'" title="同一个意思的其他说法，用顿号或逗号分隔"></div>'+
+                    '<div class="xp-cmp-wrap" data-xp-cmp="'+di+'">'+
+                      '<details class="xp-cmp-fold"><summary>等价表达效果对比 <em>改等价表达后预览会实时更新</em></summary>'+
+                        '<div class="xp-cmp-preview" data-xp-cmp-body>'+xpCompareHtml(policy,{...def,concepts:[con],aliases:aliases.length?aliases:[(def.aliases||[])[0]||""]})+'</div>'+
+                      '</details>'+
+                    '</div>'+
+                    '</div>';
+                }).join("")+'</div>':'<p class="xp-hint">暂无维度，可点击下方「添加维度」配置必须满足 / 辅助判断的语义条件。</p>')+
+                '<div class="xp-adv-actions">'+xpBtn("addDim","＋ 添加维度")+'</div>'+
                 '<div class="xp-field-row">'+xpInput("related_concepts","宽松模式允许的相近业务",policy.related_concepts)+xpInput("exclusions","排除条件",policy.exclusions)+'</div>'+
               '</details>'+
             '</div>'+
           '</section></div>'+
         '<aside class="xp-col-right" data-policy="'+i+'">'+
           '<div class="xp-preview-head"><span class="xp-preview-title"><span class="xp-eye" aria-hidden="true">◎</span> 认定效果预览</span>'+
-            '<span class="xp-preview-tools">'+xpButton("resample","换一组示例")+'</span></div>'+
+            '<span class="xp-preview-tools">'+xpBtn("resample","换一组示例")+'</span></div>'+
           '<div class="xp-sample-list" data-xp-samples>'+xpSampleRows(policy,Number(slot.dataset.xpSampleOffset||0)).map(xpRowHtml).join("")+'</div>'+
-          xpButton("try","试一段简历")+
+          '<button type="button" class="xp-outline-btn" data-xp="try">▷ 试一段简历</button>'+
         '</aside>'+
       '</div>'
-      : '<div class="xp-empty">还没有经验标准。点击「从招聘要求同步」或「添加经验」开始配置。</div>')+
-      '<div class="xp-sheet-foot">'+
+      : '<div class="xp-empty"><h4 class="xp-empty-title">还没有经验标准</h4>'+
+          '<p class="xp-empty-text">选一个常见经验快速开始；也可以填好招聘要求后点「从招聘要求同步」，让 AI 根据岗位要求自动提取。</p>'+
+          '<div class="xp-quick">'+
+            ["天猫店铺运营","电商运营","客服","美工设计","内容运营"].map(n=>'<button type="button" class="xp-quick-btn" data-xp="quick" data-xp-name="'+escape(n)+'">'+escape(n)+'</button>').join("")+
+          '</div>'+
+          '<div class="xp-quick-actions">'+xpHdBtn("add","＋ 自定义经验")+xpHdBtn("generate","从招聘要求同步")+'</div>'+
+        '</div>')+
+      '<div class="xp-sheet-foot" data-xp-foot>'+
         '<span class="xp-foot-note"><span class="xp-info" aria-hidden="true">ⓘ</span> 仅累计计入的月份，保存后需重新筛选。</span>'+
         '<span class="xp-foot-actions"><span class="xp-status" role="status">'+escape(message)+'</span>'+
-          (draft.policies.length?xpButton("cancel","取消"):"")+xpButton("save","保存岗位标准")+'</span>'+
+          (draft.policies.length?xpBtn("cancel","取消"):"")+xpBtn("save","保存岗位标准")+'</span>'+
       '</div>'+
     '</div></details>';
+  if(!draft.policies.length){
+    const empty=slot.querySelector(".xp-empty"),foot=slot.querySelector("[data-xp-foot]");
+    if(empty&&foot){empty.appendChild(foot);foot.classList.add("is-inline");}
+  }
 }
 async function xpMount(){
   // 支持两处挂载点：招聘任务页(#experience-slot，data-job=job_id) 与岗位管理编辑页(#xp-manage-slot，data-xp-job=job_id)
@@ -155,6 +245,15 @@ const xpLive=slot=>{
   slot.querySelectorAll("[data-xp-samples]").forEach(el=>el.innerHTML=xpSampleRows(policy,Number(slot.dataset.xpSampleOffset||0)).map(xpRowHtml).join(""));
   const hint=slot.querySelector("[data-xp-strict-hint]");
   if(hint)hint.textContent=xpStrictHint[policy.strictness]||xpStrictHint.standard;
+  // 每个维度的「等价表达前后对比」随输入实时刷新
+  slot.querySelectorAll("[data-xp-cmp]").forEach(box=>{
+    const di=Number(box.dataset.xpCmp),d=policy.dimensions[di];
+    if(!d)return;
+    const key=xpDimKey(d,di),def=xpDimByKey(key)||xpDefaults[0];
+    const aliases=Array.isArray(d.aliases)?d.aliases:[];
+    const body=box.querySelector("[data-xp-cmp-body]");
+    if(body)body.innerHTML=xpCompareHtml(policy,{...def,concepts:[(d.concepts&&d.concepts[0])||def.concepts?.[0]||""],aliases:aliases.length?aliases:[(def.aliases||[])[0]||""]});
+  });
   const ta=slot.querySelector("[data-xp-description]");
   if(ta&&ta.scrollHeight>ta.clientHeight+4){ta.style.height="auto";ta.style.height=ta.scrollHeight+"px";}
 };
@@ -198,13 +297,16 @@ document.addEventListener("click",async event=>{
   if(!slot0)return;
   const draft=xpDraft(slot0);
   if(!draft)return;
+  const restore=event.target.closest("[data-xp-restore]");
+  if(restore){await xpRestore(restore.dataset.xpRestore);return;}
+  if(event.target.closest("[data-xp-close]")){const dlg=$("#xp-history-dialog");if(dlg)dlg.close();const d2=$("#xp-sample-dialog");if(d2)d2.close();return;}
   const tab=event.target.closest("[data-xp-tab]");
   if(tab){
+    if(!draft.policies[Number(tab.dataset.xpTab)])return;
     const open=slot0.querySelector("details")?.open;
     slot0.dataset.xpActive=tab.dataset.xpTab;
     xpEdit(slot0,draft);
-    const d=slot0.querySelector("details");
-    if(d&&open)d.open=true;
+    const d=slot0.querySelector("details");if(d&&open)d.open=true;
     return;
   }
   const seg=event.target.closest("[data-dim-req]");
@@ -215,13 +317,10 @@ document.addEventListener("click",async event=>{
     const open=slot0.querySelector("details")?.open;
     p.dimensions[di].requirement=seg.dataset.dimReq;
     xpEdit(slot0,draft);
-    const d=slot0.querySelector("details");
-    if(d&&open)d.open=true;
-    const adv=slot0.querySelector("[data-advanced]");
-    if(adv)adv.open=true;
+    const d=slot0.querySelector("details");if(d&&open)d.open=true;
+    const adv=slot0.querySelector("[data-advanced]");if(adv)adv.open=true;
     return;
   }
-  if(event.target.closest("[data-xp-close]")){const dlg=$("#xp-sample-dialog");if(dlg)dlg.close();return;}
   const button=event.target.closest("[data-xp]");
   const inMore=button&&button.closest("[data-xp-more]");
   const m=slot0.querySelector("[data-xp-more]");
@@ -235,50 +334,73 @@ document.addEventListener("click",async event=>{
   const i=xpActive(slot);
   const p=draft.policies[i];
   let message="草稿，保存后生效";
+  const reopen=()=>{const keep=slot.querySelector("details")?.open;xpEdit(slot,draft,message);const d=slot.querySelector("details");if(d&&keep!==false)d.open=true;};
   try{
-    if(action==="add"){
-      const name=prompt("新经验名称，如：天猫店铺运营") || "";
-      if(!name.trim())return;
-      draft.policies.push({target_experience:name.trim(),description:"",strictness:"standard",dimensions:[],related_concepts:[],exclusions:[]});
-      slot.dataset.xpActive=draft.policies.length-1;
+    if(action==="quick"){
+      const name=button.dataset.xpName||"新经验";
+      xpQuick(slot,name);
+      message="已添加「"+name+"」，请补充描述后保存";
+      reopen();
+      const input=slot.querySelector('[data-key="target_experience"]');if(input){input.focus();input.select();}
+      return;
     }
-    if(action==="remove"&&confirm("移除这条经验标准？")){draft.policies.splice(i,1);slot.dataset.xpActive=0;}
+    if(action==="add"){
+      draft.policies.push(xpTemplate());
+      slot.dataset.xpActive=draft.policies.length-1;
+      message="已添加空白经验，请填写名称和描述";
+      reopen();
+      const input=slot.querySelector('[data-key="target_experience"]');if(input){input.focus();input.select();}
+      return;
+    }
+    if(action==="remove"){
+      if(!p)return;
+      if(!await xpConfirm(slot,"移除这条经验标准？保存后生效。","移除"))return;
+      draft.policies.splice(i,1);slot.dataset.xpActive=0;
+      message="已移除，保存后生效";
+      reopen();
+      return;
+    }
     if(action==="addDim"){
+      if(!p)return;
       const known=new Set(p.dimensions.map(d=>d.name));
       const def=xpDefaults.find(d=>!known.has(d.name));
       const custom=!def;
       p.dimensions.push({name:custom?"自定义维度":def.name,concepts:custom?[""]:def.concepts.slice(),
         aliases:custom?[]:def.aliases.slice(),requirement:"supporting"});
-      xpEdit(slot,draft,message);
-      const d=slot.querySelector("details");if(d)d.open=true;
+      reopen();
       const adv=slot.querySelector("[data-advanced]");if(adv)adv.open=true;
       return;
     }
     if(action==="removeDim"){
+      if(!p)return;
       p.dimensions.splice(Number(button.closest("[data-dim]").dataset.dim),1);
-      xpEdit(slot,draft,message);
-      const d=slot.querySelector("details");if(d)d.open=true;
+      reopen();
       const adv=slot.querySelector("[data-advanced]");if(adv)adv.open=true;
       return;
     }
-    if(action==="default"){if(!confirm("恢复默认会清空当前已配置的经验标准（未保存前不影响线上），确定继续？"))return;Object.assign(draft,{enabled:false,policies:[]});}
-    if(action==="more"){const r=await xpApi({action:"history",job_id:xpSlotJobId(slot)});
-      const list=(r.history||[]).map(h=>"v"+h.version+(h.enabled?" 已启用":"")+" · "+(h.policies||[]).map(x=>x.target_experience).join("、")).join("\n");
-      alert(list?"历史版本：\n"+list:"暂无历史版本");return;}
-    if(action==="cancel"){delete slot.dataset.loaded;xpDrafts.delete(xpSlotJobId(slot));slot.querySelector("details")?.remove();xpMount();return;}
+    if(action==="default"){
+      if(!await xpConfirm(slot,"恢复默认会清空当前已配置的经验标准（未保存前不影响线上），确定继续？","恢复默认"))return;
+      Object.assign(draft,{enabled:false,policies:[]});
+    }
+    if(action==="more"){
+      reopen();
+      return;
+    }
+    if(action==="cancel"){
+      const keep=slot.querySelector("details")?.open;
+      delete slot.dataset.loaded;xpDrafts.delete(xpSlotJobId(slot));
+      slot.querySelector("details")?.remove();
+      xpMount();
+      const d=slot.querySelector("details");if(d&&keep!==false)d.open=true;
+      return;
+    }
     if(action==="try"){xpSampleDialog(xpSlotJobId(slot));return;}
     if(action==="resample"){slot.dataset.xpSampleOffset=String((Number(slot.dataset.xpSampleOffset||0)+1)%3);xpLive(slot);return;}
-    if(action==="history"){
-      const {history}=await xpApi({action,job_id:xpSlotJobId(slot)});
-      const v=prompt("输入需要恢复的版本号 "+history.map(h=>h.version).join("、"));
-      const old=history.find(h=>h.version===Number(v));
-      if(!old)return;
-      Object.assign(draft,old,{version:draft.version});
-    }
+    if(action==="history"){await xpHistory(slot);return;}
     if(action==="generate"){
       const text=combinedRequest(),original=JSON.stringify(draft);
-      if(!text.trim())throw Error("请先填写招聘要求");
-      if(draft.policies.length && !confirm("用新建议替换当前草稿？"))return;
+      if(!text.trim())throw Error("请先在「招聘任务」页填写招聘要求");
+      if(draft.policies.length && !await xpConfirm(slot,"用新建议替换当前草稿？","替换草稿"))return;
       button.disabled=true;
       slot.querySelector('[role="status"]').textContent="正在提取经验要求…";
       const result=await xpApi({action,job_id:xpSlotJobId(slot),text});
@@ -288,6 +410,11 @@ document.addEventListener("click",async event=>{
       message=draft.policies.length?"请核对建议后保存":"未提取到年限要求";
     }
     if(action==="save"){
+      if(!draft.policies.length){
+        message="还没有经验标准，先添加一条再保存";
+        reopen();
+        return;
+      }
       const sent=JSON.stringify(draft);
       const saved=await xpApi({action,job_id:xpSlotJobId(slot),...draft});
       const changed=sent!==JSON.stringify(draft);
@@ -295,10 +422,8 @@ document.addEventListener("click",async event=>{
       if(state.job===xpSlotJobId(slot))scheduleTaskParse(false);
       message=changed?"提交后又有修改，请再次保存":"已保存，请重新解析招聘要求";
     }
-    const keepOpen=slot.querySelector("details")?.open;
-    xpEdit(slot,draft,message);
-    const d=slot.querySelector("details");if(d&&keepOpen)d.open=true;
-  }catch(e){button.disabled=false;const st=slot.querySelector('[role="status"]');if(st)st.textContent=e.message;}
+    reopen();
+  }catch(e){button.disabled=false;const st=slot.querySelector('[role="status"]');if(st)st.textContent=e.message||"操作失败";}
 });
 const xpNames={RULE:"确定性规则",ALIAS:"等价语义归一化",AI_SEMANTIC:"AI 语义认定",HUMAN:"人工确认",
   MATCH:"相关",NO_MATCH:"不相关",UNKNOWN:"待核实",CONFLICT:"冲突",PASS:"符合",FAIL:"不符合"};

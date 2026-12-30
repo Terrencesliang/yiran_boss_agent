@@ -49,7 +49,8 @@ def load_condition(value: Any, depth: int = 0) -> Condition:
             raise ValueError("invalid_condition_group")
         return ConditionGroup(operator, [load_condition(child, depth + 1) for child in children])
     required = {"field", "operator", "value", "source"}
-    optional = {"condition_type", "evidence_scope", "capability", "rule_version", "weight", "must_pass"}
+    optional = {"condition_type", "evidence_scope", "capability", "rule_version", "weight", "must_pass",
+                "condition_id"}
     if not required <= set(value) or set(value) - required - optional:
         raise ValueError("invalid_condition")
     name, operator, expected, source = (value[key] for key in ("field", "operator", "value", "source"))
@@ -101,13 +102,17 @@ def load_condition(value: Any, depth: int = 0) -> Condition:
     must_pass = value.get("must_pass", False)
     if type(must_pass) is not bool:
         raise ValueError("invalid_condition_must_pass")
+    condition_id = value.get("condition_id", "")
+    if type(condition_id) is not str:
+        raise ValueError("invalid_condition_id")
     return Criterion(name, operator, expected, source,
                      str(value.get("condition_type") or "structured_field"),
                      str(value.get("evidence_scope") or ""),
                      str(value.get("capability") or "auto"),
                      str(value.get("rule_version") or "v2"),
                      weight,
-                     must_pass)
+                     must_pass,
+                     condition_id)
 
 
 def _condition_list(items: Any) -> list[Condition]:

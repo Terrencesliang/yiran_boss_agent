@@ -52,11 +52,12 @@ def apply_matrix_weights(task, core_weights, bonus_weights):
         valid_items = [item for item in items if isinstance(item, dict) and str(item.get("text") or "").strip()]
         if not valid_items:
             return conditions
+        by_id = {item["condition_id"]: item for item in valid_items if item.get("condition_id")}
         updated = []
         for index, cond in enumerate(conditions):
             source = getattr(cond, "source", "") or ""
-            matched = None
-            if source:
+            matched = by_id.get(getattr(cond, "condition_id", ""))
+            if matched is None and source:
                 scored = [(_text_similarity(str(item["text"]), source), item) for item in valid_items]
                 best_score, best_item = max(scored, key=lambda pair: pair[0])
                 if best_score >= 0.45:

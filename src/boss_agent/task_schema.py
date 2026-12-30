@@ -24,6 +24,8 @@ class Criterion:
     weight: int = 1
     # 矩阵模式下的硬红线标记：为 True 时不参与权重占比计算，不满足则一票否决
     must_pass: bool = False
+    # 条件级自定义认定规则的稳定关联键（按 condition_id 绑定，不依赖文本/下标）
+    condition_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -129,7 +131,7 @@ class RecruitmentTask:
 def _strip_condition_defaults(value) -> None:
     """默认的判定协议字段不写进快照，保持旧任务字节级兼容。"""
     defaults = {"condition_type": "structured_field", "evidence_scope": "", "capability": "auto",
-                "rule_version": "v2", "weight": 1, "must_pass": False}
+                "rule_version": "v2", "weight": 1, "must_pass": False, "condition_id": ""}
     if isinstance(value, dict):
         if {"field", "operator", "value", "source"} <= set(value):
             for key, default in defaults.items():

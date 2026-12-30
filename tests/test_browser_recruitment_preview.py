@@ -52,6 +52,9 @@ def write_batch_fixture(folder):
     records["mock-28"]["captureStatus"] = "detail_loading"
     del records["mock-29"]
     records["mock-30"]["fullDomText"] = records["mock-26"]["fullDomText"]
+    # Keep all four capture failures without tripping the separate three-failure circuit breaker.
+    cards.insert(23, cards.pop(26))
+    cards.insert(24, cards.pop(27))
     cards.insert(1, dict(cards[0], cardIndex=99))
     write_mock_data(folder, cards, records)
 
@@ -162,13 +165,18 @@ def test_30_candidate_cli_end_to_end(tmp_path, capsys, monkeypatch):
         monkeypatch.setattr(ChromeDebugClient, method, Mock(side_effect=AssertionError("unexpected live operation")))
     report = tmp_path / "report.json"
     request = "岗位：UI 设计师，全日制本科，工具：Figma优先，联系10人"
-    args = ["action", "screen-recommend-detail", "--request", request, "--mock-dir", str(tmp_path),
+    # This ranking scenario explicitly scores preferences without making them mandatory.
+    task = parse_recruitment_task(request).to_dict()
+    task["decision_mode"] = "strict_core"
+    task_file = tmp_path / "strict-core.json"
+    task_file.write_text(json.dumps(task), encoding="utf-8")
+    args = ["action", "screen-recommend-detail", "--task-file", str(task_file), "--mock-dir", str(tmp_path),
             "--report-path", str(report), "--max-checks", "30"]
     assert main(args) == 0
     result = json.loads(capsys.readouterr().out)
     assert result == json.loads(report.read_text(encoding="utf-8"))
     assert result["data_source"] == "simulated_browser"
-    assert result["original_request"] == request
+    assert result["task"]["decision_mode"] == "strict_core"
     assert result["summary"] == {
         "checked": 30, "qualified": 12, "unqualified": 9, "needs_review": 5, "target_contact_count": 10,
         "capture_failed": 4, "recommended_contacts": 10, "actual_successful_contacts": 0,

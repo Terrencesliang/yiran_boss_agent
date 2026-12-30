@@ -449,6 +449,123 @@ def target(field):
     return "总工作" if field == "experience_months" else ""
 
 
+def condition_rules(snapshot):
+    """把「按条件的高级认定规则」整理成查表结构。
+
+    前端每条条件（按稳定 condition_id 关联）可带一份自定义认定规则，存在
+    snapshot["conditions"]：{"cond_xxx": {enabled, mode, description, dimensions,
+    excluded_keywords, adjacent_keywords, version}} 里。只接受结构完整的条目，
+    其余忽略（回退到岗位级经验标准 / 官方判定），避免脏数据影响正式筛选。
+    """
+    result = {}
+    for key, value in ((snapshot or {}).get("conditions") or {}).items():
+        if not isinstance(key, str) or not isinstance(value, dict):
+            continue
+        if not value.get("enabled") or value.get("kind", "experience") != "experience":
+            continue
+        dims = []
+        raw_dims = value.get("dimensions") or []
+        if not isinstance(raw_dims, list) or len(raw_dims) > 16:
+            continue
+        bad = False
+        for d in raw_dims:
+            if not isinstance(d, dict) or not str(d.get("name") or "").strip():
+                bad = True
+                break
+            concept = [str(x).strip() for x in (d.get("concepts") or d.get("keywords") or []) if str(x).strip()]
+            alias = [str(x).strip() for x in (d.get("aliases") or []) if str(x).strip()]
+            dims.append(dict(name=str(d["name"]).strip(),
+                             requirement=d.get("requirement") if d.get("requirement") in ("required", "supporting", "off") else "supporting",
+                             concepts=concept[:32], aliases=alias[:32]))
+        if bad or not dims:
+            continue
+        result[key] = dict(
+            enabled=True,
+            strictness=value.get("mode") or value.get("strictness") or "standard",
+            description=str(value.get("description") or "").strip()[:2000],
+            dimensions=dims,
+            exclusions=[str(x).strip() for x in (value.get("excluded_keywords") or []) if str(x).strip()][:32],
+            related_concepts=[str(x).strip() for x in (value.get("adjacent_keywords") or []) if str(x).strip()][:32],
+            version=value.get("version") or 1,
+        )
+    return result
+
+
+def _condition_id(rule):
+    for attr in ("condition_id", "conditionId"):
+        value = getattr(rule, attr, "")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def evaluate_rule_for_condition(sources, capture_status, rule, snapshot, model, today):
+    """按「条件级高级认定规则」判定单条经验年限（返回 Finding / None）。
+
+    rule 带 condition_id 时，命中 snapshot["conditions"][condition_id] 的启用规则，
+    就用它做判定（目标经验取该条件自身的经验名，不要求与岗位级标准同名）；
+    否则回退到 evaluate_rule（岗位级经验标准）或 None（交给官方判定）。
+    """
+    from boss_agent.rule_engine import Evidence, Finding
+    field = getattr(rule, "field", "") or ""
+    cond_id = _condition_id(rule)
+    rules = condition_rules(snapshot)
+    if cond_id and cond_id in rules and target(field):
+        name = target(field) or getattr(rule, "source", "") or cond_id
+        policy = dict(rules[cond_id])
+        policy.setdefault("target_experience", name)
+        if policy["strictness"] != "loose":
+            policy["related_concepts"] = []
+    else:
+        return evaluate_rule(sources, capture_status, rule, snapshot, model, today)
+    if not target_key(policy.get("target_experience") or name):
+        return None
+    masked = {k: re.sub(r"(?<!\d)\d{1,3}\s*岁", lambda m: "█" * len(m[0]), v)
+              for k, v in (sources or {}).items() if isinstance(v, str)}
+    records = jobs(masked)
+    incomplete = capture_status not in ("complete", None) or any(
+        re.search(r"(?:入职|离职|结束|开始)日期[:：]\s*\d{4}", text) for text in masked.values()) or any(
+        EMPLOYER.match(line.strip()) and not PERIOD.search(line)
+        and not any(line.strip() in j["text"][:j["text"].find(j["date"])] for j in records)
+        for text in masked.values() for line in text.splitlines())
+    rule_dict = {"field": field, "operator": getattr(rule, "operator", "gte"),
+                 "value": getattr(rule, "value", None), "source": getattr(rule, "source", name)}
+    policy_full = {**policy, "hard_requirement": rule_dict.get("source", name)}
+    rows, _metrics = recognize(records, policy_full,
+                               snapshot.get("version", 0) if snapshot else 0, model, capture_status or "unknown")
+    if rows and all(
+        r.get("decision") == "UNKNOWN"
+        and ("AI 认定失败" in str(r.get("reason", "")) or "未启用模型" in str(r.get("reason", "")))
+        for r in rows
+    ):
+        return None
+    result = total(rows, rule_dict, today, incomplete)
+    st = result.get("status", "UNKNOWN")
+    lo = result.get("confirmed_months", 0)
+    hi = result.get("possible_months")
+    reason = f"按自定义认定规则：已确认相关经验 {lo} 个月"
+    if result.get("unknown_duration"):
+        reason += "，部分经历的日期或职责待核实"
+    evidence, segments = [], []
+    for row in result.get("segments", []):
+        for ev in row.get("evidence", []) or []:
+            evidence.append(Evidence(ev.get("source", ""), ev.get("quote", ""), ev.get("start", 0), ev.get("end", 0),
+                                     field=field, value=row.get("decision")))
+        segments.append({"start": row.get("date", ""), "end": row.get("date", ""),
+                         "months": row.get("counted", 0), "counted": row.get("counted", 0),
+                         "decision": row.get("decision"), "evidence_count": len(row.get("evidence", []) or [])})
+    seen, unique_evidence = set(), []
+    for ev in evidence:
+        key = (ev.source, ev.start, ev.end, ev.quote)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique_evidence.append(ev)
+    duration = {"months": lo, "maximum": hi, "operator": rule_dict["operator"], "segments": segments}
+    return Finding(field, rule_dict.get("value"), st, reason, unique_evidence, method="experience_policy",
+                   duration=duration)
+
+
 def evaluate_rule(sources, capture_status, rule, snapshot, model, today):
     """按 HR 自定义经验认定标准对单条年限规则做正式判定（返回 Finding；不适合/失败返回 None 回退官方判定）。
 

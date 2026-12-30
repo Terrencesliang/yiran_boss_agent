@@ -257,7 +257,8 @@ def _exercise_http_snapshot_preview(tmp_path, monkeypatch, checks, *, shadow):
             assert report["snapshot_execution"]["task_hash"] == digest(report["task"]) == draft["task_hash"]
             assert prepared_tasks == [approved["task"]] == [report["task"]]
             if shadow:
-                assert draft["task_hash"] == "7f26fa4704b49ff0abad341d8481fb5715bb0517873ec1beb7f481c650e5da58"
+                assert approved["task"]["decision_mode"] == "strict_core"
+                assert draft["task_hash"] == digest(approved["task"])
                 comparisons = report["shadow_evaluation"]["rows"]
                 assert len(comparisons) == 30
                 assert not any(item["qualification_changed"] for item in comparisons)

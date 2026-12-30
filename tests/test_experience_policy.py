@@ -190,3 +190,115 @@ def test_mixed_activity_list_cannot_prove_full_duration():
                reason="职责包括研发", matched_dimensions=["职责"], missing_dimensions=[], quotes=["需求研发"],
                business="",platform="",duties="需求研发",participation="")
     assert xp.verify(record, row, P)["decision"] == "UNKNOWN"
+
+
+# ---------- 条件级高级认定规则（按 condition_id 绑定，不影响岗位级标准） ----------
+
+def _cond_rule():
+    return {
+        "cond_tmall": {
+            "enabled": True, "mode": "standard", "description": "负责天猫店铺运营",
+            "dimensions": [{"name": "平台", "requirement": "required", "concepts": ["天猫"], "aliases": ["天猫店铺"]}],
+            "excluded_keywords": ["客服"], "adjacent_keywords": ["京东"], "version": 1,
+        }
+    }
+
+
+def test_condition_rules_parse_and_require_condition_id():
+    snap = {"enabled": True, "version": 3, "policies": [], "conditions": _cond_rule()}
+    from boss_agent.task_schema import Criterion
+    rule = Criterion("experience_months:天猫运营", "gte", 24, "天猫运营经验2年", condition_id="cond_tmall")
+    parsed = xp.condition_rules(snap)
+    assert list(parsed) == ["cond_tmall"]
+    assert parsed["cond_tmall"]["strictness"] == "standard"
+    assert parsed["cond_tmall"]["dimensions"][0]["concepts"] == ["天猫"]
+    # 不匹配 condition_id 的规则不会生效
+    other = Criterion("experience_months:天猫运营", "gte", 24, "天猫运营经验2年", condition_id="cond_other")
+    assert xp.evaluate_rule_for_condition({"ocr_text": TEXT}, "complete", other, snap, None, TODAY) is None
+
+
+def test_condition_rule_uses_model_and_keeps_fallback(monkeypatch):
+    snap = {"enabled": True, "version": 3, "policies": [], "conditions": _cond_rule()}
+    from boss_agent import experience_policy as xp2
+    from boss_agent.task_schema import Criterion
+    rule = Criterion("experience_months:天猫运营", "gte", 24, "天猫运营经验2年", condition_id="cond_tmall")
+    text = "工作经历\n天猫运营 某电商 2022.03-2024.06\n负责天猫店铺日常运营"
+    sources = {"ocr": text}
+    fake = lambda model, version, prompt, data: [{
+        "id": 0, "decision": "MATCH", "semantic_relation": "EXACT", "matched_dimensions": ["平台"],
+        "missing_dimensions": [], "reason": "平台为天猫", "business": "电商", "platform": "天猫",
+        "duties": "运营", "participation": "主导", "confidence": 0.9, "duration_scope": "FULL",
+        "quotes": ["负责天猫店铺日常运营"], "partial": ""}]
+    fake.cache_info = lambda: type("I", (), {"hits": 0})()
+    monkeypatch.setattr(xp2, "cached", fake)
+    finding = xp2.evaluate_rule_for_condition(sources, "complete", rule, snap, "fake-model", TODAY)
+    assert finding is not None and finding.status == "PASS"
+    assert finding.duration["months"] > 0
+    # 模型不可用 / 调用失败：回退到 None（由调用方走官方判定），不误判成不符合
+    assert xp2.evaluate_rule_for_condition(sources, "complete", rule, snap, None, TODAY) is None
+
+
+def test_condition_rule_exclusions_and_modes():
+    parsed = xp.condition_rules({"enabled": True, "version": 1, "policies": [], "conditions": _cond_rule()})["cond_tmall"]
+    # 放宽模式只接受明确允许的相近业务，不默认放宽
+    assert parsed["related_concepts"] == ["京东"]
+    assert parsed["exclusions"] == ["客服"]
+    # 脏数据（没有维度）整条忽略
+    assert xp.condition_rules({"enabled": True, "conditions": {"bad": {"enabled": True, "dimensions": []}}}) == {}
+    assert xp.condition_rules({"enabled": True, "conditions": {"off": {"enabled": False, "dimensions": [{"name": "x", "concepts": ["a"]}]}}}) == {}
+
+
+# ---------- 条件级高级认定规则（按 condition_id 绑定，不影响岗位级标准） ----------
+
+def _cond_rule():
+    return {
+        "cond_tmall": {
+            "enabled": True, "mode": "standard", "description": "负责天猫店铺运营",
+            "dimensions": [{"name": "平台", "requirement": "required", "concepts": ["天猫"], "aliases": ["天猫店铺"]}],
+            "excluded_keywords": ["客服"], "adjacent_keywords": ["京东"], "version": 1,
+        }
+    }
+
+
+def test_condition_rules_parse_and_require_condition_id():
+    snap = {"enabled": True, "version": 3, "policies": [], "conditions": _cond_rule()}
+    from boss_agent.task_schema import Criterion
+    rule = Criterion("experience_months:天猫运营", "gte", 24, "天猫运营经验2年", condition_id="cond_tmall")
+    parsed = xp.condition_rules(snap)
+    assert list(parsed) == ["cond_tmall"]
+    assert parsed["cond_tmall"]["strictness"] == "standard"
+    assert parsed["cond_tmall"]["dimensions"][0]["concepts"] == ["天猫"]
+    # 不匹配 condition_id 的规则不会生效
+    other = Criterion("experience_months:天猫运营", "gte", 24, "天猫运营经验2年", condition_id="cond_other")
+    assert xp.evaluate_rule_for_condition({"ocr_text": TEXT}, "complete", other, snap, None, TODAY) is None
+
+
+def test_condition_rule_uses_model_and_keeps_fallback(monkeypatch):
+    snap = {"enabled": True, "version": 3, "policies": [], "conditions": _cond_rule()}
+    from boss_agent import experience_policy as xp2
+    from boss_agent.task_schema import Criterion
+    rule = Criterion("experience_months:天猫运营", "gte", 24, "天猫运营经验2年", condition_id="cond_tmall")
+    text = "工作经历\n天猫运营 某电商 2022.03-2024.06\n负责天猫店铺日常运营"
+    sources = {"ocr": text}
+    fake = lambda model, version, prompt, data: [{
+        "id": 0, "decision": "MATCH", "semantic_relation": "EXACT", "matched_dimensions": ["平台"],
+        "missing_dimensions": [], "reason": "平台为天猫", "business": "电商", "platform": "天猫",
+        "duties": "运营", "participation": "主导", "confidence": 0.9, "duration_scope": "FULL",
+        "quotes": ["负责天猫店铺日常运营"], "partial": ""}]
+    fake.cache_info = lambda: type("I", (), {"hits": 0})()
+    monkeypatch.setattr(xp2, "cached", fake)
+    finding = xp2.evaluate_rule_for_condition(sources, "complete", rule, snap, "fake-model", TODAY)
+    assert finding is not None and finding.status == "PASS"
+    assert finding.duration["months"] > 0
+    # 模型不可用 / 调用失败：回退到 None（由调用方走官方判定），不误判成不符合
+    assert xp2.evaluate_rule_for_condition(sources, "complete", rule, snap, None, TODAY) is None
+
+
+def test_condition_rule_exclusions_and_modes():
+    parsed = xp.condition_rules({"enabled": True, "version": 1, "policies": [], "conditions": _cond_rule()})["cond_tmall"]
+    # 放宽模式只接受明确允许的相近业务，不默认放宽
+    assert parsed["related_concepts"] == ["京东"]
+    assert parsed["exclusions"] == ["客服"]
+    # 脏数据（没有维度）整条忽略
+    assert xp.condition_rules({"enabled": True, "conditions": {"bad": {"enabled": True, "dimensions": []}}}) == {}
+    assert xp.condition_rules({"enabled": True, "conditions": {"off": {"enabled": False, "dimensions": [{"name": "x", "concepts": ["a"]}]}}}) == {}

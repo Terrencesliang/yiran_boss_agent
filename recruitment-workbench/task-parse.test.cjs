@@ -6,16 +6,17 @@ const path = require("node:path");
 
 test("task parsing debounces, waits for IME, and ignores an older response", async () => {
   const handlers = {};
-  const result = {innerHTML: ""};
+  const result = {innerHTML: "", querySelector: () => null};
   const requests = [];
   const timers = new Map();
   let nextTimer = 0;
   const context = vm.createContext({
     crypto: {randomUUID: () => "00000000-0000-0000-0000-000000000001"},
     document: {
-      querySelector: selector => selector === "#plan-result" ? result : {
-        addEventListener: (event, handler) => { handlers[selector + event] = handler; },
-      },
+      querySelectorAll: () => [],
+      querySelector: selector => selector === "#plan-result" ? result : ["#content","#close-detail"].includes(selector) ? {
+        addEventListener: (event, handler) => { (handlers[selector + event] ||= []).push(handler); },
+      } : null,
       addEventListener() {},
     },
     window: {addEventListener() {}},
@@ -31,8 +32,11 @@ test("task parsing debounces, waits for IME, and ignores an older response", asy
     },
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "condition-rule.js"), "utf8"), context);
   const emit = (event, id, value, isComposing = false) =>
-    handlers["#content" + event]({target: {id, value}, isComposing});
+    handlers["#content" + event].forEach(handler => handler({target: {
+      id, value, hasAttribute: () => false, closest: () => null, dataset: {}, matches: () => false
+    }, isComposing}));
   const fire = () => {
     assert.equal(timers.size, 1);
     const [id, timer] = timers.entries().next().value;
@@ -72,8 +76,7 @@ test("task parsing debounces, waits for IME, and ignores an older response", asy
     };
     updatePlanResult();
   `, context);
-  assert.match(result.innerHTML, /data-confirm-plan/);
-  assert.doesNotMatch(result.innerHTML, /data-run-plan/);
+  assert.match(result.innerHTML, /data-run-plan[^>]*>确认并开始筛选/);
   vm.runInContext('state.plan.snapshot.status="confirmed"; updatePlanResult()', context);
   assert.match(result.innerHTML, /data-run-plan/);
   vm.runInContext('state.editPlan=true; updatePlanResult()', context);

@@ -303,7 +303,8 @@ class Workbench:
         deleted = delete_brand_entry(brand, cache_path=self.brand_cache_path)
         return {"deleted": deleted, "brands": self.list_brand_categories()["brands"]}
 
-    def save_job_policy(self, payload):
+    @staticmethod
+    def validated_job_policy(payload):
         job_id = str(payload.get("job_id") or "").strip()
         if not job_id:
             raise ValueError("请选择岗位后再设置判定规则")
@@ -319,19 +320,226 @@ class Workbench:
             raise ValueError("加分项最低数量需在 0–20 之间")
         if type(min_bonus_percent) is not int or not 0 <= min_bonus_percent <= 100:
             raise ValueError("加分补足达标率需在 0–100 之间")
+        return job_id, dict(decision_mode=mode, min_core_percent=min_core, min_bonus_count=min_bonus,
+                            min_bonus_percent=min_bonus_percent)
+
+    def save_job_policy(self, payload):
+        job_id, policy = self.validated_job_policy(payload)
         with self.lock:
-            self.state["job_policies"][job_id] = {
-                "decision_mode": mode,
-                "min_core_percent": min_core,
-                "min_bonus_count": min_bonus,
-                "min_bonus_percent": min_bonus_percent,
-            }
+            self.state["job_policies"][job_id] = policy
             self.persist()
             return {"job_id": job_id, "policy": dict(self.state["job_policies"][job_id])}
 
     def job_policy(self, job_id):
         with self.lock:
             return dict(self.state["job_policies"].get(str(job_id or ""), {}))
+
+    @staticmethod
+    def experience_condition(text):
+        from boss_agent.task_parser import parse_recruitment_task
+        from boss_agent.experience_policy import target
+        text = re.sub(r"\s+", "", text).replace("≥", "至少").replace(">=", "至少").replace("≤", "不超过").replace("<=", "不超过")
+        text = re.sub(r"经验(\d+(?:年|个?月))(?:及?以上)?$", r"经验至少\1", text)
+        items = parse_recruitment_task(text).hard_filters
+        if len(items) == 1 and target(getattr(items[0], "field", "")):
+            return items[0]
+
+    @staticmethod
+    def preview_condition(payload):
+        from datetime import date
+        from boss_agent import experience_policy as xp
+        from boss_agent import condition_policy
+        draft = Workbench.condition_rules({"draft": payload.get("draft")}).get("draft")
+        if draft and draft.get("kind"):
+            return condition_policy.evaluate({"resume": str(payload.get("resume", ""))[:12000]},
+                                             draft, draft["kind"], payload.get("text")).to_dict()
+        item = Workbench.experience_condition(str(payload.get("text", "")))
+        policies = xp.condition_rules({"conditions": Workbench.condition_rules({"draft": payload.get("draft")})})
+        if not item or not policies:
+            raise ValueError("请填写可解析的经验年限及维度关键词")
+        policy = dict(policies["draft"], target_experience=xp.target(item.field), hard_requirement=item.source)
+        records = xp.jobs({"resume": str(payload.get("resume", ""))[:12000]})
+        today = date.today()
+        rule = dict(field=item.field, operator=item.operator, value=item.value)
+        rows, _ = xp.recognize(records, policy, 0, None)
+        result = xp.total(rows, rule, today, not records)
+        for row in result["segments"]:
+            bounds = xp.interval(row["date"], today)
+            row["months"] = bounds[3]-bounds[0]+1 if bounds else None
+            row["literal_hits"] = [d["name"] for d in policy["dimensions"] if d["requirement"] != "off"
+                                   and any(xp.norm(w) in xp.norm(row["text"]) for w in d["concepts"])]
+            row["hits"] = [d["name"] for d in policy["dimensions"] if d["requirement"] != "off"
+                           and any(xp.norm(w) in xp.norm(row["text"]) for w in d["concepts"]+d["aliases"])]
+            row["missing"] = [d["name"] for d in policy["dimensions"]
+                              if d["requirement"] == "required" and d["name"] not in row["hits"]]
+        return result
+
+    @staticmethod
+    def bind_condition_ids(task, condition_map, condition_rules):
+        from dataclasses import replace
+        remaining = set(condition_rules)
+        seen = set()
+
+        def key(text):
+            return re.sub(r"\s+", "", text).replace("：", ":").removeprefix("优先考虑:").strip("，。；;")
+
+        def bind(items, entries):
+            by_source = {}
+            for entry in entries or []:
+                cid = entry.get("id")
+                if not cid or cid in seen:
+                    raise ValueError("条件 ID 缺失或重复，请重新确认")
+                seen.add(cid)
+                by_source.setdefault(key(entry["text"]), []).append(entry)
+            updated = []
+            for item in items:
+                matches = by_source.get(key(getattr(item, "source", "")), [])
+                if len(matches) == 1 and hasattr(item, "condition_id"):
+                    entry = matches[0]
+                    cid = entry["id"]
+                    if cid in remaining and not condition_rules[cid].get("kind"):
+                        criterion = Workbench.experience_condition(entry["text"])
+                        if not criterion:
+                            raise ValueError("请确认经验目标与年限")
+                        item = replace(item, field=criterion.field, operator=criterion.operator, value=criterion.value)
+                    remaining.discard(cid)
+                    item = replace(item, condition_id=cid)
+                updated.append(item)
+            return updated
+
+        result = replace(task, hard_filters=bind(task.hard_filters, condition_map.get("core")),
+                         soft_preferences=bind(task.soft_preferences, condition_map.get("bonus")))
+        if remaining:
+            raise ValueError("自定义规则无法唯一关联，请拆分复合条件或区分重复条件后重新确认")
+        return result
+
+    @staticmethod
+    def _sanitize_condition_rules(payload):
+        """清洗岗位级条件规则（与 /api/plan 同结构，保留启用状态）。"""
+        result = {}
+        if not isinstance(payload, dict):
+            return result
+        for key, value in payload.items():
+            if not isinstance(key, str) or not key.strip() or not isinstance(value, dict):
+                continue
+            if not value.get("en"):
+                continue
+            dims = []
+            raw = value.get("dims") or []
+            if not isinstance(raw, list) or not raw or len(raw) > 16:
+                continue
+            ok = True
+            for d in raw:
+                if not isinstance(d, dict) or not str(d.get("name") or "").strip():
+                    ok = False
+                    break
+                dims.append({
+                    "name": str(d["name"]).strip()[:60],
+                    "req": d.get("req") if d.get("req") in ("required", "supporting", "off") else "supporting",
+                    "concepts": [str(x).strip() for x in (d.get("concepts") or []) if str(x).strip()][:32],
+                    "aliases": [str(x).strip() for x in (d.get("aliases") or []) if str(x).strip()][:32],
+                })
+            if not ok:
+                continue
+            from boss_agent.condition_policy import settings
+            result[key.strip()] = {
+                **settings(value),
+                "en": True,
+                "mode": value.get("mode") if value.get("mode") in ("strict", "standard", "loose") else "standard",
+                "desc": str(value.get("desc") or "")[:2000],
+                "dims": dims,
+                "ex": [str(x).strip() for x in (value.get("ex") or []) if str(x).strip()][:32],
+                "adj": [str(x).strip() for x in (value.get("adj") or []) if str(x).strip()][:32],
+                "ver": int(value.get("ver") or 1) or 1,
+            }
+        return result
+
+    @staticmethod
+    def _expand_condition_rule(value):
+        """把前端紧凑规则（en/desc/dims/ex/adj）统一成引擎格式（enabled/description/dimensions/…）。"""
+        if not isinstance(value, dict):
+            return None
+        if "enabled" in value or "dimensions" in value:
+            out = dict(value)
+        else:
+            out = {
+                "kind": value.get("kind", "experience"),
+                "options": value.get("options", {}),
+                "enabled": bool(value.get("en") or value.get("enabled")),
+                "mode": value.get("mode") or value.get("strictness") or "standard",
+                "description": value.get("desc") or value.get("description") or "",
+                "dimensions": [],
+            }
+            for d in (value.get("dims") or value.get("dimensions") or []):
+                if not isinstance(d, dict):
+                    continue
+                out["dimensions"].append({
+                    "name": d.get("name"),
+                    "requirement": d.get("req") if d.get("req") in ("required", "supporting", "off") else d.get("requirement", "supporting"),
+                    "concepts": d.get("concepts") or d.get("keywords") or [],
+                    "aliases": d.get("aliases") or [],
+                })
+            out["excluded_keywords"] = value.get("ex") or value.get("excluded_keywords") or []
+            out["adjacent_keywords"] = value.get("adj") or value.get("adjacent_keywords") or []
+            if value.get("ver"):
+                out["version"] = value["ver"]
+        return out
+
+    @staticmethod
+    def condition_rules(payload):
+        """校验并整理条件级自定义认定规则。只保留结构完整的条目，其余忽略（回退默认认定）。
+
+        入参形态：{"cond_xxx": {enabled, mode, description, dimensions:[{name,requirement,concepts|keywords,aliases}],
+        excluded_keywords:[], adjacent_keywords:[]}}；也接受前端紧凑形态（en/desc/dims/ex/adj）。
+        """
+        if not isinstance(payload, dict):
+            return {}
+        result = {}
+        for key, value in payload.items():
+            if not isinstance(key, str) or not key.strip() or not isinstance(value, dict):
+                continue
+            value = Workbench._expand_condition_rule(value) or value
+            if not value.get("enabled"):
+                continue
+            dims = []
+            raw = value.get("dimensions") or []
+            if not isinstance(raw, list) or not raw or len(raw) > 16:
+                continue
+            ok = True
+            for d in raw:
+                if not isinstance(d, dict) or not str(d.get("name") or "").strip():
+                    ok = False
+                    break
+                concepts = [str(x).strip() for x in (d.get("concepts") or d.get("keywords") or []) if str(x).strip()]
+                aliases = [str(x).strip() for x in (d.get("aliases") or []) if str(x).strip()]
+                if not concepts and not aliases:
+                    ok = False
+                    break
+                dims.append({
+                    "name": str(d["name"]).strip()[:60],
+                    "requirement": d.get("requirement") if d.get("requirement") in ("required", "supporting", "off") else "supporting",
+                    "concepts": concepts[:32],
+                    "aliases": aliases[:32],
+                })
+            if not ok:
+                continue
+            excluded = [str(x).strip() for x in (value.get("excluded_keywords") or []) if str(x).strip()][:32]
+            adjacent = [str(x).strip() for x in (value.get("adjacent_keywords") or []) if str(x).strip()][:32]
+            mode = value.get("mode") or value.get("strictness") or "standard"
+            if mode not in ("strict", "standard", "loose"):
+                mode = "standard"
+            from boss_agent.condition_policy import settings
+            result[key.strip()] = {
+                **settings(value),
+                "enabled": True,
+                "mode": mode,
+                "description": str(value.get("description") or "").strip()[:2000],
+                "dimensions": dims,
+                "excluded_keywords": excluded,
+                "adjacent_keywords": adjacent,
+                "version": int(value.get("version") or 0) or 1,
+            }
+        return result
 
     def resolve_job_name(self, payload):
         """从入参的 job_id 或 job 字段解析统一的 BOSS 岗位展示名。"""
@@ -370,6 +578,9 @@ class Workbench:
                 row = {"text": text, "weight": weight}
                 if include_must_pass:
                     row["must_pass"] = entry.get("must_pass") is True
+                # 条件级认定规则按稳定 condition_id 关联，保存时保留
+                if isinstance(entry.get("condition_id"), str) and entry["condition_id"].strip():
+                    row["condition_id"] = entry["condition_id"].strip()
                 rows.append(row)
         # 未提供结构化条目时按纯文本逐行拆分为默认权重条目
         elif isinstance(fallback_text, str):
@@ -383,10 +594,22 @@ class Workbench:
                 rows.append(row)
         return rows
 
+    def requirements_key(self, payload, name):
+        job_id = payload.get("job_id")
+        matches = [r for r in self.snapshots.jobs() if r["job_name"] == name]
+        if len(matches) > 1:
+            if not job_id:
+                raise ValueError("存在同名岗位，请按岗位 ID 确认")
+            return "job:" + job_id
+        if job_id and "job:" + job_id in self.state["job_requirements"]:
+            return "job:" + job_id
+        return name
+
     def save_job_requirements(self, payload):
         """按岗位持久化核心要求与加分项，支持招聘任务页与新招呼页双向同步。"""
         # 解析统一岗位名称作为缓存键
         job_name = self.resolve_job_name(payload)
+        storage_key = self.requirements_key(payload, job_name)
         # 规整核心要求与加分项列表
         core_rows = self._normalize_requirement_rows(
             payload.get("core_requirements"),
@@ -402,8 +625,16 @@ class Workbench:
         source = str(payload.get("source") or "manual").strip() or "manual"
         with self.lock:
             # 若已有历史记录则保留其最近一次同步的 BOSS 原文 JD
-            previous = self.state["job_requirements"].get(job_name, {})
+            previous = self.state["job_requirements"].get(storage_key, {})
+            if payload.get("expected_version", previous.get("version", 0)) != previous.get("version", 0):
+                raise ValueError("筛选设置已在其他页面更新，请重新载入岗位再编辑")
             raw_jd = str(payload.get("raw_jd") if "raw_jd" in payload else previous.get("raw_jd", ""))
+            # 条件级自定义认定规则随岗位要求一起持久化（按 condition_id 关联）
+            rules = payload.get("condition_rules")
+            if isinstance(rules, dict):
+                rules = self._sanitize_condition_rules(rules)
+            else:
+                rules = previous.get("condition_rules") if isinstance(previous.get("condition_rules"), dict) else {}
             # 组装按岗位持久化的核心要求与加分项记录
             entry = {
                 "core_requirements": core_rows,
@@ -414,8 +645,29 @@ class Workbench:
                 "source": source,
                 "updated_at": stamp(),
             }
+            if "condition_rules" in payload:
+                ids = [row.get("condition_id") for row in core_rows + bonus_rows]
+                if not all(ids) or len(ids) != len(set(ids)):
+                    raise ValueError("条件 ID 重复或缺失，请重新确认")
+                linked = [r for r in core_rows + bonus_rows if r.get("condition_id") in rules]
+                if len(linked) != len(rules) or len(rules) != len(payload["condition_rules"]):
+                    raise ValueError("请重新确认未关联的认定规则")
+                if set(self.condition_rules(rules)) != set(rules):
+                    raise ValueError("认定规则不完整，请核对关键词")
+                for row in linked:
+                    if not rules[row["condition_id"]].get("kind") and not self.experience_condition(row["text"]):
+                        raise ValueError("该条件尚不支持自定义认定，请填写明确的经验目标与年限")
+                    if sum(re.sub(r"\s+", "", r["text"]) == re.sub(r"\s+", "", row["text"])
+                           for r in (core_rows if row in core_rows else bonus_rows)) > 1:
+                        raise ValueError("请区分重复的经验条件再保存")
+            if "policy" in payload:
+                job_id, policy = self.validated_job_policy({**payload["policy"], "job_id": payload["job_id"]})
+                self.state["job_policies"][job_id] = policy
+            entry["version"] = previous.get("version", 0) + 1
+            if rules:
+                entry["condition_rules"] = rules
             # 写入状态并原子持久化到 state.json
-            self.state["job_requirements"][job_name] = entry
+            self.state["job_requirements"][storage_key] = entry
             self.persist()
             return {"job": job_name, **dict(entry)}
 
@@ -423,20 +675,23 @@ class Workbench:
         """按岗位同步核心要求与加分项：优先命中缓存，缺失或强制刷新时抓取 BOSS JD 并 AI 拆解。"""
         # 解析目标岗位展示名与强制刷新标记
         job_name = self.resolve_job_name(payload)
+        storage_key = self.requirements_key(payload, job_name)
         force = payload.get("force") is True
         # 非强制刷新时优先命中本地已持久化的岗位要求缓存
         if not force:
             with self.lock:
-                cached = self.state["job_requirements"].get(job_name)
+                cached = self.state["job_requirements"].get(storage_key)
                 if cached and (cached.get("core_requirements") or cached.get("bonus_items")):
                     return {"job": job_name, "cached": True, **dict(cached)}
 
+        if storage_key != job_name:
+            raise ValueError("同名岗位无法按名称安全抓取 JD，请手工填写或导入该岗位 JD")
         # 串行化 BOSS 职位管理页抓取，避免并发切岗互相干扰临时标签页
         with self.job_sync_lock:
             # 进入串行区后再次检查缓存，直接复用并发刚完成的拆解结果
             if not force:
                 with self.lock:
-                    cached = self.state["job_requirements"].get(job_name)
+                    cached = self.state["job_requirements"].get(storage_key)
                     if cached and (cached.get("core_requirements") or cached.get("bonus_items")):
                         return {"job": job_name, "cached": True, **dict(cached)}
 
@@ -481,7 +736,12 @@ class Workbench:
                     "source": "boss_job_management",
                     "updated_at": stamp(),
                 }
-                self.state["job_requirements"][job_name] = entry
+                previous = self.state["job_requirements"].get(storage_key, {})
+                if previous.get("condition_rules") or payload.get("draft_only"):
+                    # 从任务页强制同步时保留旧配置，主表单保存后再提交。
+                    return {"job": job_name, "draft": True, **entry}
+                entry["version"] = previous.get("version", 0) + 1
+                self.state["job_requirements"][storage_key] = entry
                 self.persist()
                 return {"job": job_name, "cached": False, **dict(entry)}
 
@@ -759,8 +1019,10 @@ class Workbench:
                 if payload.get("job") not in self.state["published_jobs"]:
                     raise ValueError("请选择已同步的 BOSS 岗位")
                 count = payload.get("count")
+                # 新招呼「一键全部回复」传 0 表示不限人数；知识库回复仍限制 10 条
                 limit = 15 if action in NEW_GREETING_ACTIONS else 10
-                if type(count) is not int or not 1 <= count <= limit:
+                unlimited = action in NEW_GREETING_ACTIONS and count == 0
+                if type(count) is not int or (not unlimited and not 1 <= count <= limit):
                     raise ValueError(f"每批处理 1 至 {limit} 条未读会话")
             if action in NEW_GREETING_ACTIONS:
                 preferences = payload.get("preferences", "")
@@ -1421,6 +1683,28 @@ class Workbench:
             raise ValueError("筛选要求还不能执行，请在招聘任务中检查并明确核心要求")
         return task
 
+    def _task_condition_policy(self, task):
+        """取当前岗位/条件级自定义规则快照（没有规则返回 None，保持原判定）」。"""
+        try:
+            conditions = {}
+            rules = {}
+            if isinstance(task, object):
+                for rule in (getattr(task, "hard_filters", []) or []) + (getattr(task, "soft_preferences", []) or []):
+                    for leaf in iter_criteria(rule):
+                        cid = getattr(leaf, "condition_id", "")
+                        if cid:
+                            conditions[cid] = True
+            if not conditions:
+                return None
+            job = getattr(task, "job", "") or ""
+            entry = self.state.get("job_requirements", {}).get(job) or {}
+            rules = entry.get("condition_rules") if isinstance(entry.get("condition_rules"), dict) else {}
+            if not rules:
+                return None
+            return {"version": entry.get("version", 0), "enabled": True, "policies": [], "conditions": self.condition_rules(rules)}
+        except Exception:
+            return None
+
     def evaluate_new_greeting(self, task, candidate_id, text):
         sources = {"ocr_text": text}
         resume = extract_resume_evidence(sources, candidate_id=candidate_id, capture_status="complete")
@@ -1428,8 +1712,12 @@ class Workbench:
         resume, findings, status = with_recognized_resume_for_task(resume, candidate_id, self.recognize_resume, task)
         if status != "completed":
             return {"agent": "model_unavailable", "meetsCriteria": False}
+        # 条件级高级认定规则：与招聘任务页同一份 experience_policy.conditions（按 condition_id 绑定），
+        # 没有自定义规则的条件保持原有判定，不改变全局评分/权重
         ranked = rank_recruitment_preview(task, [{"candidate_id": candidate_id, "sources": sources,
-                    "capture_status": "complete", "structured_evidence": resume, "model_findings": findings}])
+                    "capture_status": "complete", "structured_evidence": resume, "model_findings": findings}],
+                    experience_policy=self._task_condition_policy(task),
+                    experience_model=(os.getenv("BOSS_AGENT_LLM_MODEL") if not self.mock_dir else None))
         rows = ranked["ranked_candidates"] or ranked["rejected_candidates"] or ranked["review_candidates"]
         row = rows[0]
         decision = {key: row[key] for key in ("eligibility_status", "match_percent", "core_pass", "core_total",
@@ -1662,12 +1950,24 @@ class Workbench:
             self.prepare_chat_page(client)
             if progress:
                 progress(phase="loading_new_greetings")
-            result = _request_resume_new_greetings(
-                client, CHAT, payload["job"], payload["message"].strip(), payload["count"],
-                3, 1.0, 0.8, send, payload["criteria"].strip(), use_custom_reply=True, progress=progress,
-                evaluate_reply=partial(self.evaluate_new_greeting, task) if task else None,
-                mismatch_message=payload.get("mismatch_message", "").strip(),
-            )
+            # 一键全部回复（count=0）时把抓取上限放开，避免在 15 条处被截断
+            unlimited = payload.get("count") == 0
+            if unlimited:
+                result = _request_resume_new_greetings(
+                    client, CHAT, payload["job"], payload["message"].strip(), 9999,
+                    60, 1.0, 0.8, send, payload["criteria"].strip(), use_custom_reply=True, progress=progress,
+                    evaluate_reply=partial(self.evaluate_new_greeting, task) if task else None,
+                    mismatch_message=payload.get("mismatch_message", "").strip(),
+                )
+            else:
+                result = _request_resume_new_greetings(
+                    client, CHAT, payload["job"], payload["message"].strip(), payload["count"],
+                    3, 1.0, 0.8, send, payload["criteria"].strip(), use_custom_reply=True, progress=progress,
+                    evaluate_reply=partial(self.evaluate_new_greeting, task) if task else None,
+                    mismatch_message=payload.get("mismatch_message", "").strip(),
+                )
+            if unlimited:
+                result["unlimited"] = True
             if result["reason"]:
                 raise ChatFilterError(result)
             # 提取精简简历抓取诊断字段，便于在高级运行详情与 state.json 中回溯未读到简历原因

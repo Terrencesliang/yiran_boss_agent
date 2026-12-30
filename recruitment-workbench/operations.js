@@ -66,6 +66,10 @@ function setJobReqSaveState(target, status) {
   el.textContent=jobReqSaveLabels[next] || "";
 }
 // 根据招聘任务页的 job_id 反查统一 BOSS 岗位展示名
+function requirementsKey(jobId){
+  const name=resolveTaskJobName(jobId);
+  return (workspace.job_records||[]).filter(r=>r.job_name===name).length>1 || workspace.job_requirements?.["job:"+jobId] ? "job:"+jobId : name;
+}
 function resolveTaskJobName(jobId) {
   if(!jobId)return "";
   const record=(workspace.job_records||[]).find(item=>item.job_id===jobId);
@@ -81,6 +85,8 @@ function normalizeRequirementRows(list, fallbackText, includeMustPass) {
         if(!text)return null;
         const row={text,weight:clampWeight(item?.weight)};
         if(includeMustPass)row.must_pass=item?.must_pass===true;
+        // 条件级认定规则按稳定 condition_id 关联，保存时随条目一起写入
+        if(typeof item?.condition_id==="string" && item.condition_id)row.condition_id=item.condition_id;
         return row;
       })
       .filter(Boolean);
@@ -136,6 +142,14 @@ function applyJobRequirementsToTasks(jobId, entry, note, isError=false) {
   state.bonusLines=bonus.map(row=>row.text).join("\n");
   state.matrixCore=core.length?core.map(row=>({...row})):[{text:"",must_pass:false,weight:5}];
   state.matrixBonus=bonus.length?bonus.map(row=>({...row})):[{text:"",weight:5}];
+  state.conditionRules=structuredClone(entry?.condition_rules || {});
+  state.pendingJd=entry?.draft?entry.raw_jd:null;
+  state.requirementVersion=entry?.draft?(crEntries().version||0):(entry?.version||0);
+  for(const row of [...state.matrixCore,...state.matrixBonus]){
+    row.condition_id ||= crNewId();
+    if(state.conditionRules[row.condition_id])row.recognizedText=row.text;
+  }
+  state.condNote=Object.keys(state.conditionRules).some(id=>![...core,...bonus].some(r=>r.condition_id===id))?"旧认定规则无法可靠关联，请逐条确认":"";
   state.jdImportNote=note || "";
   state.jdImportError=Boolean(isError);
   if(typeof persistTask==="function")persistTask();
@@ -167,9 +181,12 @@ async function syncJobRequirements({target, jobId="", jobName="", force=false}) 
   if(!name)return;
   const retryKey=JSON.stringify([target,jobId || name]);
   if(!force && jobReqSyncing[target]===name)return;
+  const key=jobId?requirementsKey(jobId):name;
+  if(force && (Object.keys(workspace.job_requirements?.[key]?.condition_rules||{}).length || Object.keys(state.conditionRules||{}).length)
+      && !confirm("同步会替换当前草稿，原有认定规则需逐条重新确认。继续吗？"))return;
   const seq=++jobReqSyncSeq[target];
   jobReqSyncing[target]="";
-  const cached=!force && workspace.job_requirements?.[name];
+  const cached=!force && workspace.job_requirements?.[key];
   const hasCached=Boolean(cached && (
     String(cached.criteria||"").trim() ||
     String(cached.preferences||"").trim() ||
@@ -182,7 +199,7 @@ async function syncJobRequirements({target, jobId="", jobName="", force=false}) 
     const note="已同步该岗位要求："+coreCount+" 条核心要求、"+bonusCount+" 条加分项";
     if(target==="tasks")applyJobRequirementsToTasks(jobId,cached,note,false);
     else applyJobRequirementsToGreeting(name,cached,note,false);
-    mirrorJobRequirementsToOtherPage(target,name,cached);
+    if(key===name)mirrorJobRequirementsToOtherPage(target,name,cached);
     return;
   }
   if(workspace.demo===true)return;
@@ -205,19 +222,19 @@ async function syncJobRequirements({target, jobId="", jobName="", force=false}) 
     if(state.page==="chat")render();
   }
   try{
-    const reqBody=jobId?{job_id:jobId,force}:{job:name,force};
+    const reqBody=jobId?{job_id:jobId,force,draft_only:target==="tasks"&&force}:{job:name,force};
     const data=await post("/api/job-requirements/sync",reqBody);
     if(seq!==jobReqSyncSeq[target])return;
     failedJdSync.delete(retryKey);
     const resolvedName=data.job || name;
-    workspace.job_requirements={...(workspace.job_requirements||{}),[resolvedName]:data};
+    if(!data.draft)workspace.job_requirements={...(workspace.job_requirements||{}),[key]:data};
     const coreCount=(data.core_requirements||[]).length;
     const bonusCount=(data.bonus_items||[]).length;
     const note=(data.cached?"已同步该岗位要求：":"已从 BOSS 职位管理同步「"+resolvedName+"」JD：")+
       coreCount+" 条核心要求、"+bonusCount+" 条加分项";
-    if(target==="tasks")applyJobRequirementsToTasks(jobId,data,note,false);
+    if(target==="tasks")applyJobRequirementsToTasks(jobId,data,data.draft?"JD 已更新为草稿，请重新确认认定规则后保存":note,false);
     else applyJobRequirementsToGreeting(resolvedName,data,note,false);
-    mirrorJobRequirementsToOtherPage(target,resolvedName,data);
+    if(!data.draft)mirrorJobRequirementsToOtherPage(target,resolvedName,data);
   }catch(error){
     if(seq!==jobReqSyncSeq[target])return;
     const errNote="同步岗位 JD 失败："+(error.message || "请重试");
@@ -239,14 +256,20 @@ async function syncJobRequirements({target, jobId="", jobName="", force=false}) 
   }
 }
 // 将任一页面的核心要求/加分项改动即时同步到本地缓存并防抖落盘到后端
-function scheduleSaveJobRequirements({originTarget, jobId="", jobName="", criteria="", preferences="", coreRows=null, bonusRows=null, source="manual", immediate=false}) {
+function scheduleSaveJobRequirements({originTarget, jobId="", jobName="", criteria="", preferences="", coreRows=null, bonusRows=null, source="manual", immediate=false, conditionRules=null}) {
   const name=jobName || resolveTaskJobName(jobId);
-  if(!name || workspace.demo===true){
-    setJobReqSaveState(originTarget,"");
+  if(!name){ setJobReqSaveState(originTarget,""); return; }
+  // demo（离线演示）不写后端，但内存缓存照常更新，保证条件规则在演示/刷新间能回显
+  if(workspace.demo===true){
+    const snap=buildRequirementSnapshot({coreRows,bonusRows,criteria,preferences,source});
+    if(conditionRules && typeof conditionRules==="object")snap.condition_rules=conditionRules;
+    workspace.job_requirements={...(workspace.job_requirements||{}),[name]:{...(workspace.job_requirements?.[name]||{}),...snap}};
+    setJobReqSaveState(originTarget,"saved");
     return;
   }
   setJobReqSaveState(originTarget,"editing");
   const snapshot=buildRequirementSnapshot({coreRows,bonusRows,criteria,preferences,source});
+  if(conditionRules && typeof conditionRules==="object")snapshot.condition_rules=conditionRules;
   workspace.job_requirements={...(workspace.job_requirements||{}),[name]:{...(workspace.job_requirements?.[name]||{}),...snapshot}};
   mirrorJobRequirementsToOtherPage(originTarget,name,snapshot);
   const existing=pendingJobReqSaves.get(name);
@@ -528,7 +551,9 @@ operationPages.jobs=()=>{
     '</textarea></label><label>预览间隔（分钟，0 为手动）<input name="interval" type="number" min="0" max="1440" value="'+escape(job.interval)+
     '"></label><label class="check"><input name="enabled" type="checkbox" '+(job.enabled?"checked":"")+
     '>允许按计划生成预览</label>'+
-    '<div id="xp-manage-slot" data-xp-job="'+escape((()=>{const m=(workspace.job_records||[]).filter(r=>r.job_name===job.name);return m.length===1?m[0].job_id:""})())+'" data-xp-jobname="'+escape(job.name||"")+'"></div>'+
+    // 独立「相关经验认定标准」大面板已迁到每条条件的高级编辑弹窗；此处保留折叠入口兼容旧配置与岗位级标准
+    '<details class="legacy-xp"><summary>岗位级经验认定标准 <span class="legacy-xp-hint">（旧配置，已迁到每条条件的「高级编辑」）</span></summary>'+
+    '<div id="xp-manage-slot" data-xp-job="'+escape((()=>{const m=(workspace.job_records||[]).filter(r=>r.job_name===job.name);return m.length===1?m[0].job_id:""})())+'" data-xp-jobname="'+escape(job.name||"")+'"></div></details>'+
     '<button class="button is-primary" type="submit">保存岗位</button></form></section>';
 };
 function dispositionControl(id) {
@@ -837,7 +862,7 @@ function newGreetingPanel() {
         '<hr class="task-side-divider">'+
         '<div class="task-side-actions">'+
           '<button type="submit" class="button is-primary task-parse-btn" value="reply"'+(!selectedJob || isBusy?' disabled':'')+'>'+primaryLabel+'</button>'+
-          '<button type="submit" class="button task-reparse-btn" value="reply-all"'+(!selectedJob || isBusy?' disabled':'')+'>一键全部回复新招呼（最多 15 人）</button>'+
+          '<button type="submit" class="button task-reparse-btn" value="reply-all"'+(!selectedJob || isBusy?' disabled':'')+'>一键全部回复新招呼（不限人数）</button>'+
           '<button type="submit" class="button task-reparse-btn" value="preview"'+(!selectedJob || isBusy?' disabled':'')+'>预览未读名单</button>'+
         '</div>'+
       '</div>'+
@@ -1816,7 +1841,8 @@ content.addEventListener("submit",async event=>{
       let criteria=(fields.criteria||"").trim();
       let preferences=(fields.preferences||"").trim();
       const replyAll=event.submitter?.value==="reply-all";
-      const count=Number(replyAll?form.elements.count.max:fields.count);
+      // 一键全部回复：count=0 表示不限人数，后端不再按 15 条截断
+      const count=replyAll?0:Number(fields.count);
       const payload={job:fields.job,decision_mode:mode,message:fields.message,count};
       if(mode==="matrix"){
         const store=greetingMatrixStore();
@@ -1835,8 +1861,8 @@ content.addEventListener("submit",async event=>{
       saveNewGreetingDraft({...fields,criteria,preferences});
       const send=replyAll || event.submitter?.value==="reply";
       const mismatch=(fields.mismatch_message||"").trim();
-      if(send && !await confirmAction("确认筛选「"+fields.job+"」最多 "+count+
-        " 条未读新招呼？"+(mismatch?"符合和明确不符合的候选人将收到各自的回复。":"符合条件的候选人将收到回复。"),
+      if(send && !await confirmAction((replyAll?"确认筛选并回复「"+fields.job+"」当前全部未读新招呼？":"确认筛选「"+fields.job+"」最多 "+count+
+        " 条未读新招呼？")+(mismatch?"符合和明确不符合的候选人将收到各自的回复。":"符合条件的候选人将收到回复。"),
         "确认执行并回复"))return;
       await queue(send?"new-greeting-reply":"new-greeting-preview",{...payload,mismatch_message:mismatch,confirmed:send});
     }

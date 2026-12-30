@@ -345,8 +345,10 @@ def human_condition(condition, depth=0):
         return {"operator": condition["operator"],
                 "conditions": [human_condition(child, depth + 1) for child in condition["conditions"]]}
     keys = set(condition)
-    allowed_keys = {"field", "operator", "value", "source", "weight", "must_pass"}
+    allowed_keys = {"field", "operator", "value", "source", "weight", "must_pass", "condition_id"}
     if not {"field", "operator", "value"} <= keys or not keys <= allowed_keys:
+        raise ValueError("人工条件结构无效")
+    if "condition_id" in condition and type(condition["condition_id"]) is not str:
         raise ValueError("人工条件结构无效")
     # 矩阵模式下允许人工修订单条条件的权重分与一票否决标记，需校验类型与边界
     if "weight" in condition:

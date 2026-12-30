@@ -26,7 +26,7 @@ def exercise(browser, url, desk):
     browser.js("const rec=(workspace.job_records||[]).find(r=>r.job_id===state.job);"
                "workspace.edit={id:'',name:rec?rec.job_name:'',request:'',enabled:false,interval:0};render();")
     browser.until("Boolean(document.querySelector('#xp-manage-slot details'))")
-    browser.click("#xp-manage-slot details > summary")
+    browser.js("document.querySelector('.legacy-xp')?.setAttribute('open','')")
     browser.click('#xp-manage-slot [data-key="enabled"]')
     browser.js("window.prompt=()=>'人力资源'")
     browser.click('#xp-manage-slot [data-xp="add"]')

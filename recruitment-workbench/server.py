@@ -212,6 +212,8 @@ class Handler(BaseHTTPRequestHandler):
                   "/vendor/app.css": ("vendor/app.css", "text/css"),
                   "/vendor/favicon.svg": ("vendor/favicon.svg", "image/svg+xml"),
                   "/experience.js": ("experience.js", "text/javascript"),
+                  "/condition-rule.js": ("condition-rule.js", "text/javascript"),
+                  "/condition-rule.css": ("condition-rule.css", "text/css"),
                   "/experience.css": ("experience.css", "text/css"),
                   "/app.js": ("app.js", "text/javascript"), "/operations.js": ("operations.js", "text/javascript"),
                   "/reviews.js": ("reviews.js", "text/javascript"),
@@ -284,6 +286,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if self.path == "/api/experience":
                     try:
+                        if payload.get("action") == "preview_condition":
+                            self.reply(workspace.preview_condition(payload))
+                            return
                         if workspace.mock_dir and payload.get("action") in ("generate", "suggest"):
                             raise ValueError("离线模式不调用模型，请手动编辑标准")
                         if payload.get("action") in ("correct", "suggest"):
@@ -363,6 +368,8 @@ class Handler(BaseHTTPRequestHandler):
             if task.job and task.job != job:
                 raise ValueError("所选岗位与招聘指令中的岗位不一致。")
             task = replace(task, job=job, boss_page_filters=validate_boss_page_filters(payload.get("boss_page_filters", {})))
+            # 条件级自定义认定规则（按 condition_id 绑定到前端每条条件）：只做结构校验，不改判定逻辑
+            condition_rules = workspace.condition_rules(payload.get("condition_rules"))
             task = workspace.absorb_unresolved(
                 task,
                 payload.get("bonus_lines") or (),
@@ -370,6 +377,8 @@ class Handler(BaseHTTPRequestHandler):
                 metadata=parsed.metadata,
                 raw_text=text,
             )
+            if payload.get("condition_map"):
+                task = workspace.bind_condition_ids(task, payload["condition_map"], condition_rules)
             # 勾选“筛选后自动打招呼”时，按工作台开关补足联系意图与人数上限
             task = workspace.auto_greet_task(task, payload.get("auto_greet") is True)
             # 按岗位配置的判定规则生效；未单独保存过规则时与前端默认保持一致使用 strict_core
@@ -398,9 +407,15 @@ class Handler(BaseHTTPRequestHandler):
             if record:
                 metadata = dict(parsed.metadata)
                 policy = xp.config(workspace.snapshots, record["job_id"], {})
-                if policy["enabled"]:
-                    metadata["experience_policy"] = policy
+                if policy["enabled"] or condition_rules:
+                    # 条件级规则随 metadata 一起进快照，筛选执行时生效；不改变岗位级标准
+                    metadata["experience_policy"] = {**policy, "conditions": condition_rules}
                     result["experience_version"] = policy["version"]
+                    if condition_rules:
+                        result["condition_rules_version"] = xp.VERSION
+                if condition_rules:
+                    metadata["condition_rules"] = condition_rules
+                    result["condition_rules"] = condition_rules
                 draft = workspace.snapshots.draft(owner, tab, generation, record, text, task, metadata)
                 result.update(snapshot=public_snapshot(draft))
                 if not anchors_complete(task, parsed.metadata):
