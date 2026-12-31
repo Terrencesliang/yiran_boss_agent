@@ -3188,6 +3188,22 @@ class ChromeDebugClient:
         # 无法判断页面标签时保守处理：按「有残留」对待，避免用脏筛选跑一批人
         return result.get("active") is not False
 
+    def check_recommend_filters(self, url_contains: str, expected: dict[str, str], *, reset=False) -> dict:
+        """提交清除后重新打开面板，或核对本次已提交的全部选项。"""
+        if self.mock_dir is not None:
+            return {"verified": True}
+        page = self._select_page(self.list_pages(), url_contains=url_contains)
+        state = self._evaluate_json(page["webSocketDebuggerUrl"],
+                                    build_recommend_filter_check_expression(reset), timeout=20)
+        wanted = {}
+        for key, value in expected.items():
+            name = self._normalize_recommend_filter_key(key)
+            values = sorted(value.split(","))
+            if name in wanted and wanted[name] != values:
+                return {"verified": False}
+            wanted[name] = values
+        return {**state, "verified": state.get("closed") is True and state.get("selected") == wanted}
+
     def clear_recommend_major_filter(self, url_contains: str = "/web/chat/recommend") -> dict[str, Any]:
         """清理 BOSS 推荐页残留的「专业」筛选；未声明专业时必须清空，否则页面仍按上次专业过滤。
 
@@ -8485,6 +8501,79 @@ def build_apply_recommend_filters_expression(
 """.strip()
 
 
+def build_recommend_filter_check_expression(reset: bool) -> str:
+    return r"""
+(async () => {
+  const frame = document.querySelector('iframe[src*="/web/frame/recommend"]');
+  const doc = frame ? frame.contentDocument : document;
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const visible = el => el && el.getClientRects().length && doc.defaultView.getComputedStyle(el).visibility !== 'hidden';
+  const one = (root, selector, label) => {
+    const matches = [...root.querySelectorAll(selector)].filter(e => visible(e) && (!label || e.innerText.trim() === label));
+    return matches.length === 1 ? matches[0] : null;
+  };
+  const toggle = () => one(doc, '.recommend-filter .filter-label-wrap');
+  const panel = () => one(doc, '.recommend-filter .filter-panel');
+  const wait = async test => {
+    for (let i=0; i<25; i++) {
+      await sleep(100);
+      if (test()) return true;
+    }
+    return false;
+  };
+  const closed = () => toggle() && !toggle().classList.contains('expand') && !panel();
+  const open = async () => {
+    if (closed()) toggle().click();
+    return wait(() => panel()?.querySelector('.filter-item') && toggle()?.classList.contains('expand'));
+  };
+  const read = () => {
+    const selected = {}, seen = new Set();
+    for (const group of panel().querySelectorAll('.filter-item')) {
+      if (!visible(group)) continue;
+      const lines = group.innerText.split(/\n/).map(s => s.trim()).filter(Boolean);
+      const name = lines[0]?.replace(/\[单选\]$/, '');
+      if (!name || seen.has(name)) return null;
+      seen.add(name);
+      if (name === '年龄') {
+        const age = panel().parentElement.__vue__?.checkedFilters?.age;
+        if (!Array.isArray(age) || age.length !== 2 || !age.every(Number.isFinite)) return null;
+        if (age[0] !== 16 || age[1] !== 61) selected[name] = [age.join('-')];
+        continue;
+      }
+      const active = [...group.querySelectorAll('.active,.selected,[aria-selected=true]')]
+        .filter(e => visible(e) && !e.closest('.first-degree-wrap')).map(e => e.innerText.trim());
+      if (!active.length || active.some(s => !s)) return null;
+      if (active.length !== 1 || active[0] !== '不限') selected[name] = active.sort();
+    }
+    if (!['年龄','专业','院校','学历要求','经验要求','薪资待遇','求职状态'].every(k => seen.has(k))) return null;
+    if (panel().querySelector('.first-degree-wrap .checked,.first-degree-wrap.checked')) selected['只看第一学历'] = ['是'];
+    return selected;
+  };
+  const fail = {closed:false};
+  if (!doc || !toggle() || toggle().querySelector('.filter-label')?.innerText.trim() !== '筛选') return fail;
+  let before;
+  if (RESET) {
+    if (!await open()) return fail;
+    before = read();
+    const clear = one(panel(), '.btns .btn', '清除');
+    if (!clear) return fail;
+    clear.click();
+    if (!await wait(() => panel() && JSON.stringify(read()) === '{}')) return fail;
+    const ok = one(panel(), '.btns .btn', '确定');
+    if (!ok) return fail;
+    ok.click();
+    if (!await wait(closed)) return fail;
+    await sleep(600);
+  }
+  if (!closed() || !await open()) return fail;
+  await sleep(250);
+  const selected = read();
+  toggle().click();
+  return {before, selected, closed:await wait(closed)};
+})()
+""".replace("RESET", json.dumps(reset)).strip()
+
+
 def build_recommend_filter_tags_expression() -> str:
     """识别推荐页上已生效的筛选标签。
 
@@ -9207,6 +9296,18 @@ def build_locate_recommend_candidate_expression(
       prevTop = curTop;
     }}
   }}
+  // 后台标签页或窗口缩放可能中断平滑滚动。仅纠正同一张卡片，不复用滚动前坐标。
+  const needsCenter = r => r.top < 60 || (viewHeight && r.bottom > viewHeight - 4);
+  if (needsCenter(target.getBoundingClientRect()) && target.scrollIntoView) {{
+    target.scrollIntoView({{behavior:'instant', block:'center', inline:'nearest'}});
+    let last = target.getBoundingClientRect();
+    for (let n = 0; n < 6; n++) {{
+      await sleep(80);
+      const now = target.getBoundingClientRect();
+      if (Math.abs(now.top - last.top) < 1 && Math.abs(now.left - last.left) < 1) break;
+      last = now;
+    }}
+  }}
   const actualId = cardIdentity(target) || (!strict && target.getAttribute('data-id')) || '';
   if (strict && (!target.isConnected || actualId !== {escaped_candidate_id})) {{
     return JSON.stringify({{located: false, opened: false, reason: 'candidate_card_changed'}});
@@ -9238,7 +9339,26 @@ def build_locate_recommend_candidate_expression(
     return JSON.stringify({{located: false, opened: false, reason: 'card_click_point_overlaps_action'}});
   }}
   if (typeof doc.elementFromPoint === 'function') {{
-    const hit = doc.elementFromPoint(localX, localY);
+    let hit = doc.elementFromPoint(localX, localY);
+    // 只收起实际挡住卡片的推荐筛选面板，不操作“应用”或“重置”。
+    const panel = hit?.closest?.('.filter-panel');
+    const toggle = panel?.closest?.('.recommend-filter')?.querySelector('.filter-label-wrap.expand');
+    if (toggle && isVisible(toggle) && text(toggle.querySelector('.filter-label')) === '筛选') {{
+      toggle.click();
+      for (let tick = 0; tick < 10; tick++) {{
+        await sleep(80);
+        hit = doc.elementFromPoint(localX, localY);
+        if (!panel.contains(hit) && !toggle.classList.contains('expand')) break;
+      }}
+      if (!target.isConnected || (strict && cardIdentity(target) !== actualId)) {{
+        return JSON.stringify({{located: false, opened: false, reason: 'candidate_card_changed'}});
+      }}
+      const current = target.getBoundingClientRect();
+      if (toggle.classList.contains('expand') || ['left','top','width','height'].some(k => Math.abs(current[k] - cardRect[k]) > 1)
+          || overlapsAction(localX, localY)) {{
+        return JSON.stringify({{located: false, opened: false, reason: 'card_occluded'}});
+      }}
+    }}
     const inTarget = Boolean(hit && (hit === target || target.contains?.(hit)));
     const hitAction = Boolean(hit && hit.closest?.('button.btn-greet, .btn-greet, button, [role="button"]'));
     if (!inTarget || hitAction) {{
@@ -9246,6 +9366,11 @@ def build_locate_recommend_candidate_expression(
     }}
   }}
   const frameRect = frame ? frame.getBoundingClientRect() : {{ left: 0, top: 0 }};
+  if (frame && document.elementFromPoint(frameRect.left + localX, frameRect.top + localY) !== frame) {{
+    return JSON.stringify({{located:false, opened:false, reason:'frame_occluded'}});
+  }}
+  safeWidth = Math.min(safeWidth, 4);
+  safeHeight = Math.min(safeHeight, 4);
   return JSON.stringify({{
     located: true,
     candidateId: actualId,

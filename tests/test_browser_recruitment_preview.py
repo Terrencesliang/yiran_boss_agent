@@ -1,6 +1,7 @@
 import json
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -239,7 +240,7 @@ def test_strict_open_does_not_use_coordinate_fallback(monkeypatch):
             assert "const strict = true" in expression
             assert "matches.length === 1" in expression
             assert "actualId !==" in expression
-            assert ".click()" not in expression
+            assert ".click()" not in expression.replace("toggle.click();", "", 1)
             return {
                 "located": True,
                 "candidateId": "id",
@@ -302,6 +303,52 @@ globalThis.document = {defaultView:style, documentElement:{}, querySelector:() =
     assert [item["candidateId"] for item in data["candidates"]] == ["stable-a", "stable-b"]
     if minimize:
         assert all(set(item) == {"candidateId", "candidateName"} for item in data["candidates"])
+
+@pytest.mark.parametrize("failure", ["reset", "apply", "final", None])
+def test_reset_apply_and_verify_before_capture(tmp_path, monkeypatch, failure):
+    write_mock_data(tmp_path, [{"candidateId": "a", "candidateName": "示例"}],
+                    {"a": detail("a", "学历：本科\n工作经验：3年")})
+    client = ChromeDebugClient("http://localhost", tmp_path)
+    task = replace(parse_recruitment_task("岗位：设计师，本科"), boss_page_filters={"活跃度": "今日活跃"})
+    calls = []
+
+    def check(url, expected, *, reset=False):
+        stage = "reset" if reset else "final"
+        calls.append(stage)
+        if reset:
+            assert expected == {}
+        else:
+            assert expected["活跃度"] == "今日活跃"
+        return {"verified": stage != failure}
+
+    def apply(**kwargs):
+        calls.append("apply")
+        assert kwargs["filters"]["活跃度"] == "今日活跃"
+        return {"filterVerificationPassed": failure != "apply"}
+
+    capture = Mock(wraps=client.capture_recommend_candidates)
+    monkeypatch.setattr(client, "wait_for_recommend_results_stable", lambda *_: {"stable": True})
+    monkeypatch.setattr(client, "check_recommend_filters", check)
+    monkeypatch.setattr(client, "apply_recommend_filters", apply)
+    monkeypatch.setattr(client, "capture_recommend_candidates", capture)
+    result = run_recommend_preview(client, task, default_max_checks=1)
+    stages = ["reset", "apply", "final"]
+    assert calls == (stages[:stages.index(failure)+1] if failure else stages)
+    assert capture.called is (failure is None)
+    assert result["summary"]["checked"] == (0 if failure else 1)
+
+
+@pytest.mark.parametrize("selected,closed,verified", [
+    ({"学历要求": ["本科"]}, True, True),
+    ({"学历要求": ["本科"], "专业": ["计算机类"]}, True, False),
+    ({}, True, False), (None, True, False), ({"学历要求": ["本科"]}, False, False),
+])
+def test_filter_readback_requires_exact_match(monkeypatch, selected, closed, verified):
+    client = ChromeDebugClient("http://localhost")
+    monkeypatch.setattr(client, "list_pages", lambda: [{"webSocketDebuggerUrl": "mock"}])
+    monkeypatch.setattr(client, "_evaluate_json", lambda *a, **k: {"selected": selected, "closed": closed})
+    assert client.check_recommend_filters("/recommend", {"学历": "本科"})["verified"] is verified
+
 
 def test_detected_prior_page_filters_stop_collection(tmp_path, monkeypatch):
     client = ChromeDebugClient("http://127.0.0.1:9222", tmp_path)
@@ -442,13 +489,14 @@ def test_page_without_declared_major_filter_clears_leftover_major_before_collect
     client = ChromeDebugClient("http://127.0.0.1:9222", tmp_path)
     calls = []
     monkeypatch.setattr(client, "has_recommend_filter_tags", lambda *_: False)
-    def clear_major(url_contains="/web/chat/recommend"):
-        calls.append("clear")
-        return {"cleared": True, "selectedBefore": ["计算机类"], "remaining": []}
-    monkeypatch.setattr(client, "clear_recommend_major_filter", clear_major)
+    def check(url_contains, expected, *, reset=False):
+        calls.append((reset, expected))
+        return {"verified": True, "before": {"专业": ["计算机类"]}}
+    monkeypatch.setattr(client, "check_recommend_filters", check)
     task = parse_recruitment_task("岗位：设计师，本科")
     result = run_recommend_preview(client, task, default_max_checks=1)
-    assert calls == ["clear"]
+    assert calls == [(True, {}), (False, result["page_filters"])]
+    assert result["page_filter_checks"] == {"reset": True, "final": True}
     assert result["stop_reason"] != "existing_page_filters_require_reset"
     assert result["cleared_page_filters"] == [{"key": "专业", "cleared": True, "selectedBefore": ["计算机类"], "remaining": []}]
 
@@ -527,10 +575,11 @@ def test_identity_unavailable_stops_preview_without_silent_skip(tmp_path, monkey
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="需要 Node 执行模拟 DOM")
-def test_locate_recommend_candidate_waits_for_smooth_scroll_to_settle():
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_locate_recommend_candidate_waits_for_smooth_scroll_to_settle(interrupted):
     from boss_agent.chrome_debug import build_locate_recommend_candidate_expression
     expression = build_locate_recommend_candidate_expression(json.dumps("geek-slow"), strict_identity=True)
-    script = """
+    script = "const interrupted = " + json.dumps(interrupted) + ";\n" + """
 const style = {getComputedStyle: () => ({display:'block', visibility:'visible'}),
   innerHeight:800, innerWidth:1200};
 globalThis.window = style;
@@ -546,7 +595,11 @@ const card = {
   contains: () => true,
   querySelector: () => null,
   querySelectorAll: () => [],
-  scrollIntoView: () => {
+  scrollIntoView: ({behavior}) => {
+    if (interrupted) {
+      if (behavior === 'instant') top = 320;
+      return;
+    }
     setTimeout(() => { top = 700; }, 120);
     setTimeout(() => { top = 320; }, 380);
   }
@@ -563,11 +616,13 @@ globalThis.document = {
     data = json.loads(result.stdout)
     assert data["located"] is True
     assert data["candidateId"] == "geek-slow"
+    assert data["point"]["y"] == 400
 
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="需要 Node 执行模拟 DOM")
-def test_locate_candidate_with_nested_card_nodes_picks_outer_li():
+@pytest.mark.parametrize("overlay", ["none", "filter", "other", "replaced"])
+def test_locate_candidate_with_nested_card_nodes_picks_outer_li(overlay):
     """新版推荐页同一候选人同时命中 li.card-item 与 .candidate-card-wrap 两个节点时，
     严格定位必须只保留外层 li，而不是因为「匹配到 2 个」返回 not_found。"""
     from boss_agent.chrome_debug import build_locate_recommend_candidate_expression
@@ -594,6 +649,21 @@ const make = (tag) => {
 };
 const wrap = make('wrap');
 const li = make('li');
+let expanded = true;
+const toggle = {
+  ...make('toggle'),
+  querySelector: () => ({innerText:'筛选'}),
+  classList: {contains: () => expanded},
+  click: () => {
+    expanded = false;
+    if (overlay === 'replaced') li.isConnected = false;
+  }
+};
+const panel = {
+  closest: sel => sel === '.recommend-filter' ? {querySelector: () => toggle} : null,
+  contains: el => el === blocker
+};
+const blocker = {closest: sel => overlay !== 'other' && sel === '.filter-panel' ? panel : null};
 li.contains = (other) => other === li || other === wrap;
 // querySelectorAll 按 DOM 顺序返回：外层 li 在前、内层 wrap 在后
 globalThis.document = {
@@ -601,11 +671,16 @@ globalThis.document = {
   documentElement: {clientHeight: 800, clientWidth: 1200},
   querySelector: () => null,
   querySelectorAll: sel => sel.includes('li.card-item') ? [li, wrap] : [],
-  elementFromPoint: () => li
+  elementFromPoint: () => expanded && overlay !== 'none' ? blocker : li
 };
 """ + f"Promise.resolve({expression}).then(res => console.log(res));"
+    script = f"const overlay = {json.dumps(overlay)};\n" + script
     result = subprocess.run(["node"], input=script, encoding="utf-8", capture_output=True, check=True)
     data = json.loads(result.stdout)
+    if overlay in ("other", "replaced"):
+        assert data["located"] is False
+        assert data["reason"] == ("card_occluded" if overlay == "other" else "candidate_card_changed")
+        return
     assert data["located"] is True, data
     assert data["candidateId"] == "620513716314ac7c0HR72t-6E1RT"
 

@@ -192,10 +192,10 @@ def test_canvas_ocr_runs_with_vision_model_without_tesseract_and_circuits_on_429
 
 @pytest.mark.skipif(not shutil.which("node"), reason="Node executes the browser identity transaction")
 def test_card_open_binds_unlabelled_detail_and_rejects_changed_identity(monkeypatch):
-    # 生成定位与事务绑定表达式，验证点击由外部 CDP 拟人鼠标驱动、不触发 DOM .click()
+    # 候选人卡片只能通过 CDP 点击，允许收起筛选面板。
     locate = build_locate_recommend_candidate_expression(json.dumps("stable-a"), strict_identity=True)
     bind = build_bind_recommend_detail_expression(json.dumps("stable-a"), "binding-test")
-    assert ".click()" not in locate
+    assert ".click()" not in locate.replace("toggle.click();", "", 1)
     script = """
 let activeRoots = [], cardId = 'stable-a', domClicks = 0;
 const listeners = {};

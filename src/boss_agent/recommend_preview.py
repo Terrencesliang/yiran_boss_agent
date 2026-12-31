@@ -422,7 +422,8 @@ def run_recommend_preview(
         batch = CaptureBatch()
         job_diagnostics = {}
         job_id = None
-        cleared_major = None
+        cleared_filters = []
+        filter_checks = {}
         if client.open_recommend_page(url_contains).get("opened") is not True:
             stop_reason = "recommend_page_unavailable"
         elif client.has_recommend_challenge(url_contains):
@@ -452,14 +453,13 @@ def run_recommend_preview(
                 job_diagnostics.setdefault("reason", "job_id_mismatch" if mismatch else "job_switch_unverified")
             else:
                 job_id = job.get("jobId")
-                if client.has_recommend_filter_tags(url_contains):
+                reset = client.check_recommend_filters(url_contains, {}, reset=True)
+                filter_checks["reset"] = reset.get("verified") is True
+                if not filter_checks["reset"] or client.has_recommend_filter_tags(url_contains):
                     stop_reason = "existing_page_filters_require_reset"
-                if stop_reason is None and "专业" not in filters:
-                    # 工作台没有选「专业」时，BOSS 页面可能仍带着上次的专业筛选（例如计算机类）。
-                    # 这时 filters 为空会跳过 apply_recommend_filters，页面照旧按专业过滤，必须在采集前显式清空。
-                    cleared = client.clear_recommend_major_filter(url_contains)
-                    if cleared.get("selectedBefore"):
-                        cleared_major = cleared
+                else:
+                    cleared_filters = [{"key": key, "cleared": True, "selectedBefore": values, "remaining": []}
+                                       for key, values in (reset.get("before") or {}).items()]
                 if filters and stop_reason is None:
                     filter_options = {"confirmed_page_filters": True} if "年龄" in planned_task.boss_page_filters else {}
                     result = client.apply_recommend_filters(
@@ -467,10 +467,15 @@ def run_recommend_preview(
                         operation_delay_seconds=operation_delay, max_filter_retries=max_filter_retries,
                         **filter_options,
                     )
-                    if result.get("filterVerificationPassed") is not True:
+                    if result.get("filterVerificationPassed") is not True or result.get("resultVerificationPassed") is False:
                         stop_reason = "page_filters_unverified"
                 if stop_reason is None and client.wait_for_recommend_results_stable(url_contains).get("stable") is not True:
                     stop_reason = "recommend_results_unstable"
+                if stop_reason is None:
+                    final = client.check_recommend_filters(url_contains, filters)
+                    filter_checks["final"] = final.get("verified") is True
+                    if not filter_checks["final"]:
+                        stop_reason = "page_filters_unverified"
                 if stop_reason is None:
                     llm_executor: ThreadPoolExecutor | None = None
                     llm_cancelled = False
@@ -649,7 +654,8 @@ def run_recommend_preview(
         return {
             **result, "plan": plan, "job": planned_task.job, "job_id": job_id, "profile_version": profile_version,
             "original_request": original_request, "page_filters": filters, "max_checks": budget,
-            **({"cleared_page_filters": [{"key": "专业", **cleared_major}]} if cleared_major else {}),
+            "page_filter_checks": filter_checks,
+            **({"cleared_page_filters": cleared_filters} if cleared_filters else {}),
             "candidate_evidence_version": EVIDENCE_VERSION, "capture_batch_id": capture_batch_id,
             "capture_failed_candidates": [{**row, "job": planned_task.job, "eligibility_status": "CAPTURE_FAILED",
                                            "candidate_evidence": {"version": EVIDENCE_VERSION,
