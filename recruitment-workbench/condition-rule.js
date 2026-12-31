@@ -258,7 +258,9 @@ function crParseDescription(text){
     groups.set(name,d);
   };
   const split=value=>value.split(/、|或者|以及|或|和|与|[/|]/).map(w=>w.trim()).filter(w=>w&&w.length<=32);
-  const parts=text.replace(/(算|计入|认可|不符合|可接受)[，,]/g,"$1。").split(/[。！？；;\n]|[，,](?=只|仅|不|排除|必须|允许|平台|角色|职责|行业|相近|也|但是|但|纯|[^，,。]{1,12}(?:也叫|又称|也称为|等同于|同义词是|的别称是|也包括))/).map(x=>x.trim()).filter(Boolean);
+  const normalized=text.replace(/[，,]?[ \t]*(?:行业|业务|岗位)(?:差距|差异|跨度)(?:过大|太大|较大)的?\s*(?:不予考虑|不考虑|不接受)[，,、：: \t]*(?:比如|例如|如|包括)?[：: \t]*/g,"。排除：")
+    .replace(/(经验|经历)[，,](?=[^，,。；;\n]+不(?:予)?考虑)/g,"$1。");
+  const parts=normalized.replace(/排除：(?=[。！？；;\n]|$)/g,"").replace(/(算|计入|认可|不符合|可接受)[，,]/g,"$1。").split(/[。！？；;\n]|[，,](?=只|仅|不|排除|必须|允许|平台|角色|职责|行业|相近|也|但是|但|纯|[^，,。]{1,12}(?:也叫|又称|也称为|等同于|同义词是|的别称是|也包括))/).map(x=>x.trim()).filter(Boolean);
   for(const part of parts){
     const p=part.replace(/^简历中有「(.+)」的实际职责或项目证据才算$/,"$1也算").replace(/[，,]/g,"、").replace(/^(?:但|但是|其中)(?=只|不|排除|仅)/,"");
     if(/不排除|不是不|不一定|除非|不要求|待核实|未注明/.test(p)){unresolved.push(part);continue;}
@@ -266,12 +268,22 @@ function crParseDescription(text){
     if(free){unrestricted.add((free[1]||free[2]).replace("岗位","角色"));continue;}
     const alias=p.match(/^(.{1,20}?)(?:也叫|又称|也称为|等同于|同义词是|的别称是|也包括)[：:\s]*(.+)$/);
     if(alias){synonyms.push([alias[1],split(alias[2]),part]);continue;}
-    const negative=p.match(/^(?:排除(?:岗位|条件)?|不接受|不计入|不包括|不含|不算|不认可)[：:为\s]*(.+)$/) ||
-      p.match(/^(.+?)(?:的经历|经历|岗位|的)?(?:均|都|一律)?(?:不算|不计入|不认可|不符合|不接受|不计|除外)$/);
+    const negative=p.match(/^(?:排除(?:岗位|条件)?|不予考虑|不考虑|不接受|不计入|不包括|不含|不算|不认可)[：:为\s]*(.+)$/) ||
+      p.match(/^(.+?)(?:的经历|经历|岗位|的)?(?:均|都|一律)?(?:不予考虑|不考虑|不算|不计入|不认可|不符合|不接受|不计|除外)$/);
     if(negative){
       const words=split(negative[1].replace(/^(?:仅限|只做|只负责|仅做|纯|仅从事|只从事)/,"").replace(/(?:的经历|岗位|经历|的不算|不算|不计入)$/,""));
       for(const w of words)ex.add(w.replace(/^纯/,""));
       if(!words.length)unresolved.push(part);
+      continue;
+    }
+    if(/不予考虑|不考虑/.test(p)){unresolved.push(part);continue;}
+    // 行业背景与销售类型是可替代的经历，不能拆成两个必须同时满足的维度。
+    const alternatives=p.replace(/\s+/g,"").replace(/^(?:具备|具有|有过|有)/,"")
+      .split(/或者|或|[\/／]/).map(w=>w.replace(/(?:工作)?(?:经验|经历)$/,""));
+    const sales=/^(?:大客户|TOB|B2B|KA|企业客户)(?:销售)?$/i;
+    if(alternatives.length>1 && alternatives.some(w=>sales.test(w)) &&
+       alternatives.every(w=>sales.test(w)||/^(?:快消品?|快速消费品)(?:行业)?$/.test(w))){
+      add("经历类型",alternatives.map(w=>sales.test(w)?w.replace(/销售$/,"")+"销售":w.replace(/行业$/,"")),"required");
       continue;
     }
     const near=p.match(/^(.+?)(?:等)?(?:相近业务|相近行业|类似业务)(?:也算|也认可|可以计入)$/);
@@ -297,7 +309,7 @@ function crParseDescription(text){
     add("平台",ps,"required");
     add("角色",rs,hard&&!ps.length?"required":"supporting");
     add("职责",ds,hard&&!ps.length?"required":"supporting");
-    const sectors=p.match(/跨境电商|直播电商|互联网|制造业|医疗器械|医疗|教育|金融|餐饮|零售|物流|房地产|汽车|游戏|SaaS/gi)||[];
+    const sectors=p.match(/快速消费品|快消品?|跨境电商|直播电商|互联网|制造业|医疗器械|医疗|教育|金融|餐饮|零售|物流|房地产|汽车|游戏|SaaS/gi)||[];
     const products=p.match(/服饰|服装|女装|男装|童装|美妆|护肤品|母婴|食品|家居|数码|珠宝/g)||[];
     const tech=p.match(/\b(?:JavaScript|TypeScript|Java|Python|React|Vue|SQL|Golang|PHP)\b|C\+\+/gi)||[];
     add("行业",sectors,"required");
@@ -333,7 +345,7 @@ function crParseNow(){
     return;
   }
   if(!parsed.dims.length)parsed.dims=structuredClone(d.dims);
-  else if(crModal.type==="experience"){
+  else if(crModal.type==="experience" && !parsed.dims.some(dim=>dim.name==="经历类型")){
     const base=crTargetDimensions(crModal.text);
     const missing=base.filter(x=>!parsed.dims.some(y=>y.name===x.name) &&
       !x.concepts.some(w=>parsed.ex.includes(w)) && (x.name!=="对象"||!parsed.dims.some(y=>y.req==="required")));
@@ -361,12 +373,19 @@ function crParseNow(){
     crModal.parseNote="已解析，可在右侧查看逐段匹配情况。";
   }
 }
+function crIndustryEnabled(d){
+  return d.kind==="experience_presence" && /行业(?:差距|差异|跨度)(?:过大|太大|较大)的?\s*不(?:予考虑|考虑|接受)|按行业相关性判断/.test(d.desc);
+}
 function crPreviewPolicy(){
   const d={...crModal.draft,...crModal.proposal};
   const rows=[];
+  const industry=crIndustryEnabled(d);
+  const hints=industry?["仅目标行业","含相近行业","含可迁移的跨行业经验"]:["原文直接证据","同义说法也算","允许相近业务"];
+  document.querySelectorAll("#cr-modal .cr-mode-s").forEach((el,i)=>el.textContent=hints[i]);
+  if(industry)rows.push(["AI 行业相关性",[hints[["strict","standard","loose"].indexOf(d.mode)]+"，自动判断未列出的行业。明确排除的经历不计入，缺证待核实。"]]);
   for(const dim of d.dims){
     if(dim.req==="off"){rows.push([dim.name,["不限"]]);continue;}
-    rows.push([dim.req==="required"?"必须满足":"可作参考",[dim.name+" · "+dim.concepts.join(" 或 ")+(dim.aliases.length?"（也叫"+dim.aliases.join("、")+"）":"")]]);
+    rows.push([dim.req==="required"?(dim.name==="经历类型"?"满足其一":"必须满足"):"可作参考",[dim.name+" · "+dim.concepts.join(" 或 ")+(dim.aliases.length?"（也叫"+dim.aliases.join("、")+"）":"")]]);
   }
   if(d.ex.length)rows.push(["排除",d.ex]);
   if(d.adj.length)rows.push([d.mode==="loose"?"相近业务":"仅宽松时计入",d.adj]);
