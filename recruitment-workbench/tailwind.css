@@ -1942,3 +1942,64 @@
 #cr-suggestion button:hover{background:#eff6f3}
 #cr-suggestion button[data-use]{background:#00865f;border-color:#00865f;color:white}
 #cr-suggestion button[data-use]:hover{background:#006f50}
+
+/* Candidate detail: work history and resume reader only */
+#review-body .candidate-proof-grid.resume-reader { grid-template-columns:minmax(0,1fr); }
+#review-body .resume-reader > section { padding:20px 24px; }
+#review-body .resume-reader .proof-panel-head h3,
+.resume-reader .proof-rule summary,.resume-reader .proof-actions button,.reader-alert,.reader-tools,.reader-options,.reader-tabs,.reader-tabs button,.reader-find:not([hidden]),.reader-job {
+  display:flex; align-items:center; gap:8px;
+}
+#review-body .resume-reader .proof-panel-head h3 > svg { color:#27733d; background:#e7f6eb; width:34px; height:34px; padding:7px; border-radius:10px; }
+.resume-reader svg { flex-shrink:0; }
+.resume-reader .proof-rule summary { color:#586879; cursor:pointer; }
+.resume-reader .proof-rule summary::before { display:none; }
+.reader-alert { background:#fff8ea; color:#463c2e; border-radius:10px; padding:13px 15px; font-size:14px; flex-wrap:wrap; }
+.reader-alert svg { color:#bf7700; }
+.reader-alert button { margin-left:auto; text-decoration:underline; text-underline-offset:3px; color:#206735; font-weight:600; }
+#review-body .resume-reader .proof-actions button { min-height:36px; font-size:14px; border-radius:9px; padding:6px 12px; color:#235d36; }
+#review-body .resume-reader .proof-actions button[data-resume-download] { background:#286e3d; border-color:#286e3d; color:white; }
+#review-body .resume-reader .proof-actions button[data-resume-download]:hover { background:#20592e; }
+.reader-tools { justify-content:space-between; border-bottom:1px solid #dfe7e3; flex-wrap:wrap; }
+.reader-tabs { gap:28px; flex-wrap:wrap; }
+.reader-tabs button { color:#647183; padding:12px 2px; font-size:16px; position:relative; }
+.reader-tabs button[aria-pressed=true] { color:#216b39; font-weight:700; }
+.reader-tabs button[aria-pressed=true]::after { content:""; position:absolute; bottom:-1px; left:0; background:#247345; height:3px; width:4.6em; border-radius:4px; }
+.reader-tabs small,.reader-job span { color:#687381; font-size:14px; font-weight:400; }
+.reader-tabs b,.reader-tabs em,.reader-target::after { font-size:12px; font-style:normal; padding:3px 7px; border-radius:6px; background:#e3f5e8; color:#216736; }
+.reader-tabs em { color:#865400; background:#fff3d8; }
+.reader-options button,.reader-find button { padding:7px; border-radius:7px; color:#526274; }
+.reader-options svg { width:20px; height:20px; }
+.reader-options button:hover,.reader-find button:hover { background:#edf7ef; color:#22683a; }
+.reader-find { margin-top:12px; flex-wrap:wrap; }
+.reader-find input { flex:1; min-width:100px; padding:6px 10px; border:1px solid #bcd6c6; border-radius:7px; }
+.reader-feedback:not(:empty) { margin-top:8px; color:#206735; }
+#review-body .reader-note { color:#697584; margin:14px 0 20px; font-size:14px; }
+.reader-scroll { max-height:clamp(340px,60vh,620px); overflow:auto; scrollbar-color:#d6dedb transparent; scrollbar-width:thin; padding-right:16px; }
+#review-body .reader-scroll .proof-text,#review-body .reader-scroll pre { font:inherit; font-size:15px; line-height:1.85; color:#212c26; white-space:pre-wrap; margin:0; overflow-wrap:anywhere; }
+#review-body .reader-scroll .proof-text h4 { display:flex; align-items:center; gap:10px; font-size:18px; font-weight:700; margin:24px 0 8px; line-height:1.5; }
+#review-body .reader-scroll .proof-text h4:first-child { margin-top:0; }
+.reader-scroll h4::before { content:""; height:1em; width:5px; background:#27804a; border-radius:3px; }
+.reader-target::after { content:"原文定位"; }
+#review-body .reader-scroll .proof-text > p { margin:4px 0 4px 15px; }
+.reader-work { background:#f2faf4; border-radius:12px; padding:12px 20px; }
+.reader-target + .reader-work { box-shadow:inset 0 0 0 1px #9ed4ac; }
+.reader-job { justify-content:space-between; flex-wrap:wrap; font-size:17px; }
+.reader-job:not(:first-child) { margin-top:16px; border-top:1px solid #dcebe1; padding-top:12px; }
+.reader-role { color:#586371; }
+.reader-sub { display:block; margin-top:10px; }
+.reader-scroll li::marker { color:#27753b; }
+.reader-scroll mark { background:#ffefab; }
+.reader-scroll mark.current { background:#ffc15f; }
+@media(max-width:680px) {
+  #review-body .resume-reader > section { padding:14px; }
+  #review-body .resume-reader .proof-actions button { padding:5px 8px; font-size:13px; }
+  .reader-tabs { gap:12px; }
+  .reader-tabs button { font-size:14px; gap:4px; }
+  .reader-tabs small { font-size:12px; }
+  .reader-options { margin-left:auto; }
+  .reader-scroll { padding-right:5px; }
+  .reader-work { padding:12px; }
+  .reader-alert { padding:10px; font-size:13px; }
+  .reader-alert span { flex:1; min-width:150px; }
+}

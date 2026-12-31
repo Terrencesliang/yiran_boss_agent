@@ -755,7 +755,20 @@ function experienceItem(group,fragments) {
       parts.map(ref=>'<div class="work-quote"><p>'+escape(ref.quote)+'</p>'+
         refLinks([ref.ids[0]],fragments)+'</div>').join("")+'</details>':'')+'</article>';
 }
-function timelinePanel(data,evidence,fragments) {
+function readerIcon(name) {
+  const paths={
+    work:"M3 7h18v14H3z M8 7V4h8v3 M3 12q9 4 18 0 M12 13v3",
+    file:"M5 2h9l5 5v15H5z M14 2v6h5 M9 12h6 M9 16h5",
+    eye:"M2 12Q12 -3 22 12Q12 27 2 12Z M15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0",
+    download:"M12 3v12m-5-5 5 5 5-5 M3 15v5h18v-5",
+    search:"M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0 M15 15l6 6",
+    copy:"M4 8h12v13H4z M8 5V3h12v14h-2",
+    info:"M22 12a10 10 0 1 1-20 0a10 10 0 1 1 20 0 M12 11v5 M12 7v.5",
+    help:"M22 12a10 10 0 1 1-20 0a10 10 0 1 1 20 0 M9 9a3 3 0 1 1 5 2l-2 2v1 M12 17v.2"
+  };
+  return '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[name]+'"/></svg>';
+}
+function timelinePanel(data,evidence,fragments,hasWorkText) {
   const timeline=data.hr_timeline;
   const rows=[...(data.experiences || [])].sort((a,b)=>String(b.start_date || "").localeCompare(String(a.start_date || "")));
   const ids=new Set(rows.flatMap(row=>row.evidence_ids));
@@ -770,7 +783,7 @@ function timelinePanel(data,evidence,fragments) {
     const pendingIds=new Set(pendingRows.flatMap(row=>row.evidence_ids));
     groups.push({row:{},pending:true,parts:parts.filter(ref=>ref.ids.some(id=>pendingIds.has(id)))});
   }
-  return '<div class="proof-panel-head"><h3>工作经历</h3><details class="proof-rule"><summary>提取规则说明</summary>'+
+  return '<div class="proof-panel-head"><h3>'+readerIcon('work')+'工作经历</h3><details class="proof-rule"><summary>'+readerIcon('help')+'提取规则说明</summary>'+
     '<p>从页面和 OCR 文字提取公司、岗位、任职日期和职责。缺少任职信息的原文归在待补充组，每段仍保留出处。</p></details></div>'+
     (rows.length?'<div class="proof-duration"><div><span>人力资源相关工作时长</span><strong>'+
       (timeline?.confirmed_hr_days>0?escape(timeline.confirmed_hr_days)+" 天":"无法确认")+'</strong></div><p>'+
@@ -782,7 +795,8 @@ function timelinePanel(data,evidence,fragments) {
     '<div data-proof-pane="merged">'+groups.map(group=>experienceItem(group,evidence)).join("")+'</div>'+
     '<div data-proof-pane="work-evidence" hidden>'+parts.map(ref=>'<article class="proof-fragment"><p>'+escape(ref.quote)+'</p><small>'+
       escape(sourceLabel(ref.source_type)+" · "+offsets(ref))+'</small>'+refLinks([ref.ids[0]],evidence)+'</article>').join("")+'</div>':
-      '<p class="muted">未取得工作经历正文。</p>');
+      '<div class="reader-alert">'+readerIcon("info")+'<span>'+(hasWorkText?'暂未提取到结构化工作经历，可在简历原文中核对。':'未取得工作经历正文。')+'</span>'+
+      (hasWorkText?'<button type="button" data-reader="jump">定位工作经历 ↓</button>':'')+'</div>');
 }
 const expectedLabels={full_time:"全日制",part_time:"非全日制",secondary:"中专",bachelor:"本科",associate:"大专",master:"硕士",doctorate:"博士"};
 const extraFieldNames={job_related_requirement:"岗位相关要求",job_related_preference:"加分项",school:"院校",
@@ -854,14 +868,18 @@ function resumeFragment(ref,withTarget) {
     escape(sourceLabel(ref.source_type)+" · "+offsets(ref))+'</small></div>'+
     (ref.uses.length?'<span class="proof-chip">用于 '+escape(ref.uses.join("、"))+'</span>':'')+'</article>';
 }
-const resumeSections=/^(工作经历|项目经历|项目经验|实习经历|教育经历|教育背景|专业技能|技能特长|自我评价|个人优势|求职意向|期望职位|基本信息|最近关注|工作经历)/;
+const resumeSections=/^(工作经验|项目经历|项目经验|实习经历|教育经历|教育背景|专业技能|技能特长|自我评价|个人优势|求职意向|期望职位|基本信息|最近关注|工作经历)/;
 function formatResumeHtml(text) {
   const lines=String(text || "").split("\n").map(line=>line.trim()).filter(Boolean);
   const html=[];
-  let bullets=[];
+  let bullets=[],work=false;
+  const bulletHtml=item=>{
+    const match=item.match(/^([^：:\n]{2,18}[：:])(.+)$/);
+    return '<li>'+(match?'<strong>'+escape(match[1])+'</strong>'+escape(match[2]):escape(item))+'</li>';
+  };
   const flush=()=>{
     if(bullets.length) {
-      html.push('<ul>'+bullets.map(item=>'<li>'+escape(item)+'</li>').join("")+'</ul>');
+      html.push('<ul>'+bullets.map(bulletHtml).join("")+'</ul>');
       bullets=[];
     }
   };
@@ -870,7 +888,10 @@ function formatResumeHtml(text) {
     if(section) {
       flush();
       const rest=line.slice(section[1].length).replace(/^[:：\s]+/,"");
-      html.push('<h4>'+escape(section[1])+'</h4>');
+      if(work) html.push('</div>');
+      work=/^(工作经历|工作经验|实习经历)$/.test(section[1]);
+      html.push('<h4'+(work?' data-work-heading':'')+'>'+escape(section[1])+'</h4>');
+      if(work) html.push('<div class="reader-work">');
       if(rest)html.push('<p>'+escape(rest)+'</p>');
       continue;
     }
@@ -879,13 +900,17 @@ function formatResumeHtml(text) {
     if(line.length>60 && /[；;]/.test(line)) {
       flush();
       const parts=line.split(/[；;]/).map(item=>item.trim()).filter(Boolean);
-      html.push('<ul>'+parts.map(item=>'<li>'+escape(item)+'</li>').join("")+'</ul>');
+      html.push('<ul>'+parts.map(bulletHtml).join("")+'</ul>');
       continue;
     }
     flush();
-    html.push('<p>'+escape(line)+'</p>');
+    const job=work && line.match(/^(.+?(?:公司|集团|事务所|中心|工作室))\s*[|｜]?\s*(.*?)\s*((?:19|20)\d{2}[.年/-]\d{1,2}月?\s*(?:-|–|—|至)\s*(?:至今|现在|(?:19|20)\d{2}[.年/-]\d{1,2}月?))$/);
+    if(job) html.push('<div class="reader-job"><strong>'+escape(job[1])+'</strong><span>'+escape(job[3])+'</span></div>'+(job[2]?'<p class="reader-role">'+escape(job[2])+'</p>':''));
+    else if(work && /^(核心业绩|工作内容|工作职责|主要业绩)[:：]?$/.test(line)) html.push('<strong class="reader-sub">'+escape(line)+'</strong>');
+    else html.push('<p>'+escape(line)+'</p>');
   }
   flush();
+  if(work) html.push("</div>");
   return html.join("");
 }
 function cleanResumeText(text) {
@@ -901,28 +926,29 @@ function ocrLooksBad(text) {
 function resumePanel(row,fragments) {
   const sources=Object.entries(row.resume_sources || {}).filter(([,text])=>text.trim());
   const groups=[...new Set(["OCR","DOM",...fragments.map(ref=>ref.source_type)])];
-  return '<div class="proof-panel-head"><h3>简历内容</h3><div class="proof-actions">'+
-    (sources.length || fragments.length?'<button class="button" type="button" data-resume-open>查看原文</button>':'')+
-    (sources.length?'<button class="button" type="button" data-resume-download>下载简历文本</button>':'')+'</div></div>'+
+  return '<div class="proof-panel-head"><h3>'+readerIcon("file")+'简历内容</h3><div class="proof-actions">'+
+    (sources.length || fragments.length?'<button class="button" type="button" data-resume-open>'+readerIcon("eye")+'查看原文</button>':'')+
+    (sources.length?'<button class="button" type="button" data-resume-download>'+readerIcon("download")+'下载简历文本</button>':'')+'</div></div>'+
     (sources.length?
       (row.candidate_evidence.capture_status==="partial"?'<p class="muted">本次采集不完整，以下为已取得的正文。</p>':'')+
       (()=>{
-        let bestIndex=0;
-        sources.forEach(([source,text],index)=>{
-          if(source.toUpperCase()==="OCR" && !ocrLooksBad(text)
-             && String(text).length > String(sources[bestIndex][1]||"").length*1.2) bestIndex=index;
-        });
-        return '<p class="muted resume-note">页面摘要来自列表页；附件识别来自简历图片，读不出来的会标注质量。</p>'+
-          sources.map(([source,text],index)=>{
-            const kind=source.toUpperCase();
-            const display=kind==="DOM"?cleanResumeText(text):text;
-            const bad=kind==="OCR" && ocrLooksBad(display);
-            return '<details class="proof-disclosure"'+(index===bestIndex?' open':'')+'><summary>'+
-              escape(sourceLabel(kind))+(index===bestIndex?' <small class="pick">建议查看</small>':'')+
-              (bad?' <small class="warn">识别质量较差</small>':"")+
-              ' <small class="muted">'+String(display).length+' 字</small></summary><div class="proof-text">'+
-              formatResumeHtml(display.replace(/█+/g,"［已隐藏］"))+'</div></details>';
-          }).join("");
+        const docs=sources.map(([key,value])=>{
+          const kind=key.toUpperCase(), text=value.replace(/█+/g,"［已隐藏］");
+          return {kind,text,bad:kind==="OCR" && ocrLooksBad(text),display:kind==="DOM"?cleanResumeText(text):text};
+        }).sort((a,b)=>Number(b.kind==="OCR")-Number(a.kind==="OCR"));
+        const best=Math.max(0,docs.findIndex(doc=>!doc.bad));
+        return '<div class="reader-tools"><div class="reader-tabs" role="group" aria-label="简历来源">'+
+          docs.map(({kind,text,bad},i)=>'<button type="button" data-reader="tab" data-index="'+i+'" aria-pressed="'+(i===best)+'">'+
+            escape(sourceLabel(kind))+' <small>'+text.length.toLocaleString("en-US")+' 字</small>'+
+            (bad?'<em>识别质量较差</em>':i===best&&docs.length>1?'<b>推荐</b>':'')+'</button>').join("")+
+          '</div><div class="reader-options"><button type="button" data-reader="search" aria-label="搜索简历" title="搜索简历">'+readerIcon("search")+
+          '</button><button type="button" data-reader="copy" aria-label="复制当前文本" title="复制当前文本">'+readerIcon("copy")+'</button></div></div>'+
+          '<div class="reader-find" hidden><input type="search" aria-label="查找内容" placeholder="查找简历内容"><span></span><button type="button" data-reader="next">下一个</button><button type="button" data-reader="search">关闭</button></div>'+
+          '<div class="reader-feedback" role="status"></div>'+
+          docs.map(({kind,display,text},i)=>'<div class="reader-doc"'+(i===best?'':' hidden')+'><p class="reader-note">'+
+            (kind==="OCR"?'文字来自简历图片识别，重要信息请以原文为准。':'页面文本来自候选人列表摘要。')+
+            '</p><div class="reader-scroll" tabindex="0"><div class="proof-text">'+formatResumeHtml(display)+
+            '</div><pre hidden>'+escape(text)+'</pre></div></div>').join("");
       })():
       '<p class="muted">'+(fragments.length?"此批次仅保存了用于筛选和复核的原文片段。":"此批次没有可显示的简历正文。")+'</p>')+
     (fragments.length?'<details class="proof-disclosure" id="candidate-section-evidence"'+(sources.length?'':' open')+
@@ -935,6 +961,98 @@ function resumePanel(row,fragments) {
       }).join("")+'</div><div data-proof-pane="offset" hidden>'+fragments.map(ref=>resumeFragment(ref,false)).join("")+
       '</div></details>':'');
 }
+function readerFind(section,next=false) {
+  const find=section.querySelector(".reader-find");
+  const body=section.querySelector(".reader-doc:not([hidden]) .reader-scroll");
+  const query=find.hidden?"":find.querySelector("input").value.trim();
+  let hits=[...body.querySelectorAll("mark")];
+  let index=0;
+  if(next && hits.length) {
+    index=(hits.findIndex(hit=>hit.classList.contains("current"))+1)%hits.length;
+  } else {
+    for(const mark of section.querySelectorAll(".reader-scroll mark")) mark.replaceWith(mark.textContent);
+    body.normalize();
+    hits=[];
+    if(query) {
+      const pattern=new RegExp(query.replace(/[.*+?^$()|[\]\\]/g,"\\$&"),"gi");
+      const walker=document.createTreeWalker(body.querySelector(":scope > :not([hidden])"),NodeFilter.SHOW_TEXT);
+      const nodes=[];
+      while(walker.nextNode()) nodes.push(walker.currentNode);
+      for(const node of nodes) {
+        const text=node.data,fragment=document.createDocumentFragment();
+        let start=0;
+        for(const match of text.matchAll(pattern)) {
+          const mark=document.createElement("mark");
+          mark.textContent=match[0];
+          fragment.append(text.slice(start,match.index),mark);
+          hits.push(mark);
+          start=match.index+match[0].length;
+        }
+        if(start) { fragment.append(text.slice(start));node.replaceWith(fragment); }
+      }
+    }
+  }
+  find.querySelector("span").textContent=query?(hits.length?(index+1)+" / "+hits.length:"未找到"):"";
+  hits.forEach((hit,i)=>hit.classList.toggle("current",i===index));
+  if(hits.length) hits[index].scrollIntoView({block:"nearest"});
+}
+async function readerAction(section,action,index) {
+  const docs=[...section.querySelectorAll(".reader-doc")];
+  if(!docs.length) {
+    const evidence=section.querySelector("#candidate-section-evidence");
+    if(evidence) { evidence.open=true; evidence.scrollIntoView({block:"nearest"}); }
+    return;
+  }
+  const current=docs.find(doc=>!doc.hidden);
+  const find=section.querySelector(".reader-find");
+  const feedback=section.querySelector(".reader-feedback");
+  const raw=section.querySelector("[data-resume-open]");
+  feedback.textContent="";
+  if(action==="copy") {
+    try { await navigator.clipboard.writeText(current.querySelector("pre").textContent); feedback.textContent="已复制当前文本"; }
+    catch { feedback.textContent="复制失败，请选中文字手动复制。"; }
+    return;
+  }
+  if(action==="search") {
+    find.hidden=!find.hidden;
+    if(!find.hidden) find.querySelector("input").focus();
+    else section.querySelector('[data-reader="search"]').focus();
+  } else if(action==="jump" || action==="tab" || action==="raw") {
+    if(action==="jump") {
+      const doc=current.querySelector("[data-work-heading]")?current:docs.find(item=>item.querySelector("[data-work-heading]"));
+      if(!doc) return;
+      index=docs.indexOf(doc);
+      find.hidden=true;
+    }
+    if(action==="raw") index=docs.indexOf(current);
+    const showRaw=action==="raw" && current.querySelector("pre").hidden;
+    raw.lastChild.textContent=showRaw?"返回排版":"查看原文";
+    section.querySelectorAll('[data-reader="tab"]').forEach((tab,i)=>tab.setAttribute("aria-pressed",String(i===index)));
+    docs.forEach((doc,i)=>{
+      doc.hidden=i!==index;
+      doc.querySelector("pre").hidden=!showRaw;
+      doc.querySelector(".proof-text").hidden=showRaw;
+    });
+    const doc=docs[index];
+    doc.querySelector(".reader-scroll").scrollTop=0;
+    if(action==="jump") {
+      const heading=doc.querySelector("[data-work-heading]");
+      heading.classList.add("reader-target");
+      heading.scrollIntoView({block:"center"});
+      setTimeout(()=>heading.classList.remove("reader-target"),4000);
+    }
+  }
+  readerFind(section,action==="next");
+}
+document.addEventListener("input",event=>{
+  if(event.target.matches?.(".reader-find input")) readerFind(event.target.closest("#candidate-section-resume"));
+});
+document.addEventListener("keydown",event=>{
+  if(event.target.matches?.(".reader-find input") && ["Enter","Escape"].includes(event.key)) {
+    event.preventDefault();
+    readerAction(event.target.closest("#candidate-section-resume"),event.key==="Enter"?"next":"search");
+  }
+});
 const shadowLabels={MATCH:"可确认满足",NOT_MATCH:"可确认不符",UNKNOWN:"证据不足",CONFLICT:"证据冲突",NOT_EVALUABLE:"暂不可判"};
 const shadowClasses={MATCH:"pass",NOT_MATCH:"fail",UNKNOWN:"unknown",CONFLICT:"conflict",NOT_EVALUABLE:"none"};
 function shadowPanel(row) {
@@ -1120,7 +1238,8 @@ function renderReviewDetail() {
       '<p class="muted candidate-rule">'+escape(policyText(row))+'</p>'+
       candidateChecks(row.official_criteria,task.hard_filters)+
       (row.preference_criteria?.length?'<h4>加分项</h4>'+candidateChecks(row.preference_criteria,task.soft_preferences):'')+'</section>':'')+
-    '</div></div><div class="candidate-proof-grid"><section class="candidate-card candidate-experience">'+timelinePanel(raw,evidence,fragments)+
+    '</div></div><div class="candidate-proof-grid resume-reader"><section class="candidate-card candidate-experience">'+timelinePanel(raw,evidence,fragments,
+      Object.values(row.resume_sources || {}).some(text=>/^\s*(工作经历|工作经验|实习经历)/m.test(text)))+
     '</section><section class="candidate-card" id="candidate-section-resume" tabindex="-1">'+resumePanel(row,fragments)+'</section></div>'+
     '<div class="candidate-proof-grid">'+
     '<section class="candidate-card" id="candidate-section-review" tabindex="-1"><h3>人工复核</h3>'+
@@ -1240,14 +1359,9 @@ document.addEventListener("click",async event=>{
       for(const button of controls.querySelectorAll("button")) button.setAttribute("aria-pressed",String(button.dataset.proofMode===data.proofMode));
       for(const pane of panel.querySelectorAll("[data-proof-pane]")) pane.hidden=pane.dataset.proofPane!==data.proofMode;
     }
-    if(Object.hasOwn(data,"resumeOpen")) {
-      const section=$("#candidate-section-resume");
-      const original=section.querySelector(".proof-disclosure");
-      if(original) {
-        original.open=true;
-        original.scrollIntoView({block:"nearest"});
-        original.querySelector("summary").focus({preventScroll:true});
-      }
+    if(data.reader || Object.hasOwn(data,"resumeOpen")) {
+      await readerAction($("#candidate-section-resume"),data.reader || "raw",Number(data.index));
+      return;
     }
     if(Object.hasOwn(data,"resumeDownload")) {
       const row=reviewState.detail.candidate;
