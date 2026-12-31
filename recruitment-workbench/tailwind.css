@@ -1406,7 +1406,13 @@
 #review-body .proof-switch button[aria-pressed="true"] { background:#2b6d3b; color:#fff; }
 #review-body [data-proof-pane][hidden] { display:none; }
 #review-body .proof-employment, #review-body .proof-disclosure, #review-body .proof-fragment { margin-top:.65rem; border:1px solid #dce5f4; border-radius:10px; background:#f8faff; }
-#review-body .proof-employment { padding:.8rem; }
+#review-body .proof-employment { padding:1rem 1.1rem; background:white; border-color:#dbe8e2; overflow-wrap:anywhere; }
+#review-body .emp-head { display:flex; flex-wrap:wrap; gap:.35rem .8rem; align-items:center; font-size:.95rem; }
+#review-body .emp-head span { color:#147556; font-size:.86rem; font-weight:600; }
+#review-body .emp-period { color:#61726e; font-size:.8rem; font-variant-numeric:tabular-nums; }
+#review-body .proof-duties { margin:.6rem 0 0; padding-left:1.2rem; list-style:disc; }
+#review-body .emp-source { font-size:.75rem; color:#167154; align-self:start; padding:.15rem 0; white-space:nowrap; }
+#review-body .emp-source:hover { text-decoration:underline; }
 #review-body .proof-employment header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.5rem; }
 #review-body .proof-employment dl { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.55rem; margin:.8rem 0; font-size:.84rem; }
 #review-body .proof-employment dl div { display:flex; flex-wrap:wrap; gap:.45rem; }
@@ -1423,7 +1429,8 @@
 #review-body .proof-fragment:focus { outline:2px solid #1c5de5; outline-offset:2px; }
 #review-body .proof-chip, #review-body .proof-number { display:inline-flex; border-radius:7px; padding:.22rem .45rem; background:#e7efff; color:#274979; font-size:.72rem; }
 #review-body .proof-number { border-radius:999px; font-weight:700; color:#1356d5; }
-#review-body .work-quote { padding:.65rem 0; border-top:1px solid #dce5f4; }
+#review-body .work-quote { display:flex; align-items:flex-start; flex-wrap:wrap; gap:.4rem 1rem; margin-top:.75rem; padding:.65rem .85rem; background:#f6faf8; border-left:3px solid #b4dcca; border-radius:0 6px 6px 0; }
+#review-body .proof-employment .work-quote p { flex:1 1 22rem; min-width:0; margin:0; white-space:pre-wrap; font-size:.87rem; color:#31453f; line-height:1.75; }
 #review-body .work-quote p, #review-body .proof-fragment p { line-height:1.55; margin:0 0 .3rem; }
 #review-body .proof-text { margin:.65rem 0 .25rem; white-space:pre-wrap; line-height:1.65; }
 .review-education-summary { width:clamp(10rem, 19vw, 16rem); }

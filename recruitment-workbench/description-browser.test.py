@@ -39,7 +39,7 @@ def exercise(browser, url, desk):
         click("[data-cr-resample]")
         wait("document.querySelector('.cr-pv-label')?.innerText==='待核实'")
         click("[data-cr-apply]")
-        click("[data-cond-save]")
+        wait("!crSaving && !crModal.open")
         wait("!!state.plan?.condition_rules || !!state.plan?.error")
         plan=js("state.plan")
         assert "condition_rules" in plan,plan.get("error")
@@ -63,7 +63,7 @@ def exercise(browser, url, desk):
             wait("document.querySelector('.cr-pv-label')?.innerText==="+repr(expected))
         click('[data-edu="graduation"][value="已毕业"]')
         click("[data-cr-apply]")
-        click("[data-cond-save]")
+        wait("!crSaving && !crModal.open")
         wait("!!state.plan?.condition_rules || !!state.plan?.error")
         assert js("Object.values(state.plan.condition_rules)[0].options.graduation")== "已毕业"
         click('[data-cr-open="core:0"]')
@@ -113,7 +113,7 @@ def exercise(browser, url, desk):
                 samples.append({"candidate_id":expected,"sources":{"resume":captured["payload"]["resume"]},
                                 "capture_status":"complete"})
             click("[data-cr-apply]")
-            click("[data-cond-save]")
+            wait("!crSaving && !crModal.open")
             wait("!!state.plan?.condition_rules || !!state.plan?.error")
             plan=js("state.plan")
             assert "condition_rules" in plan,plan.get("error")
@@ -225,11 +225,12 @@ def exercise(browser, url, desk):
     wait("!!document.querySelector('[data-cr-adopt]')")
     js("window.dialogs=[];window.confirm=window.alert=m=>{dialogs.push(m);return false}")
     click("[data-cr-apply]")
+    wait("!crSaving")
     assert js("!crModal.open && !document.querySelector('#cr-modal').open && !dialogs.length")
     assert js("Object.values(state.conditionRules)[0].ex")==["客服","主播"]
     shot("applied")
     js("window.confirm=()=>true")
-    click("[data-cond-save]")
+    wait("!crSaving && !crModal.open")
     wait("!!crEntries().condition_rules")
     wait("!!state.plan?.condition_rules")
     assert js("Object.values(state.plan.condition_rules)[0].excluded_keywords")==["客服","主播"]
@@ -247,6 +248,7 @@ def exercise(browser, url, desk):
     assert js("crModal.open && !dialogs.length && document.querySelector('.cr-foot-note').innerText.includes('同时')")
     js("""(()=>{const t=document.querySelector('#cr-desc');t.value='平台：天猫；排除：导购';
         t.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('[data-cr-apply]').click()})()""")
+    wait("!crSaving")
     assert js("!crModal.open && !dialogs.length && Object.values(state.conditionRules)[0].ex[0]==='导购'")
     assert js("workspace.runs.every(r=>r.action==='sync')")
     assert not browser.runtime_errors, browser.runtime_errors

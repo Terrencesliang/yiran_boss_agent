@@ -3188,6 +3188,14 @@ class ChromeDebugClient:
         # 无法判断页面标签时保守处理：按「有残留」对待，避免用脏筛选跑一批人
         return result.get("active") is not False
 
+    def sync_recommend_city(self, url_contains: str, enabled: bool, *, verify_only=False) -> bool:
+        if self.mock_dir is not None:
+            return True
+        page = self._select_page(self.list_pages(), url_contains=url_contains)
+        result = self._evaluate_json(page["webSocketDebuggerUrl"],
+                                     build_city_filter_expression(enabled, verify_only), timeout=12)
+        return bool(result and result.get("verified") is True)
+
     def check_recommend_filters(self, url_contains: str, expected: dict[str, str], *, reset=False) -> dict:
         """提交清除后重新打开面板，或核对本次已提交的全部选项。"""
         if self.mock_dir is not None:
@@ -8514,6 +8522,48 @@ def build_apply_recommend_filters_expression(
 
 # BOSS 已应用条件时会在入口追加计数，例如「筛选·4」。
 _FILTER_LABEL_JS = r"/^筛选(?:\s*·\s*\d+)?$/"
+
+
+def build_city_filter_expression(enabled: bool, verify_only: bool) -> str:
+    from boss_agent.task_schema import LOCAL_CITY_FILTER
+
+    return r"""
+(async (wanted, verifyOnly, caption) => {
+  const doc = document.querySelector('iframe[src*="/web/frame/recommend"]')?.contentDocument;
+  const root = () => doc?.querySelector('.head-wrap .trade-entry-warp');
+  const find = selector => root()?.querySelector(selector);
+  const label = () => find('.check-area-bottom-left label.checkbox');
+  const box = () => label()?.textContent.trim() === caption && label().querySelector('input[type=checkbox]');
+  const visible = el => !!el?.getClientRects().length;
+  const open = () => visible(label());
+  const matches = () => box()?.checked === wanted && label().classList.contains('checked') === wanted;
+  const wait = async test => {
+    for (let i=0; i<40; i++) {
+      if (test()) return true;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return false;
+  };
+  const fail = {verified:false};
+  // BOSS 折叠菜单后仍保留复选框，可直接读取，避免重复提交。
+  if (!root()) return {verified: !!doc && !wanted};
+  if (!box() || open()) return fail;
+  if (matches() || verifyOnly) return {verified:matches()};
+  const trigger = find('.trade-entry');
+  if (!visible(trigger)) return fail;
+  trigger.click();
+  try {
+    if (!await wait(open) || !box() || box().disabled) return fail;
+    const confirm = find('.check-area-bottom-right button.confirm-btn');
+    if (!visible(confirm) || confirm.textContent.trim() !== '确认') return fail;
+    if (box().checked !== wanted) label().click();
+    if (!await wait(matches) || confirm.disabled) return fail;
+    confirm.click();
+    return {verified:await wait(() => !open() && matches())};
+  } finally {
+    if (open()) find('.trade-entry')?.click();
+  }
+})(""" + json.dumps(enabled) + ", " + json.dumps(verify_only) + ", " + json.dumps(LOCAL_CITY_FILTER) + ")"
 
 
 def build_recommend_filter_check_expression(reset: bool) -> str:

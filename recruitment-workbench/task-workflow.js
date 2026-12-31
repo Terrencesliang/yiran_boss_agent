@@ -281,14 +281,16 @@ async function startTaskPreview() {
     updatePlanResult();
     throw new Error("筛选条件未确认或已过期，请先重新解析和确认。");
   }
+  const customCount=crVerifySnapshot();
   state.previewSubmitting=true;
   updatePlanResult();
   try {
     const autoGreet=task.action==="greet" && state.autoGreet!==false && workspace.mode==="live";
     const confirmation=autoGreet?"筛选「"+task.job+"」。"+greetingPlanText(task):
       "将按已确认的条件预览「"+task.job+"」，计划检查 "+(task.max_checks ?? 20)+" 位候选人。";
-    if(!await confirmAction(confirmation,autoGreet?"开始筛选并打招呼":"开始预览"))return;
+    if(!await confirmAction(confirmation+(customCount?" 已核验 "+customCount+" 条高级认定规则。":""),autoGreet?"开始筛选并打招呼":"开始预览"))return;
     if(!valid())throw new Error("筛选条件已变化，请重新确认。");
+    crVerifySnapshot();
     const run=await post("/api/runs",{action:"preview",plan_id:snapshot.plan_id,job_id:state.job,...(autoGreet?{auto_greet:true}:{})});
     if(state.plan?.snapshot===snapshot) {
       state.previewRun=run.id;

@@ -1229,8 +1229,10 @@ def _read_model_finding(raw: str, provided: dict[str, tuple[str, int, str]]) -> 
 
 
 def _semantic(rule: Criterion, resume: ResumeEvidence, judge: SemanticJudge | None) -> Finding:
-    if judge is None or not any(resume.sources.values()):
+    if not any(text.strip() for text in resume.sources.values()):
         return Finding(rule.field, rule.value, "UNKNOWN", "简历缺少相关依据")
+    if judge is None:
+        return Finding(rule.field, rule.value, "UNKNOWN", "未启用 AI 语义判断，尚未核验此条件")
     provided_batches = []
     for source, text in resume.sources.items():
         if not text.strip():
@@ -1250,7 +1252,7 @@ def _semantic(rule: Criterion, resume: ResumeEvidence, judge: SemanticJudge | No
             for batch in provided_batches
         ]
     except Exception:
-        return Finding(rule.field, rule.value, "UNKNOWN", "未能提取可核实依据", method="llm")
+        return Finding(rule.field, rule.value, "UNKNOWN", "AI 判断失败或引用无法核验", method="llm")
     evidence = list(dict.fromkeys(
         replace(item, anonymous_candidate_id=resume.anonymous_candidate_id, field=rule.field,
                 capture_status=resume.capture_status)

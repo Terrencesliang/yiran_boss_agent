@@ -297,6 +297,27 @@ def exercise(browser, url):
     browser.until("document.querySelector('#review-body')?.innerText.includes('366 天')")
     browser.js("[...document.querySelectorAll('#review-body h3')].find(e=>e.textContent==='工作经历').scrollIntoView({block:'center'})")
     browser.screenshot("hr-timeline.png")
+    assert browser.js("document.querySelector('.proof-employment .work-quote p').getClientRects().length>0")
+    browser.click('[data-proof-mode="work-evidence"]')
+    browser.until("!document.querySelector('[data-proof-pane=work-evidence]').hidden")
+    browser.click('[data-proof-mode="merged"]')
+    browser.click('.proof-employment .emp-source')
+    browser.until("document.activeElement.id.startsWith('review-ref-')")
+    durations = browser.js("""(()=>{
+      const period=(position,start,end)=>({position,date_windows:{
+        status:"BOUNDED",guaranteed:[start,end],possible:[start,end]}});
+      const rows=[period("销售助理","2024-07-01","2025-02-01"),
+        period("大客户销售","2025-01-01","2026-01-01"),period("天猫运营","2023-07-01","2024-07-01")];
+      const sales={operator:"OR",conditions:[{field:"job_related_requirement",value:"有大客户销售或销售助理经验"}]};
+      const ops={field:"experience_months:天猫运营"};
+      return [{hard_filters:[sales]},{soft_preferences:[ops]},{job:"销售",hard_filters:[{field:"experience_months"}]},
+        {hard_filters:[{field:"hr_experience_months"}]}].map(task=>{
+        const {label,value}=workDuration(task,rows);
+        return [label,value];
+      });
+    })()""")
+    assert durations == [["销售相关工作时长","549 天"], ["运营相关工作时长","366 天"],
+                         ["累计工作时长","915 天"], ["人力资源相关工作时长","无法确认"]]
     browser.click("[data-review-close]")
     for candidate in ("major-standard","major-outside","major-missing","hr-over","hr-only-start","hr-overlap",
                       "fail-and-unknown","or-pass-with-conflict","identity-conflict","major-undefined-scope"):

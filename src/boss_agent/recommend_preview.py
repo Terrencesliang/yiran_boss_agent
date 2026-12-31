@@ -21,7 +21,7 @@ from boss_agent.rule_engine import SemanticJudge, education_modes_by_record
 from boss_agent.resume_model import with_recognized_resume, with_recognized_resume_for_task
 from boss_agent.task_parser import DEGREES
 from boss_agent.task_planner import plan_recruitment_task
-from boss_agent.task_schema import ConditionGroup, Criterion, RecruitmentTask, iter_criteria, validate_boss_page_filters
+from boss_agent.task_schema import LOCAL_CITY_FILTER, ConditionGroup, Criterion, RecruitmentTask, iter_criteria, validate_boss_page_filters
 from boss_agent.task_validator import SENSITIVE
 from boss_agent.shadow_rule_engine import LEGACY_VERSION, VERSION as SHADOW_VERSION, evaluate_shadow
 
@@ -476,21 +476,29 @@ def run_recommend_preview(
                 else:
                     cleared_filters = [{"key": key, "cleared": True, "selectedBefore": values, "remaining": []}
                                        for key, values in (reset.get("before") or {}).items()]
-                if filters and stop_reason is None:
+                panel_filters = filters.copy()
+                local_only = panel_filters.pop(LOCAL_CITY_FILTER, None) == "是"
+                if panel_filters and stop_reason is None:
                     filter_options = {"confirmed_page_filters": True} if "年龄" in planned_task.boss_page_filters else {}
                     result = client.apply_recommend_filters(
-                        job_title="", city="", filters=filters, url_contains=url_contains,
+                        job_title="", city="", filters=panel_filters, url_contains=url_contains,
                         operation_delay_seconds=operation_delay, max_filter_retries=max_filter_retries,
                         **filter_options,
                     )
                     if result.get("filterVerificationPassed") is not True or result.get("resultVerificationPassed") is False:
                         stop_reason = "page_filters_unverified"
+                if stop_reason is None:
+                    filter_checks["city"] = client.sync_recommend_city(url_contains, local_only)
+                    if not filter_checks["city"]:
+                        stop_reason = "page_filters_unverified"
                 if stop_reason is None and client.wait_for_recommend_results_stable(url_contains).get("stable") is not True:
                     stop_reason = "recommend_results_unstable"
                 if stop_reason is None:
-                    final = client.check_recommend_filters(url_contains, filters)
+                    final = client.check_recommend_filters(url_contains, panel_filters)
                     filter_checks["final"] = final.get("verified") is True
-                    if not filter_checks["final"]:
+                    if filter_checks["final"]:
+                        filter_checks["city"] = client.sync_recommend_city(url_contains, local_only, verify_only=True)
+                    if not filter_checks["final"] or not filter_checks["city"]:
                         stop_reason = "page_filters_unverified"
                 if stop_reason is None:
                     llm_executor: ThreadPoolExecutor | None = None

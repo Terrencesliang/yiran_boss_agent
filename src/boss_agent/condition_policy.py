@@ -317,4 +317,4 @@ def evaluate_presence(sources, policy, text, model, field="experience_presence",
             return unknown("简历内容不完整，需核实其他经历")
         return Finding(field, text, status, reason, evidence, method="experience_presence_ai")
     except Exception:
-        return unknown("AI 判定或原文校验未通过，请核实实际职责")
+        return unknown("AI 判断失败或原文校验未通过，请核实实际职责")

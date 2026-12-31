@@ -370,6 +370,9 @@ class Handler(BaseHTTPRequestHandler):
             task = replace(task, job=job, boss_page_filters=validate_boss_page_filters(payload.get("boss_page_filters", {})))
             # 条件级自定义认定规则（按 condition_id 绑定到前端每条条件）：只做结构校验，不改判定逻辑
             condition_rules = workspace.condition_rules(payload.get("condition_rules"))
+            if payload.get("condition_rules") and (not payload.get("condition_map") or
+                    set(condition_rules) != set(payload["condition_rules"])):
+                raise ValueError("高级认定规则未生效，请检查规则内容和条件关联")
             task = workspace.absorb_unresolved(
                 task,
                 payload.get("bonus_lines") or (),

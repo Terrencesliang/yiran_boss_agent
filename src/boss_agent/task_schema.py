@@ -45,7 +45,10 @@ def _graduation_years():
     return (f"{year}年毕业", f"{year+1}年毕业", f"{year+1}年后毕业")
 
 
+LOCAL_CITY_FILTER = "仅推荐期望城市为本城市的牛人"
+
 BOSS_PAGE_FILTERS = {
+    LOCAL_CITY_FILTER: ("是",),
     "年龄": (),
     "活跃度": ("刚刚活跃", "今日活跃", "3日内活跃", "本周活跃", "本月活跃"),
     "性别": ("男", "女"),

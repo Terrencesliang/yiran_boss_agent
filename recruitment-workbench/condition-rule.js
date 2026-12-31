@@ -1,7 +1,7 @@
 
 /* 单条条件的高级认定规则：稳定 condition_id、规则存取、摘要、弹窗与预览。
    规则按 condition_id 绑定到每条条件，不依赖下标/文本/排序；
-   真正持久化发生在主表单「保存筛选设置」后（写快照 + 岗位要求）。 */
+   应用高级规则时同步保存岗位要求，重新解析后核验快照。 */
 
 // 生成稳定 ID（同一份表单内唯一）
 function crNewId() {
@@ -460,7 +460,7 @@ function crOpenModal(id, text, category) {
   crRenderModal();
 }
 function crCloseModal(force) {
-  if (!crModal.open) return;
+  if (!crModal.open || (crSaving && !force)) return;
   if (!force && JSON.stringify(crModal.draft) !== crModal.baseline) {
     if (typeof window.confirm === "function" && !window.confirm("当前条件的高级认定规则有未应用的修改，确定放弃并关闭？")) return;
   }
@@ -470,7 +470,9 @@ function crCloseModal(force) {
   const dlg = document.querySelector("#cr-modal");
   if (dlg) dlg.close();
 }
-function crApplyDraft() {
+let crSaving=false;
+async function crApplyDraft() {
+  if(crSaving)return;
   if (!crModal.draft) return;
   crParseNow();
   const d=structuredClone({...crModal.draft,...crModal.proposal});
@@ -501,13 +503,25 @@ function crApplyDraft() {
     if(conflict.length)return invalid("「"+conflict[0]+"」同时被认定和排除，请修改后应用");
     d.ver=(crRuleFor(crModal.id)?.ver||0)+1;
   }
+  const previous=crRuleFor(crModal.id);
   crRuleSet(crModal.id, d.en ? d : null);
   const row=condRows(crModal.category).find(r=>r.condition_id===crModal.id);
+  const oldText=row.recognizedText;
   row.recognizedText=row.text;
-  state.condNote="已应用到本条，保存筛选设置后生效";
-  document.querySelector("#requirements-slot").innerHTML=requirementsEditor(activePolicyMode());
-  crRefreshFoot();
-  crCloseModal(true);
+  const dialog=document.querySelector("#cr-modal");
+  crSaving=true;
+  dialog.inert=true;
+  try {
+    if(!await crSaveSettings())throw Error("保存已取消，认定规则未生效");
+    crCloseModal(true);
+  } catch(error) {
+    row.recognizedText=oldText;
+    crRuleSet(crModal.id,previous);
+    invalid("认定规则未生效，请重试。"+error.message);
+  } finally {
+    crSaving=false;
+    dialog.inert=false;
+  }
 }
 function crResetDraft() {
   crResetParser(false);
@@ -693,9 +707,9 @@ function crRenderModal() {
     "</div>" +
     '<div class="cr-foot">' +
       '<button type="button" class="cr-ghost" data-cr-reset>⟲ 恢复默认</button>' +
-      '<div class="cr-foot-right"><span class="cr-foot-note">仅修改当前条件，保存筛选设置后生效</span>' +
+      '<div class="cr-foot-right"><span class="cr-foot-note">应用时将一并保存当前岗位的筛选设置</span>' +
         '<button type="button" class="cr-btn" data-cr-close>取消</button>' +
-        '<button type="button" class="cr-btn is-primary" data-cr-apply>应用到本条</button></div>' +
+        '<button type="button" class="cr-btn is-primary" data-cr-apply>应用并保存</button></div>' +
     "</div>";
   if(crAbility(crModal.text)){
     dlg.querySelector(".cr-card-head h3").textContent="哪些证据能证明能力？";
@@ -986,6 +1000,29 @@ function crCommittedRules(){
   }
   return rules;
 }
+function crVerifySnapshot(){
+  const intended=crAllRules(), saved=crCommittedRules();
+  const rules=state.plan?.parsing_metadata?.condition_rules || state.plan?.condition_rules || {};
+  const ids=new Set([...Object.keys(intended),...Object.keys(saved),...Object.keys(rules)]);
+  for(const id of ids){
+    const rule=intended[id], applied=rules[id];
+    if(crSaving || !rule || !saved[id] || !applied?.enabled || applied.version!==rule.ver ||
+       applied.description!==rule.desc.trim() || applied.mode!==rule.mode ||
+       (applied.kind || "experience")!==(rule.kind || "experience") ||
+       JSON.stringify(applied.excluded_keywords)!==JSON.stringify(rule.ex) ||
+       JSON.stringify(applied.adjacent_keywords)!==JSON.stringify(rule.adj) ||
+       applied.dimensions?.length!==rule.dims.length || rule.dims.some((dim,i)=>{
+         const actual=applied.dimensions[i];
+         return actual.name!==dim.name.trim() || actual.requirement!==dim.req ||
+           JSON.stringify(actual.concepts)!==JSON.stringify(dim.concepts) ||
+           JSON.stringify(actual.aliases)!==JSON.stringify(dim.aliases);
+       }) ||
+       JSON.stringify(crNormalize({[id]:saved[id]})[id])!==JSON.stringify(rule))
+      throw Error("高级认定规则未生效，请保存筛选设置并重新确认。");
+  }
+  if(crSaving)throw Error("正在保存认定规则，请稍后重试。");
+  return ids.size;
+}
 function crFootCount(){
   const ids=[...(state.matrixCore||[]),...(state.matrixBonus||[])].filter(r=>r.text.trim()&&crRuleFor(r.condition_id));
   return '<span class="cond-dot is-core"></span> 已自定义 '+ids.length+' 条认定规则';
@@ -1012,12 +1049,12 @@ async function crSaveSettings(){
   if(Object.keys(crEntries().condition_rules||{}).some(id=>!snap.condition_rules[id]) &&
       !confirm("保存后将移除不再关联的原认定规则。确认继续吗？"))return;
   const saved=await post("/api/job-requirements",{job_id:job,expected_version:state.requirementVersion??crEntries().version??0,...snap});
-  await refreshWorkspace(false);
-  if(state.job!==job)return;
+  if(state.job!==job)return true;
   workspace.job_requirements[requirementsKey(job)]=saved;
   applyJobRequirementsToTasks(job,saved,"已保存筛选设置 · v"+saved.version);
   state.condNote="已保存筛选设置 · v"+saved.version;
   crRefreshFoot();
+  return true;
 }
 document.addEventListener("click",async event=>{
   const btn=event.target.closest("[data-cond-save]");

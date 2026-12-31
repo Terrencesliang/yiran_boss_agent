@@ -349,7 +349,11 @@ function bossPageFilterEditor() {
     '<span id="boss-filter-badge" class="task-filter-badge'+(count?' is-active':'')+'">'+(count?'已选 '+count+' 项':'未设置')+
     '</span><i class="task-chevron" aria-hidden="true"></i></span></summary>'+
     '<div class="task-filter-body"><p class="task-filter-note">选项需要 BOSS 账号具备相应权限，开始筛选前会核验所选条件。</p>'+
-    '<div class="task-filter-grid">'+options.filter(([key])=>(key!=="专业" || !majorEditor) && key!=="只看第一学历").map(([key,values])=>'<label>'+escape(key)+
+    (workspace.boss_page_filter_options["仅推荐期望城市为本城市的牛人"]?
+      '<label class="check"><input type="checkbox" data-boss-page-filter="仅推荐期望城市为本城市的牛人" value="是" '+
+      (state.bossPageFilters["仅推荐期望城市为本城市的牛人"]==="是"?"checked":"")+
+      '><span>仅推荐期望城市为本城市的牛人</span></label>':"")+
+    '<div class="task-filter-grid">'+options.filter(([key])=>(key!=="专业" || !majorEditor) && key!=="只看第一学历" && key!=="仅推荐期望城市为本城市的牛人").map(([key,values])=>'<label>'+escape(key)+
       (key==="年龄"?'<input data-boss-page-filter="年龄" type="text" maxlength="5" pattern="[0-9]{2}-[0-9]{2}" '+
         'placeholder="不限，例如 25-35" value="'+escape(state.bossPageFilters[key] || "")+'"></label>':
       '<select data-boss-page-filter="'+escape(key)+'"><option value="">不限</option>'+
@@ -1143,7 +1147,8 @@ content.addEventListener("change",event=>{
   }
   const bossFilter=event.target.dataset.bossPageFilter;
   if(bossFilter) {
-    if(event.target.value)state.bossPageFilters[bossFilter]=event.target.value;
+    const value=event.target.type==="checkbox" && !event.target.checked?"":event.target.value;
+    if(value)state.bossPageFilters[bossFilter]=value;
     else delete state.bossPageFilters[bossFilter];
     if(bossFilter==="院校") {
       const row=document.querySelector(".boss-first-degree");

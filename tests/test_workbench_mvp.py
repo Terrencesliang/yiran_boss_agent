@@ -26,6 +26,23 @@ def test_demo_blocks_platform_actions_and_forces_local_parser(http, monkeypatch)
     assert not parsed["plan"]["blockers"] and parsed["task"]["max_checks"] == 30
 
 
+def test_preview_semantic_judge_requires_live_configuration(http, monkeypatch):
+    from boss_agent import resume_agent
+    from boss_agent.task_schema import Criterion
+    _, desk, _, _ = http
+    monkeypatch.setenv("BOSS_AGENT_LLM_MODEL", "fixture")
+    monkeypatch.setenv("BOSS_AGENT_LLM_API_KEY", "fixture")
+    assert desk.preview_semantic_judge() is None
+    monkeypatch.setattr(desk, "mock_dir", None)
+    monkeypatch.setattr(desk, "demo", False)
+    monkeypatch.setattr(resume_agent, "_request_json_completion", lambda **kw: kw["model"])
+    assert desk.preview_semantic_judge()(Criterion("job_related_requirement", "verify", "销售经验", "销售经验"),
+                                         {"dom": "销售助理"}) == "fixture"
+    monkeypatch.delenv("BOSS_AGENT_LLM_API_KEY")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert desk.preview_semantic_judge() is None
+
+
 def test_restore_snapshot_is_read_only_and_rejects_other_sessions(http):
     call, desk, _, _ = http
     desk.operation("safe-sync","sync",{})

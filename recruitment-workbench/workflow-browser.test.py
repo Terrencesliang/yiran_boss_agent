@@ -219,6 +219,7 @@ def exercise(browser, url, desk):
     browser.click("[data-repeat-preview]")
     browser.until("Boolean(document.querySelector('[data-run-plan]'))")
     browser.js("document.querySelector('[data-boss-page-filter]').closest('details').open=true")
+    browser.click('[data-boss-page-filter="仅推荐期望城市为本城市的牛人"]')
     browser.choose('[data-boss-page-filter="活跃度"]', "今日活跃")
     browser.choose('[data-boss-page-filter="性别"]', "女")
     browser.js("""(()=>{ const age=document.querySelector('[data-boss-page-filter="年龄"]');
@@ -240,6 +241,7 @@ def exercise(browser, url, desk):
     repeat_report = json.loads((desk.directory / f"{repeat_id}-preview.json").read_text(encoding="utf-8"))
     assert repeat_report["max_checks"] == repeat_report["summary"]["checked"] == 12
     assert repeat_report["page_filters"]["活跃度"] == "今日活跃"
+    assert repeat_report["page_filters"]["仅推荐期望城市为本城市的牛人"] == "是"
     assert repeat_report["page_filters"]["年龄"] == "25-35"
     assert repeat_report["page_filters"]["性别"] == "女"
     assert repeat_report["page_filters"]["专业"] == "电子信息类,计算机类"

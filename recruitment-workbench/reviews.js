@@ -735,25 +735,22 @@ function switches(group,options) {
   return '<div class="proof-switch" role="group" aria-label="'+group+'">'+options.map(([key,label],i)=>
     '<button type="button" data-proof-mode="'+key+'" aria-pressed="'+(i===0)+'">'+label+'</button>').join("")+'</div>';
 }
-function experienceItem(group,fragments) {
+function experienceItem(group) {
   const {row,parts}=group;
-  const sources=[...new Set(parts.map(ref=>ref.source_type))];
   const period=[row.start_date,row.end_date].filter(Boolean).join(" – ");
-  const company=row.company || "";
-  const position=row.position || "";
-  const head=[
-    company?'<strong class="emp-company">'+escape(company)+'</strong>':'<strong class="emp-company missing">公司未提取</strong>',
-    position?'<span class="emp-meta">'+escape(position)+'</span>':"",
-    period?'<span class="emp-meta">'+escape(period)+'</span>':"",
-  ].filter(Boolean).join("");
-  return '<article class="proof-employment'+(group.pending?" is-pending":"")+'"><header>'+
-    '<div class="emp-head">'+head+'</div>'+
-    (sources.length?'<span class="proof-chip">来源 · '+escape(sources.map(sourceLabel).join(" / "))+'</span>':'')+'</header>'+
-    (row.responsibilities?.length && !group.pending?'<h4>提取的职责</h4><ul class="proof-duties">'+
-      row.responsibilities.map(text=>'<li>'+escape(text)+'</li>').join("")+'</ul>':'')+
-    (parts.length?'<details class="proof-disclosure"><summary>工作相关原文（'+parts.length+' 段）</summary>'+
-      parts.map(ref=>'<div class="work-quote"><p>'+escape(ref.quote)+'</p>'+
-        refLinks([ref.ids[0]],fragments)+'</div>').join("")+'</details>':'')+'</article>';
+  const duties=(row.responsibilities || []).filter(text=>!parts.some(ref=>ref.quote?.includes(text)));
+  const quotes=parts.map(ref=>{
+    const id=ref.ids.find(key=>row.evidence_ids?.includes(key)) || ref.ids[0];
+    return '<div class="work-quote"><p>'+escape(ref.quote || "原文暂不可用")+'</p>'+
+      '<button type="button" class="emp-source" data-review-ref="'+escape(id)+'" data-source="'+
+      escape(ref.source_type)+'" title="定位到简历原文">'+escape(sourceLabel(ref.source_type))+' · 定位原文 ↗</button></div>';
+  }).join("");
+  return '<article class="proof-employment"><header><div class="emp-head"><strong>'+
+    escape(row.company || (group.pending?"待补充的工作经历":"公司未提取"))+'</strong>'+
+    (row.position?'<span>'+escape(row.position)+'</span>':"")+'</div>'+
+    (period?'<span class="emp-period">'+escape(period)+'</span>':"")+'</header>'+
+    (duties.length?'<ul class="proof-duties">'+duties.map(text=>'<li>'+escape(text)+'</li>').join("")+'</ul>':"")+
+    (quotes || (duties.length?"":'<p class="proof-text">暂无可展示的工作原文。</p>'))+'</article>';
 }
 function readerIcon(name) {
   const paths={
@@ -768,8 +765,83 @@ function readerIcon(name) {
   };
   return '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[name]+'"/></svg>';
 }
-function timelinePanel(data,evidence,fragments,hasWorkText) {
-  const timeline=data.hr_timeline;
+// 按运行时的条件快照统计，仅用于详情展示，不改变筛选结论。
+function workScopes(task) {
+  const scopes=new Set();
+  function visit(rule) {
+    if(!rule || /^(NOT|not_in|exclude|neq)$/i.test(rule.operator))return;
+    if(rule.conditions)return rule.conditions.forEach(visit);
+    const field=rule.field || "";
+    if(field==="hr_experience_months")return scopes.add("人力资源");
+    if(field.startsWith("experience_months:")) {
+      const scope=field.slice("experience_months:".length).replace(/相关$/,"");
+      return scopes.add(/^(HR|人事)$/i.test(scope)?"人力资源":scope);
+    }
+    if(!["job_related_requirement","job_related_preference","industry_experience","product_category"].includes(field))return;
+    const text=String(typeof rule.value==="string" || Array.isArray(rule.value)?rule.value:rule.source || "").replace(/\s+/g,"").split(/不考虑|不予考虑|排除|不包括|不计入|不要|行业差距/)[0];
+    if(/无需|不限经验|经验不限|无经验|不要求|不限行业|行业不限|不限专业/.test(text))return;
+    if(field==="industry_experience" || field==="product_category") {
+      text.split(/[,，、/]|或者?/).filter(Boolean).forEach(v=>scopes.add(v.replace(/(?:行业)?经验$/,"")));
+      return;
+    }
+    if(!/经验|经历|从事|做过|负责过|背景|年限/.test(text))return;
+    const roles=text.match(/(?:TOB|B2B|大客户|KA|渠道|企业|电商)?销售(?:助理|支持)?|(?:天猫|淘宝|京东|电商|抖音|店铺|直播|新媒体)?运营|人力资源|人事|HR\b|招聘|客服|财务|会计|设计|采购|行政|市场推广|快消品?/gi);
+    if(roles)roles.forEach(v=>scopes.add(/^(人事|HR)$/i.test(v)?"人力资源":v));
+    else {
+      const term=text.match(/^(?:具备|拥有|有过?|从事过?)?(?:\d+年(?:以上)?)?([^，。]{2,16}?)(?:相关)?(?:工作)?(?:经验|经历)/)?.[1];
+      if(term && !/^(工作|相关|岗位|行业|实际|实习|同类|类似|不限|专业)$/.test(term))scopes.add(term);
+    }
+  }
+  [...(task.hard_filters || []),...(task.soft_preferences || [])].forEach(visit);
+  return [...scopes].filter(Boolean);
+}
+
+function workDuration(task,rows,evidence={}) {
+  const scopes=workScopes(task);
+  const label=!scopes.length?"累计工作时长":
+    (scopes.every(s=>s.includes("销售"))?"销售":scopes.every(s=>s.includes("运营"))?"运营":
+      scopes.length===1?scopes[0]:"岗位")+"相关工作时长";
+  const normalize=v=>String(v).replace(/\s+/g,"").toUpperCase().replace(/B2B|对公|企业客户/g,"TOB").replace(/KA销售/g,"大客户销售");
+  function matches(row,scope) {
+    if(scope==="人力资源")return row.hr_relevance==="CONFIRMED";
+    // 部分 OCR 记录只保留了带职位的原文，限定在该段引用内，去掉公司名。
+    const quotes=(row.evidence_ids || []).map(id=>evidence[id]?.quote || "")
+      .map(v=>v.replace(row.company || "","").replace(/^.*?(?:有限公司|集团|事务所)/gm,""));
+    const terms=[row.position,...(row.responsibilities || []),...quotes].filter(Boolean)
+      .flatMap(v=>normalize(v).split(/[，。；\n]/)).filter(v=>!/(?:未参与|没有|不含|未涉及|无相关|协助招聘|招聘岗位|未负责|不负责|并非|仅了解|未从事|期望|求职意向)/.test(v));
+    const target=normalize(scope);
+    if(!target)return false;
+    return terms.some(v=>v.includes(target) ||
+      (target==="TOB销售" && /TOB/.test(v) && /销售|签约|客户开发/.test(v)) ||
+      (target==="电商运营" && /(?:天猫|淘宝|京东|拼多多)运营/.test(v)));
+  }
+  const windows=[];
+  let incomplete=false;
+  for(const row of rows) {
+    if(scopes.length && !scopes.some(s=>matches(row,s)))continue;
+    const dates=row.date_windows;
+    if(row.conflicts?.length || !dates?.guaranteed || dates.status!=="BOUNDED") {
+      incomplete=true;
+      continue;
+    }
+    const [start,end]=dates.guaranteed.map(v=>Date.parse(v));
+    if(!(start<end)){incomplete=true;continue;}
+    if(dates.possible?.join()!==dates.guaranteed.join())incomplete=true;
+    windows.push([start,end]);
+  }
+  let last=-Infinity,days=0;
+  for(const [start,end] of windows.sort((a,b)=>a[0]-b[0])) {
+    days+=Math.max(0,end-Math.max(start,last))/86400000;
+    last=Math.max(last,end);
+  }
+  const scopeNote=scopes.length?"按「"+scopes.join("、")+"」匹配职位和职责。":"未限定相关经验，统计全部任职记录。";
+  const note=scopeNote+(days?"重叠日期只计一次。"+(incomplete?"仅计入可确认的天数。":""):
+    "缺少可核算的任职记录，总时长无法确认。");
+  return {label,value:days?(incomplete?"至少 ":"")+days+" 天":"无法确认",note};
+}
+
+function timelinePanel(data,evidence,fragments,task,hasWorkText) {
+  const duration=workDuration(task,data.experiences || [],evidence);
   const rows=[...(data.experiences || [])].sort((a,b)=>String(b.start_date || "").localeCompare(String(a.start_date || "")));
   const ids=new Set(rows.flatMap(row=>row.evidence_ids));
   const parts=fragments.filter(ref=>ref.ids.some(id=>ids.has(id)));
@@ -785,14 +857,12 @@ function timelinePanel(data,evidence,fragments,hasWorkText) {
   }
   return '<div class="proof-panel-head"><h3>'+readerIcon('work')+'工作经历</h3><details class="proof-rule"><summary>'+readerIcon('help')+'提取规则说明</summary>'+
     '<p>从页面和 OCR 文字提取公司、岗位、任职日期和职责。缺少任职信息的原文归在待补充组，每段仍保留出处。</p></details></div>'+
-    (rows.length?'<div class="proof-duration"><div><span>人力资源相关工作时长</span><strong>'+
-      (timeline?.confirmed_hr_days>0?escape(timeline.confirmed_hr_days)+" 天":"无法确认")+'</strong></div><p>'+
-      (timeline?.confirmed_hr_days>0?"已累计有日期依据的相关经历"+(timeline.has_unknown_upper_bound?"，总时长无法确认。":"。"):
-        "本次未核实到人力资源工作时长"+(timeline?.has_unknown_upper_bound?"，总时长无法确认。":"。"))+
-      (parts.length && !(timeline?.confirmed_hr_days>0)?"已找到 "+parts.length+" 段工作相关证据。":"")+'</p></div>'+
+    '<div class="proof-duration"><div><span>'+escape(duration.label)+'</span><strong>'+
+    escape(duration.value)+'</strong></div><p>'+escape(duration.note)+'</p></div>'+
+    (rows.length?
     '<div class="proof-panel-head"><h4>工作经历 <small>（'+parts.length+' 段证据）</small></h4>'+
     switches("工作经历查看方式",[["merged","按任职归组 "+groups.length],["work-evidence","按证据查看 "+parts.length]])+'</div>'+
-    '<div data-proof-pane="merged">'+groups.map(group=>experienceItem(group,evidence)).join("")+'</div>'+
+    '<div data-proof-pane="merged">'+groups.map(experienceItem).join("")+'</div>'+
     '<div data-proof-pane="work-evidence" hidden>'+parts.map(ref=>'<article class="proof-fragment"><p>'+escape(ref.quote)+'</p><small>'+
       escape(sourceLabel(ref.source_type)+" · "+offsets(ref))+'</small>'+refLinks([ref.ids[0]],evidence)+'</article>').join("")+'</div>':
       '<div class="reader-alert">'+readerIcon("info")+'<span>'+(hasWorkText?'暂未提取到结构化工作经历，可在简历原文中核对。':'未取得工作经历正文。')+'</span>'+
@@ -1242,7 +1312,7 @@ function renderReviewDetail() {
       '<p class="muted candidate-rule">'+escape(policyText(row))+'</p>'+
       candidateChecks(row.official_criteria,task.hard_filters)+
       (row.preference_criteria?.length?'<h4>加分项</h4>'+candidateChecks(row.preference_criteria,task.soft_preferences):'')+'</section>':'')+
-    '</div></div><div class="candidate-proof-grid resume-reader"><section class="candidate-card candidate-experience">'+timelinePanel(raw,evidence,fragments,
+    '</div></div><div class="candidate-proof-grid resume-reader"><section class="candidate-card candidate-experience">'+timelinePanel(raw,evidence,fragments,task,
       Object.values(row.resume_sources || {}).some(text=>/^\s*(工作经历|工作经验|实习经历)/m.test(text)))+
     '</section><section class="candidate-card" id="candidate-section-resume" tabindex="-1">'+resumePanel(row,fragments)+'</section></div>'+
     '<div class="candidate-proof-grid">'+

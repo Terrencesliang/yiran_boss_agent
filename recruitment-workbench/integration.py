@@ -40,7 +40,7 @@ from boss_agent.resume_model import with_recognized_resume, with_recognized_resu
 from boss_agent.rule_engine import extract_resume_evidence
 from boss_agent.semantic_task_parser import parse_task_with_metadata
 from boss_agent.task_planner import plan_recruitment_task
-from boss_agent.resume_agent import _request_json_completion
+from boss_agent.resume_agent import _request_json_completion, judge_project_evidence
 from boss_agent.scoring import score_conversation
 from boss_agent.task_parser import parse_recruitment_task
 # 导入筛选任务与条件模型
@@ -347,6 +347,14 @@ class Workbench:
     def experience_model(self):
         return os.getenv("BOSS_AGENT_LLM_MODEL") if not self.mock_dir else None
 
+    def preview_semantic_judge(self):
+        if self.demo or self.mock_dir is not None or self.model_only:
+            return None
+        model = self.experience_model()
+        if model and (os.getenv("BOSS_AGENT_LLM_API_KEY") or os.getenv("OPENAI_API_KEY")):
+            return partial(judge_project_evidence, model=model)
+        return None
+
     def preview_condition(self, payload):
         from datetime import date
         from boss_agent import experience_policy as xp
@@ -420,6 +428,18 @@ class Workbench:
         if remaining:
             raise ValueError("自定义规则无法唯一关联，请拆分复合条件或区分重复条件后重新确认")
         return result
+
+    @staticmethod
+    def verify_condition_snapshot(task, metadata):
+        declared = metadata.get("condition_rules") or {}
+        active = (metadata.get("experience_policy") or {}).get("conditions") or {}
+        rows = [*task.hard_filters, *task.soft_preferences]
+        if declared != active:
+            raise ValueError("高级认定规则未生效，确认版本与执行版本不一致")
+        for cid, rule in declared.items():
+            bound = [item for item in rows if getattr(item, "condition_id", None) == cid]
+            if not rule.get("enabled") or len(bound) != 1:
+                raise ValueError("高级认定规则未生效，请重新关联筛选条件")
 
     @staticmethod
     def _sanitize_condition_rules(payload):
@@ -1762,6 +1782,7 @@ class Workbench:
                 audit["run_id"] = identifier
                 audit["execution_mode"] = "confirmed_snapshot"
                 def verify_execution(prepared, plan, filters, budget):
+                    self.verify_condition_snapshot(prepared, row["metadata"])
                     if digest(prepared.to_dict()) != row["task_hash"]:
                         raise ValueError("执行规则与确认规则不一致")
                 options = {"expected_job_id": row["job"]["source_identity"], "on_prepared": verify_execution}
@@ -1782,6 +1803,9 @@ class Workbench:
                     options = {"expected_job_id": record["source_identity"]}
             if self.shadow_preview:
                 options["shadow_evaluation"] = True
+            # 普通 verify 条件使用与 CLI 相同的语义核验，已绑定的高级规则仍由排名引擎优先执行。
+            if audit and (judge := self.preview_semantic_judge()):
+                options["judge"] = judge
             if audit and self.model_only:
                 options["resume_model"] = self.recognize_resume
             elif audit and self.mock_dir is None and os.environ.get("BOSS_EDUCATION_AI_ENABLED", "").lower() in {"1", "true", "yes"}:

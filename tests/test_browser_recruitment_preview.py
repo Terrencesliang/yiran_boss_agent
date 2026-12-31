@@ -305,13 +305,22 @@ globalThis.document = {defaultView:style, documentElement:{}, querySelector:() =
     if minimize:
         assert all(set(item) == {"candidateId", "candidateName"} for item in data["candidates"])
 
-@pytest.mark.parametrize("failure", ["reset", "apply", "final", None])
+@pytest.mark.parametrize("failure", ["reset", "apply", "city", "final", "city_check", None])
 def test_reset_apply_and_verify_before_capture(tmp_path, monkeypatch, failure):
     write_mock_data(tmp_path, [{"candidateId": "a", "candidateName": "示例"}],
                     {"a": detail("a", "学历：本科\n工作经验：3年")})
     client = ChromeDebugClient("http://localhost", tmp_path)
-    task = replace(parse_recruitment_task("岗位：设计师，本科"), boss_page_filters={"活跃度": "今日活跃"})
+    task = replace(parse_recruitment_task("岗位：设计师，本科"), boss_page_filters={
+        "活跃度": "今日活跃", "仅推荐期望城市为本城市的牛人": "是"})
     calls = []
+
+    def city(url, enabled, *, verify_only=False):
+        assert enabled
+        stage = "city_check" if verify_only else "city"
+        calls.append(stage)
+        return stage != failure
+
+    monkeypatch.setattr(client, "sync_recommend_city", city)
 
     def check(url, expected, *, reset=False):
         stage = "reset" if reset else "final"
@@ -324,6 +333,7 @@ def test_reset_apply_and_verify_before_capture(tmp_path, monkeypatch, failure):
 
     def apply(**kwargs):
         calls.append("apply")
+        assert "仅推荐期望城市为本城市的牛人" not in kwargs["filters"]
         assert kwargs["filters"]["活跃度"] == "今日活跃"
         return {"filterVerificationPassed": failure != "apply"}
 
@@ -333,7 +343,7 @@ def test_reset_apply_and_verify_before_capture(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(client, "apply_recommend_filters", apply)
     monkeypatch.setattr(client, "capture_recommend_candidates", capture)
     result = run_recommend_preview(client, task, default_max_checks=1)
-    stages = ["reset", "apply", "final"]
+    stages = ["reset", "apply", "city", "final", "city_check"]
     assert calls == (stages[:stages.index(failure)+1] if failure else stages)
     assert capture.called is (failure is None)
     assert result["summary"]["checked"] == (0 if failure else 1)
@@ -529,7 +539,7 @@ def test_page_without_declared_major_filter_clears_leftover_major_before_collect
     task = parse_recruitment_task("岗位：设计师，本科")
     result = run_recommend_preview(client, task, default_max_checks=1)
     assert calls == [(True, {}), (False, result["page_filters"])]
-    assert result["page_filter_checks"] == {"reset": True, "final": True}
+    assert result["page_filter_checks"] == {"reset": True, "final": True, "city": True}
     assert result["stop_reason"] != "existing_page_filters_require_reset"
     assert result["cleared_page_filters"] == [{"key": "专业", "cleared": True, "selectedBefore": ["计算机类"], "remaining": []}]
 
