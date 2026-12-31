@@ -1,0 +1,70 @@
+{
+  "job": "电商人事AI助理 _ 深圳 5-7K",
+  "hard_filters": [
+    {
+      "field": "major_group",
+      "operator": "equals",
+      "value": "计算机类",
+      "source": "计算机类专业"
+    },
+    {
+      "field": "education_mode",
+      "operator": "equals",
+      "value": "full_time",
+      "source": "全日制本科"
+    },
+    {
+      "field": "education_level",
+      "operator": "equals",
+      "value": "bachelor",
+      "source": "全日制本科"
+    },
+    {
+      "field": "hr_experience_months",
+      "operator": "between",
+      "value": [
+        0,
+        12
+      ],
+      "source": "人力资源经验不超过12个月"
+    },
+    {
+      "field": "graduation_year",
+      "operator": "one_of",
+      "value": [
+        2025,
+        2026
+      ],
+      "source": "25届26届应届生"
+    }
+  ],
+  "soft_preferences": [
+    {
+      "field": "major",
+      "operator": "one_of",
+      "value": [
+        "人工智能",
+        "计算机科学与技术"
+      ],
+      "source": "最好是人工智能，计算机科学与技术"
+    },
+    {
+      "field": "hands_on_tools",
+      "operator": "has_any",
+      "value": [
+        "WorkBuddy",
+        "Agent"
+      ],
+      "source": "WorkBuddy、Agent实操经验优先"
+    }
+  ],
+  "max_checks": null,
+  "target_success_count": 10,
+  "action": "greet",
+  "ambiguous_fields": [],
+  "unsupported_conditions": [],
+  "platform": "boss_zhipin",
+  "entry_page": "recommend",
+  "approval_required": true,
+  "dry_run": true
+}

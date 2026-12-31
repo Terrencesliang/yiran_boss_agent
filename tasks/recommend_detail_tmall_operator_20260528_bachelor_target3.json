@@ -1,0 +1,17 @@
+{
+  "endpoint": "http://127.0.0.1:9222",
+  "urlContains": "/web/chat/recommend",
+  "jobTitle": "天猫运营",
+  "filters": {
+    "年龄": "28-35",
+    "薪资": "10-20k",
+    "经验要求": "3-5年",
+    "学历": "本科"
+  },
+  "criteria": "有3年天猫电商经验",
+  "targetResumes": 3,
+  "maxGreetings": 3,
+  "operationDelaySeconds": 2,
+  "maxFilterRetries": 2,
+  "reportPath": "reports/recommend_detail_tmall_operator_20260528_bachelor_target3.xlsx"
+}

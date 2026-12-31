@@ -26,7 +26,26 @@ def exercise(browser, url, desk):
     click("[data-sync-task]")
     wait("document.querySelector('#job').options.length===3")
     browser.choose("#job", js("document.querySelector('#job').options[1].value"))
-    if os.getenv("VERIFY_SYNTHETIC_AI")=="1":
+    if os.getenv("VERIFY_EDUCATION")=="1":
+        fill(".cond-text","全日制大专及以上学历")
+        click('[data-cr-open="core:0"]')
+        wait("document.querySelector('.cr-pv-label')?.innerText==='符合'")
+        assert js("crModal.draft.options")==dict(minimum="大专",maximum="博士",form="全日制",graduation="不限")
+        shot("education")
+        for expected in ("待核实","不符合"):
+            click("[data-cr-resample]")
+            wait("document.querySelector('.cr-pv-label')?.innerText==="+repr(expected))
+        click('[data-edu="graduation"][value="已毕业"]')
+        click("[data-cr-apply]")
+        click("[data-cond-save]")
+        wait("!!state.plan?.condition_rules || !!state.plan?.error")
+        assert js("Object.values(state.plan.condition_rules)[0].options.graduation")== "已毕业"
+        click('[data-cr-open="core:0"]')
+        assert js("crModal.draft.options.graduation==='已毕业'")
+        assert not browser.runtime_errors
+        print("PASS education")
+        return
+    if os.getenv("VERIFY_SYNTHETIC_AI") in ("1","presence"):
         # Only the preview sees the configured model. The workspace remains an offline demo.
         from boss_agent.job_agent import load_local_llm_env
         load_local_llm_env(flow["harness"].AGENT_ROOT / ".env", override=True)
@@ -38,6 +57,47 @@ def exercise(browser, url, desk):
             captured.update(payload=payload, result=result)
             return result
         desk.preview_condition=record
+        if os.getenv("VERIFY_SYNTHETIC_AI")=="presence":
+            from boss_agent.recommend_preview import load_preview_task
+            from boss_agent.recommendation import rank_recruitment_preview
+            fill(".cond-text","有对接天猫小二资源及大促活动经验")
+            click('[data-cr-open="core:0"]')
+            samples=[]
+            for sample, expected in [("presence","PASS"),("presence-review","UNKNOWN"),("presence-fail","FAIL")]:
+                if expected=="UNKNOWN":
+                    captured.clear()
+                    click("[data-cr-resample]")
+                if expected=="FAIL":
+                    captured.clear()
+                    click("[data-cr-try]")
+                    fill(".cr-right textarea","本人仅做线下导购，从未对接过天猫小二，也从未参与任何大促活动。")
+                for _ in range(110):
+                    if captured and js("!!document.querySelector('.cr-pv-label')"):
+                        break
+                    time.sleep(.5)
+                shot(sample)
+                print(js("document.querySelector('.cr-right').innerText"))
+                assert captured["result"]["status"]==expected
+                assert captured["result"]["method"]=="experience_presence_ai"
+                assert not js("document.querySelector('.cr-pv-nums')!==null")
+                samples.append({"candidate_id":expected,"sources":{"resume":captured["payload"]["resume"]},
+                                "capture_status":"complete"})
+            click("[data-cr-apply]")
+            click("[data-cond-save]")
+            wait("!!state.plan?.condition_rules || !!state.plan?.error")
+            plan=js("state.plan")
+            assert "condition_rules" in plan,plan.get("error")
+            report=rank_recruitment_preview(load_preview_task(plan["task"]), samples,
+                experience_policy={"conditions":plan["condition_rules"]},experience_model=desk.experience_model())
+            rows=report["ranked_candidates"]+report["review_candidates"]+report["rejected_candidates"]
+            assert len(rows)==3
+            for row in rows:
+                finding=row["hard_filters"][0]
+                assert finding["status"]==row["candidate_id"] and finding["method"]=="experience_presence_ai",finding
+            assert js("workspace.runs.every(r=>r.action==='sync')")
+            assert not browser.runtime_errors
+            print("PASS undated AI preview and actual ranking")
+            return
         fill(".cond-text", "2年以上天猫店铺运营经验")
         click('[data-cr-open="core:0"]')
         for _ in range(180):
@@ -65,6 +125,8 @@ def exercise(browser, url, desk):
         assert [r["decision"] for r in finding.duration["segments"]]==decisions==["MATCH","UNKNOWN","NO_MATCH"]
         print("PASS model preview and screening parity")
         return
+    assert js("['有自动化脚本实操经验','有直播跟播经历','参与过跨境选品','有双十一大促活动经验'].every(crPresence)")
+    assert js("!crPresence('天猫运营经验 ≥ 2 年') && !crPresence('全日制本科')")
     fill(".cond-text", "3年以上京东美妆运营经验")
     click('[data-cr-open="core:0"]')
     wait("document.querySelectorAll('.cr-word-row input').length===3")

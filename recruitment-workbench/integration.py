@@ -352,6 +352,10 @@ class Workbench:
         from boss_agent import experience_policy as xp
         from boss_agent import condition_policy
         draft = Workbench.condition_rules({"draft": payload.get("draft")}).get("draft")
+        if draft and draft.get("kind") == "experience_presence":
+            return condition_policy.evaluate_presence(
+                {"resume": str(payload.get("resume", ""))}, draft, payload["text"], self.experience_model()
+            ).to_dict()
         if draft and draft.get("kind"):
             return condition_policy.evaluate({"resume": str(payload.get("resume", ""))[:12000]},
                                              draft, draft["kind"], payload.get("text")).to_dict()
@@ -397,6 +401,10 @@ class Workbench:
                 if len(matches) == 1 and hasattr(item, "condition_id"):
                     entry = matches[0]
                     cid = entry["id"]
+                    if cid in remaining and condition_rules[cid].get("kind") == "experience_presence":
+                        if Workbench.experience_condition(entry["text"]):
+                            raise ValueError("含年限要求的经验请按年限认定")
+                        condition_rules[cid]["target"] = entry["text"]
                     if cid in remaining and not condition_rules[cid].get("kind"):
                         criterion = Workbench.experience_condition(entry["text"])
                         if not criterion:

@@ -422,6 +422,7 @@ def run_recommend_preview(
         batch = CaptureBatch()
         job_diagnostics = {}
         job_id = None
+        cleared_major = None
         if client.open_recommend_page(url_contains).get("opened") is not True:
             stop_reason = "recommend_page_unavailable"
         elif client.has_recommend_challenge(url_contains):
@@ -453,6 +454,12 @@ def run_recommend_preview(
                 job_id = job.get("jobId")
                 if client.has_recommend_filter_tags(url_contains):
                     stop_reason = "existing_page_filters_require_reset"
+                if stop_reason is None and "专业" not in filters:
+                    # 工作台没有选「专业」时，BOSS 页面可能仍带着上次的专业筛选（例如计算机类）。
+                    # 这时 filters 为空会跳过 apply_recommend_filters，页面照旧按专业过滤，必须在采集前显式清空。
+                    cleared = client.clear_recommend_major_filter(url_contains)
+                    if cleared.get("selectedBefore"):
+                        cleared_major = cleared
                 if filters and stop_reason is None:
                     filter_options = {"confirmed_page_filters": True} if "年龄" in planned_task.boss_page_filters else {}
                     result = client.apply_recommend_filters(
@@ -642,6 +649,7 @@ def run_recommend_preview(
         return {
             **result, "plan": plan, "job": planned_task.job, "job_id": job_id, "profile_version": profile_version,
             "original_request": original_request, "page_filters": filters, "max_checks": budget,
+            **({"cleared_page_filters": [{"key": "专业", **cleared_major}]} if cleared_major else {}),
             "candidate_evidence_version": EVIDENCE_VERSION, "capture_batch_id": capture_batch_id,
             "capture_failed_candidates": [{**row, "job": planned_task.job, "eligibility_status": "CAPTURE_FAILED",
                                            "candidate_evidence": {"version": EVIDENCE_VERSION,

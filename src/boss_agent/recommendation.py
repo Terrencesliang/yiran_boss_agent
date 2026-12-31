@@ -579,6 +579,10 @@ def rank_recruitment_preview(
         def recognize_condition(rule, *, preference=False):
             custom = policies.get("conditions", {}).get(getattr(rule, "condition_id", ""))
             if custom and custom.get("enabled") and custom.get("kind"):
+                if custom["kind"] == "experience_presence":
+                    from boss_agent.condition_policy import evaluate_presence
+                    return evaluate_presence(resume.sources, custom, custom.get("target") or rule.source,
+                                             experience_model, rule.field, capture_status or "complete")
                 from boss_agent.condition_policy import evaluate
                 return evaluate(resume.sources, custom, rule.field, rule.value)
             default = evaluate_condition(rule, resume, judge, model_findings=model_findings)

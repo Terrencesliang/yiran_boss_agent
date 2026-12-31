@@ -94,7 +94,10 @@ def config(store, job, payload):
     action = payload.get("action", "load")
     if action == "generate":
         check(isinstance(payload.get("text"), str) and bool(payload["text"].strip()))
-        return {"policies": validate(request(GENERATE, payload["text"], os.getenv("BOSS_AGENT_LLM_MODEL")).get("policies"))}
+        prompt = GENERATE
+        if payload.get("kind") == "experience_presence":
+            prompt = prompt.replace("按每个有年限要求的经验独立", "仅针对指定的无年限经验，按实际职责起草一条规则，不添加时长，")
+        return {"policies": validate(request(prompt, payload["text"], os.getenv("BOSS_AGENT_LLM_MODEL")).get("policies"))}
     with store.transaction() as db:
         db.execute("""CREATE TABLE IF NOT EXISTS experience_policies
                    (job TEXT, version INTEGER, data TEXT, PRIMARY KEY(job,version))""")

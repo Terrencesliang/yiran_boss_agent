@@ -3184,16 +3184,23 @@ class ChromeDebugClient:
         if self.mock_dir is not None:
             return False
         page = self._select_page(self.list_pages(), url_contains=url_contains)
-        result = self._evaluate_json(page["webSocketDebuggerUrl"], """
-(() => {
-  const frame = document.querySelector('iframe[src*="/web/frame/recommend"]');
-  const doc = frame?.contentDocument || document;
-  const active = [...doc.querySelectorAll('.filter-selected, .selected-filter, .condition-selected')]
-    .some(el => el.getClientRects().length && el.innerText.trim());
-  return JSON.stringify({active: Boolean(active)});
-})()
-""".strip())
+        result = self._evaluate_json(page["webSocketDebuggerUrl"], build_recommend_filter_tags_expression())
+        # 无法判断页面标签时保守处理：按「有残留」对待，避免用脏筛选跑一批人
         return result.get("active") is not False
+
+    def clear_recommend_major_filter(self, url_contains: str = "/web/chat/recommend") -> dict[str, Any]:
+        """清理 BOSS 推荐页残留的「专业」筛选；未声明专业时必须清空，否则页面仍按上次专业过滤。
+
+        返回值 ``cleared`` 为 True 表示当前页面已没有生效的专业筛选（原本为空或已清掉、仅剩「不限」）。
+        """
+        if self.mock_dir is not None:
+            return {"cleared": True, "selectedBefore": [], "remaining": []}
+        page = self._select_page(self.list_pages(), url_contains=url_contains)
+        websocket_url = page.get("webSocketDebuggerUrl")
+        if not websocket_url:
+            raise ValueError("Selected page does not have webSocketDebuggerUrl")
+        expression = build_clear_recommend_major_filter_expression()
+        return self._evaluate_json(websocket_url, expression, timeout=30) or {"cleared": False}
 
     def apply_recommend_filters(
         self,
@@ -3232,6 +3239,7 @@ class ChromeDebugClient:
                 "unverifiedFilters": [],
                 "filterTasks": tasks,
                 "filterVerificationPassed": True,
+                "clearedFilters": [],
             }
 
         pages = self.list_pages()
@@ -3444,6 +3452,7 @@ class ChromeDebugClient:
         }
         merged["specialFilters"] = special_filters
         merged["verification"] = verification
+        merged["clearedFilters"] = list(retry.get("clearedFilters") or base.get("clearedFilters") or [])
 
         merged["filterTasks"] = cls._merge_filter_tasks(
             list(base.get("filterTasks") or []),
@@ -7678,6 +7687,63 @@ def build_apply_recommend_filters_expression(
       await openMajorPopup();
     }}
   }};
+  // 未在 filters 里声明「专业」时，必须把 BOSS 页面上遗留的（例如上次任务选过的计算机类）清掉，
+  // 否则页面筛选仍按专业过滤，工作台却显示「未选择」。BOSS 要求至少保留 1 项，清到只剩 1 项即交给「不限」重置。
+  const clearMajorFilter = async () => {{
+    const group = await openMajorPopup();
+    if (!group) return {{ cleared: false, remaining: [], reason: 'major_group_missing' }};
+    const selectedTexts = () => selectedTextsInGroup(group);
+    const selectedBefore = selectedTexts();
+    if (!selectedBefore.length) return {{ cleared: true, remaining: [], selectedBefore: [] }};
+    const trigger = group.querySelector('.operate-btn.major');
+    if (!isVisible(trigger)) return {{ cleared: false, remaining: selectedBefore, reason: 'major_trigger_missing' }};
+    trigger.click();
+    let dialog = null;
+    for (let attempt = 0; attempt < 16 && !dialog; attempt += 1) {{
+      await delay(150);
+      dialog = dialogVisible();
+    }}
+    if (!dialog) return {{ cleared: false, remaining: selectedBefore, reason: 'major_dialog_missing' }};
+    const footerButton = label => Array.from(dialog.querySelectorAll('.major-footer-btns button'))
+      .find(button => text(button) === label && isVisible(button) && !button.disabled);
+    const selected = () => Array.from(dialog.querySelectorAll('.major-select-item'));
+    let saved = false;
+    try {{
+      for (let guard = 0; guard < 8; guard += 1) {{
+        const items = selected();
+        if (items.length <= 1) break;
+        const close = items[items.length - 1].querySelector('.iboss-close');
+        if (!close) break;
+        close.click();
+        await delay(200);
+        if (selected().length >= items.length) break;
+      }}
+      const picked = selected().map(text);
+      if (picked.length <= 1) {{
+        footerButton('确定')?.click();
+        for (let attempt = 0; attempt < 12 && dialogVisible(); attempt += 1) await delay(150);
+        saved = !dialogVisible();
+      }}
+    }} finally {{
+      if (!saved && dialogVisible()) footerButton('取消')?.click();
+      await openMajorPopup();
+    }}
+    const remaining = selectedTexts();
+    if (remaining.length === 1) {{
+      const resetOption = findOption(group, '不限', true);
+      if (resetOption) {{
+        clickElement(resetOption);
+        await waitAfterOptionClick();
+      }} else {{
+        const vue = group.__vue__ || group.closest('.filter-item, .condition-item')?.__vue__;
+        if (vue && typeof vue.reset === 'function') {{
+          try {{ vue.reset(); await waitAfterOptionClick(); }} catch (error) {{}}
+        }}
+      }}
+    }}
+    const after = selectedTexts();
+    return {{ cleared: after.length === 0, remaining: after, selectedBefore }};
+  }};
   const clickOptionAndReadSelected = async (scope, value, strict = false) => {{
     const target = strict ? (scope && findOption(scope, value, true))
       : findOption(scope, value) || findOption(rootDocument.querySelector('.filter-panel') || rootDocument, value);
@@ -8150,6 +8216,14 @@ def build_apply_recommend_filters_expression(
     await openFilterPanel();
   }}
   const panelScanBefore = filterEntries.length > 0 ? scanPanelCapabilities() : {{ panelOpen: false, groups: [], pageTags: [] }};
+  const clearedFilters = [];
+  // 工作台没有传「专业」时，把 BOSS 页面上残留的专业筛选清掉；
+  // 否则页面继续按上次的专业（如计算机类）过滤，属于「没选却生效」。
+  if (!Object.prototype.hasOwnProperty.call(filters || {{}}, '专业')) {{
+    if (!rootDocument.querySelector('.filter-panel')) await openFilterPanel();
+    const cleared = await clearMajorFilter();
+    clearedFilters.push({{ key: '专业', ...cleared }});
+  }}
   for (const [key, value] of Object.entries(filters || {{}})) {{
     const task = filterTasks.find((item) => item.rawKey === key);
     if (isFirstDegreeKey(key)) continue;
@@ -8398,6 +8472,7 @@ def build_apply_recommend_filters_expression(
     clickedFilters: appliedFilters,
     appliedFilters: verifiedAppliedFilters,
     missingFilters,
+    clearedFilters,
     verification,
     unverifiedFilters,
     needsConfirm: appliedFilters.length > 0,
@@ -8407,6 +8482,210 @@ def build_apply_recommend_filters_expression(
     frameUrl: frame?.src || ''
   }});
 }})()
+""".strip()
+
+
+def build_recommend_filter_tags_expression() -> str:
+    """识别推荐页上已生效的筛选标签。
+
+    active=True 表示还有需要用户先重置的筛选（沿用原有行为）；
+    major=True / blocking=False 表示只剩「专业」类标签，交给 clear_recommend_major_filter 精确清掉。
+    """
+    return """
+(() => {
+  const frame = document.querySelector('iframe[src*="/web/frame/recommend"]');
+  const doc = frame?.contentDocument || document;
+  const tags = [...doc.querySelectorAll('.filter-selected, .selected-filter, .condition-selected')]
+    .filter(el => el.getClientRects().length && (el.innerText || '').trim());
+  const labels = tags.map(el => (el.innerText || '').trim());
+  const isMajorLabel = (label) => /^专业[:：]/.test(label)
+    || (/专业/.test(label) && /类|专业|不限/.test(label));
+  const major = labels.some(isMajorLabel);
+  const blocking = labels.some(label => !isMajorLabel(label));
+  return JSON.stringify({active: Boolean(blocking), major: Boolean(major), blocking: Boolean(blocking), labels});
+})()
+""".strip()
+
+
+def build_clear_recommend_major_filter_expression() -> str:
+    """清空 BOSS 推荐页残留的「专业」筛选（未在 filters 声明专业时调用）。
+
+    注意：专业选择弹窗里不能把已选项删到 0（BOSS 至少保留 1 项），
+    因此这里删到只剩 1 项就关闭弹窗，再点「不限」把剩下那一项取消掉。
+    返回 {cleared: bool, selectedBefore: [...], remaining: [...], reason?}。
+    """
+    return """
+(async () => {
+  const frame = document.querySelector('iframe[src*="/web/frame/recommend"]');
+  const rootDocument = frame?.contentDocument || document;
+  const rootWindow = rootDocument.defaultView || window;
+  const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const text = (el) => el ? (el.innerText || el.textContent || el.value || '').trim() : '';
+  const isVisible = (el) => {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    const style = rootWindow.getComputedStyle(el);
+    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+  };
+  const visibleNodes = (selector) => Array.from(rootDocument.querySelectorAll(selector)).filter(isVisible);
+  const clickElement = (el) => {
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    for (const type of ['mouseover', 'mousemove', 'mousedown', 'mouseup', 'click']) {
+      el.dispatchEvent(new rootWindow.MouseEvent(type, {
+        bubbles: true, cancelable: true, view: rootWindow,
+        clientX: x, clientY: y, button: 0, buttons: type === 'mousedown' ? 1 : 0
+      }));
+    }
+    if (typeof el.click === 'function') el.click();
+  };
+  const filterRootVue = (start) => {
+    let current = start;
+    while (current) {
+      if (current.__vue__?._data && Object.prototype.hasOwnProperty.call(current.__vue__._data, 'checkedFilters')) {
+        return current.__vue__;
+      }
+      current = current.parentElement;
+    }
+    return visibleNodes('.filter-wrap, .filter-panel, .filters-wrap')
+      .map((el) => el.__vue__)
+      .find((vm) => vm?._data && Object.prototype.hasOwnProperty.call(vm._data, 'checkedFilters')) || null;
+  };
+  const selectedTextsInGroup = (scope) => {
+    if (!scope) return [];
+    const selectedSelectors = [
+      '.selected', '.active', '.checked', '.is-selected', '.is-active',
+      '[aria-selected="true"]', '[aria-checked="true"]', 'input:checked'
+    ];
+    return selectedSelectors
+      .flatMap((selector) => Array.from(scope.querySelectorAll(selector)))
+      .filter(isVisible)
+      .map((node) => text(node.closest('label, li, button, a, .option, .default, .operate-btn') || node))
+      .filter(Boolean)
+      .filter((item, index, list) => list.indexOf(item) === index)
+      .slice(0, 20);
+  };
+  const sameOption = (first, second) => first.replace(/\\s+/g, '') === second.replace(/\\s+/g, '');
+  const findOption = (scope, value, exact = false) => {
+    const selectors = '.option, .default, .operate-btn, button, a, span, label, li';
+    const normalizedValue = String(value || '').trim().toLowerCase();
+    const candidates = Array.from((scope || rootDocument).querySelectorAll(selectors))
+      .filter(isVisible)
+      .filter((el) => {
+        const nodeText = text(el);
+        const normalizedText = nodeText.toLowerCase();
+        return exact ? sameOption(nodeText, value)
+          : nodeText === value || nodeText.includes(value) || normalizedText === normalizedValue || normalizedText.includes(normalizedValue);
+      })
+      .sort((a, b) => {
+        const textDelta = Number(text(a) !== value) - Number(text(b) !== value);
+        if (textDelta) return textDelta;
+        const rectA = a.getBoundingClientRect();
+        const rectB = b.getBoundingClientRect();
+        return (rectA.width * rectA.height) - (rectB.width * rectB.height);
+      });
+    return candidates[0] || null;
+  };
+  const strictMajorGroup = () => visibleNodes('.filter-panel .filter-item, .filter-panel .condition-item').find((el) => {
+    const label = text(el.querySelector('.name, .filter-name, .label') || el.firstElementChild);
+    return label.replace(/[\\s]/g, '').replace(/[\\[【（(]单选[\\]】）)]$/, '') === '专业';
+  }) || null;
+  const openFilterPanel = async () => {
+    if (rootDocument.querySelector('.filter-panel')) return true;
+    const trigger = visibleNodes('.recommend-filter, .filter-label-wrap, .filter-label, button, a, span, label, li, div')
+      .filter((el) => text(el).includes('筛选'))
+      .sort((a, b) => a.getBoundingClientRect().width - b.getBoundingClientRect().width)[0];
+    if (!trigger) return false;
+    clickElement(trigger);
+    for (let attempt = 0; attempt < 12 && !rootDocument.querySelector('.filter-panel'); attempt += 1) {
+      await delay(200);
+    }
+    return Boolean(rootDocument.querySelector('.filter-panel'));
+  };
+  const openMajorPopup = async (group) => {
+    if (!group) return null;
+    if (isVisible(group.querySelector('.options .option'))) return group;
+    const opener = group.querySelector('.check-box.major .option') || group.querySelector('.check-box.major');
+    if (!opener) return group;
+    clickElement(opener);
+    await delay(1000);
+    return group;
+  };
+  const dialogVisible = () => visibleNodes('.filter-subject-dialog').find(
+    (el) => !String(el.className || '').includes('subject-leave'));
+  await openFilterPanel();
+  const group = strictMajorGroup();
+  if (!group) return JSON.stringify({ cleared: true, selectedBefore: [], remaining: [] });
+  await openMajorPopup(group);
+  const selectedBefore = selectedTextsInGroup(group);
+  if (!selectedBefore.length) return JSON.stringify({ cleared: true, selectedBefore: [], remaining: [] });
+  const trigger = group.querySelector('.operate-btn.major');
+  if (!isVisible(trigger)) {
+    return JSON.stringify({ cleared: false, selectedBefore, remaining: selectedBefore, reason: 'major_trigger_missing' });
+  }
+  trigger.click();
+  let dialog = null;
+  for (let attempt = 0; attempt < 16 && !dialog; attempt += 1) {
+    await delay(200);
+    dialog = dialogVisible();
+  }
+  if (!dialog) {
+    return JSON.stringify({ cleared: false, selectedBefore, remaining: selectedBefore, reason: 'major_dialog_missing' });
+  }
+  const footerButton = (label) => Array.from(dialog.querySelectorAll('.major-footer-btns button'))
+    .find((button) => text(button) === label && isVisible(button) && !button.disabled);
+  const selected = () => Array.from(dialog.querySelectorAll('.major-select-item'));
+  let saved = false;
+  try {
+    // BOSS 至少保留 1 项，删到只剩 1 项就够，剩下那项用「不限」取消
+    for (let guard = 0; guard < 8; guard += 1) {
+      const items = selected();
+      if (items.length <= 1) break;
+      const close = items[items.length - 1].querySelector('.iboss-close');
+      if (!close) break;
+      close.click();
+      await delay(250);
+      if (selected().length >= items.length) break;
+    }
+    if (selected().length <= 1) {
+      footerButton('确定')?.click();
+      for (let attempt = 0; attempt < 12 && dialogVisible(); attempt += 1) await delay(200);
+      saved = !dialogVisible();
+    }
+  } finally {
+    if (!saved && dialogVisible()) footerButton('取消')?.click();
+    await openMajorPopup(group);
+  }
+  let remaining = selectedTextsInGroup(group);
+  if (remaining.length >= 1) {
+    const resetOption = findOption(group, '不限', true);
+    if (resetOption) {
+      clickElement(resetOption);
+      await delay(1000);
+    } else {
+      const vm = group.__vue__ || filterRootVue(group);
+      if (vm && typeof vm.reset === 'function') {
+        try { vm.reset(); await delay(1000); } catch (error) {}
+      }
+    }
+    remaining = selectedTextsInGroup(group);
+  }
+  // 关闭筛选面板，避免留着半开状态影响后续配置
+  const panel = rootDocument.querySelector('.filter-panel');
+  if (panel) {
+    const vm = filterRootVue(panel);
+    if (vm && typeof vm.cancel === 'function') {
+      try { vm.cancel(); } catch (error) {}
+    }
+  }
+  return JSON.stringify({
+    cleared: remaining.length === 0,
+    selectedBefore,
+    remaining,
+    ...(remaining.length ? { reason: 'major_still_selected' } : {})
+  });
+})()
 """.strip()
 
 
@@ -8421,6 +8700,7 @@ def build_capture_recommend_candidates_expression(max_count: int) -> str:
     return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
   }};
   const firstLineMatching = (lines, patterns) => lines.find((line) => patterns.some((pattern) => pattern.test(line))) || '';
+  {_recommend_card_identity_javascript()}
   const parseCard = (el, index) => {{
     const raw = text(el);
     const lines = raw.split('\\n').map((line) => line.trim()).filter(Boolean);
@@ -8439,10 +8719,10 @@ def build_capture_recommend_candidates_expression(max_count: int) -> str:
       activeStatus: firstLineMatching(lines, [/在线|活跃|刚刚|今日|本周|近期/]),
       detailTextPreview: raw.slice(0, 500),
       cardIndex: index,
-      candidateId: el.getAttribute('data-geekid') || el.getAttribute('data-geek-id') || el.getAttribute('data-id') || ''
+      candidateId: cardIdentity(el) || el.getAttribute('data-id') || ''
     }};
   }};
-  const cards = Array.from(document.querySelectorAll('[data-geekid], [data-geek-id], [data-id], .geek-card, .recommend-card, .candidate-card, .card'))
+  const cards = Array.from(document.querySelectorAll('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li, [data-geekid], [data-geek-id], [data-id], .geek-card, .recommend-card, .candidate-card, .card'))
     .filter((el) => isVisible(el) && text(el).length > 20);
   const seen = new Set();
   const candidates = [];
@@ -8471,7 +8751,35 @@ def _recommend_card_identity_javascript() -> str:
     const ids = new Set(nodes.flatMap(node => [
       node.getAttribute?.('data-geekid'), node.getAttribute?.('data-geek-id')
     ]).filter(Boolean));
-    return ids.size === 1 ? [...ids][0] : '';
+    if (ids.size === 0) {
+      const legacy = card.getAttribute?.('data-id') || '';
+      if (legacy) return legacy;
+    }
+    if (ids.size === 1) return [...ids][0];
+    if (ids.size > 1) return '';
+    // BOSS 新版推荐页不再在卡片上输出 data-geekid，身份只在 Vue 组件状态里：
+    // 卡片元素本身或其内部节点挂在 Vue 实例上，优先 encryptGeekId（与旧值格式一致），再退 geekId。
+    const vues = [];
+    const pushVue = (node) => {
+      if (!node) return;
+      if (node.__vue__) vues.push(node.__vue__);
+    };
+    pushVue(card);
+    (card.querySelectorAll?.('.candidate-card-wrap, .card-inner, [class*="candidate-card"]') || []).forEach(pushVue);
+    for (const vue of vues) {
+      const info = vue.geekInfo || vue.geek?.geekInfo || vue.$props?.geekInfo || vue.$props?.geek;
+      const id = info?.encryptGeekId || info?.geekId || info?.encryptId || '';
+      if (id) return String(id);
+    }
+    // 再兜底：若卡片所在行（li / .recommend-card-list 子项）上有 Vue 实例
+    const row = card.closest?.('.candidate-card-wrap, li, [class*="card"]');
+    const rowVue = row?.__vue__;
+    if (rowVue) {
+      const info = rowVue.geekInfo || rowVue.geek?.geekInfo || rowVue.$props?.geekInfo || rowVue.$props?.geek;
+      const id = info?.encryptGeekId || info?.geekId || info?.encryptId || '';
+      if (id) return String(id);
+    }
+    return '';
   };
 """.strip()
 
@@ -8484,8 +8792,11 @@ def _recommend_main_card_filter_javascript() -> str:
     const cls = sel.slice(1);
     return Boolean(el.classList?.contains(cls) || el.closest?.(sel) || (item || el).querySelector?.(sel));
   });
+  const cardItemOf = (el) => el?.matches?.('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li')
+    ? el
+    : (el?.closest?.('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li') || null);
   const isSimilarRecommendItem = (el) => {
-    const item = el?.matches?.('li.card-item') ? el : el?.closest?.('li.card-item');
+    const item = cardItemOf(el);
     if (!item) return false;
     const titleText = text(item.querySelector?.('div.title, .title'));
     const raw = text(item);
@@ -8496,7 +8807,7 @@ def _recommend_main_card_filter_javascript() -> str:
   const isMainCandidateCard = (el) => {
     const raw = text(el);
     if (raw.length <= 20) return false;
-    const item = el?.matches?.('li.card-item') ? el : el?.closest?.('li.card-item');
+    const item = cardItemOf(el);
     if (isNonCandidateCard(el, item)) return false;
     if (isSimilarRecommendItem(el)) return false;
     const titleText = text((item || el).querySelector?.('div.title, .title'));
@@ -8590,7 +8901,7 @@ def build_capture_recommend_candidates_expression_v2(max_count: int, *, minimize
     }};
   }};
   {_recommend_main_card_filter_javascript()}
-  const primaryCards = Array.from(doc.querySelectorAll('li.card-item')).filter((el) => isVisible(el) && isMainCandidateCard(el));
+  const primaryCards = Array.from(doc.querySelectorAll('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li')).filter((el) => isVisible(el) && isMainCandidateCard(el));
   const cards = (primaryCards.length ? primaryCards : Array.from(doc.querySelectorAll('[data-geekid], [data-geek-id], .geek-card, .recommend-card, .candidate-card')))
     .filter((el) => isVisible(el) && isMainCandidateCard(el))
     .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
@@ -8654,7 +8965,7 @@ def build_capture_recommend_resume_cards_expression(max_scrolls: int) -> str:
   }};
   const seen = new Map();
   function collect() {{
-    const cards = Array.from(doc.querySelectorAll('li.card-item'));
+    const cards = Array.from(doc.querySelectorAll('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li'));
     cards.forEach((card, index) => {{
       const item = parseCard(card, index);
       if (!item.rawText || item.rawText.length < 20) return;
@@ -8844,7 +9155,7 @@ def build_locate_recommend_candidate_expression(
       && style.visibility !== 'hidden';
   }};
   {_recommend_main_card_filter_javascript()}
-  const primaryCards = Array.from(doc.querySelectorAll('li.card-item'))
+  const primaryCards = Array.from(doc.querySelectorAll('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li'))
     .filter((el) => isVisible(el) && isMainCandidateCard(el));
   const cards = (primaryCards.length ? primaryCards : Array.from(doc.querySelectorAll('[data-geekid], [data-geek-id], .geek-card, .recommend-card, .candidate-card')))
     .filter((el) => isVisible(el) && isMainCandidateCard(el))
@@ -9136,12 +9447,15 @@ def build_verified_recommend_detail_expression(binding_token: str | None = None)
   /* binding_helpers */
   const visible = el => Boolean(el?.getClientRects().length
     && el.ownerDocument.defaultView.getComputedStyle(el).visibility !== 'hidden');
-  const ownerSelector = '[data-geekid], [data-geek-id]';
+  const ownerSelector = '[data-geekid], [data-geek-id], .candidate-card-wrap, ul.recommend-card-list > li';
   const details = detailRoots();
   const identity = el => {
     const first = el.getAttribute('data-geekid');
     const second = el.getAttribute('data-geek-id');
-    return first && second && first !== second ? '' : (first || second || '');
+    if (first && second && first !== second) return '';
+    if (first || second) return first || second;
+    // 新版页面卡片不再带 data-geekid，身份从 Vue 组件状态读（与 cardIdentity 同口径）
+    return cardIdentity(el) || '';
   };
   const owners = [...new Set(details.map(el => el.closest(ownerSelector)).filter(Boolean))].filter(visible);
   let owner = owners.length === 1 ? owners[0] : null;
@@ -9728,7 +10042,7 @@ def build_dismiss_recommend_popup_cards_expression() -> str:
       );
   };
 
-  const similarItems = Array.from(doc.querySelectorAll('li.card-item'))
+  const similarItems = Array.from(doc.querySelectorAll('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li'))
     .filter(isVisible)
     .filter(isSimilarRecommendItem);
   const item = similarItems[0] || null;
@@ -9800,7 +10114,7 @@ def build_click_recommend_card_greet_expression(
     return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
   }};
   {_recommend_main_card_filter_javascript()}
-  const primaryCards = Array.from(doc.querySelectorAll('li.card-item')).filter((el) => isVisible(el) && isMainCandidateCard(el));
+  const primaryCards = Array.from(doc.querySelectorAll('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li')).filter((el) => isVisible(el) && isMainCandidateCard(el));
   const cards = (primaryCards.length
     ? primaryCards
     : Array.from(doc.querySelectorAll('[data-geekid], [data-id], .candidate-card-wrap, .geek-card, .card-inner, li, [class*="card"]')).filter((el) => isVisible(el) && isMainCandidateCard(el))
@@ -9940,7 +10254,7 @@ def build_click_recommend_card_greet_expression(
     return detailNodes.some(isVisible);
   }};
   {_recommend_main_card_filter_javascript()}
-  const primaryCards = Array.from(doc.querySelectorAll('li.card-item')).filter((el) => isVisible(el) && isMainCandidateCard(el));
+  const primaryCards = Array.from(doc.querySelectorAll('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li')).filter((el) => isVisible(el) && isMainCandidateCard(el));
   const cards = (primaryCards.length
     ? primaryCards
     : Array.from(doc.querySelectorAll('[data-geekid], [data-id], .candidate-card-wrap, .geek-card, .card-inner, li, [class*="card"]')).filter((el) => isVisible(el) && isMainCandidateCard(el))

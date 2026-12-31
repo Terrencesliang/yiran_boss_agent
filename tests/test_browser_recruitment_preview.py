@@ -10,6 +10,8 @@ from boss_agent.candidate_adapter import adapt_recommend_candidate
 from boss_agent.chrome_debug import (
     ChromeDebugClient,
     build_capture_recommend_candidates_expression_v2,
+    build_clear_recommend_major_filter_expression,
+    build_recommend_filter_tags_expression,
     build_verified_recommend_detail_expression,
 )
 from boss_agent.cli import main
@@ -310,6 +312,147 @@ def test_detected_prior_page_filters_stop_collection(tmp_path, monkeypatch):
     assert result["summary"]["checked"] == 0
 
 
+def test_major_only_page_filter_is_not_blocking_but_other_tags_still_are():
+    """只剩「专业」标签时交给清理逻辑处理；有其它筛选标签时仍要求用户先重置。"""
+    expression = build_recommend_filter_tags_expression()
+    script = """
+const frame = { contentDocument: null };
+const makeTag = (label) => ({innerText: label, getClientRects: () => [1]});
+const tags = TAGS;
+const doc = {
+  defaultView: null,
+  querySelector: () => frame,
+  querySelectorAll: () => tags.map(makeTag)
+};
+globalThis.document = doc;
+""" + f"console.log({expression});"
+    for labels, expected in (
+        (["专业: 计算机类", "只看第一学历"], None),
+        (["专业: 计算机类"], {"major": True, "blocking": False, "active": False}),
+        (["学历要求: 本科"], {"major": False, "blocking": True, "active": True}),
+        ([], {"major": False, "blocking": False, "active": False}),
+    ):
+        script_case = "const TAGS = " + json.dumps(labels, ensure_ascii=False) + ";\n" + script
+        result = subprocess.run(["node"], input=script_case, encoding="utf-8", capture_output=True, check=True)
+        data = json.loads(result.stdout)
+        if expected is None:
+            assert data["blocking"] is True and data["active"] is True
+        else:
+            assert data["major"] is expected["major"]
+            assert data["blocking"] is expected["blocking"]
+            assert data["active"] is expected["active"]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="需要 Node 执行模拟 DOM")
+def test_clear_major_filter_expression_removes_leftover_majors():
+    """清空表达式：删到只剩 1 项 -> 点「不限」-> 返回 cleared=True，并保留 selectedBefore。"""
+    expression = build_clear_recommend_major_filter_expression()
+    script = """
+globalThis.__resetTried = 0;
+const gcs = () => ({display: 'block', visibility: 'visible'});
+const rect = {left: 0, top: 0, width: 60, height: 24, right: 60, bottom: 24};
+let majorSelected = ['计算机类', '电子信息类'];
+let dialogOpen = false;
+let resetTried = 0;
+
+const evtTarget = (extra) => Object.assign({
+  getClientRects: () => [1],
+  getBoundingClientRect: () => rect,
+  getAttribute: () => null,
+  className: '',
+  dispatchEvent: () => {},
+  click: () => {}
+}, extra);
+
+const closeBtn = (name) => evtTarget({click: () => { majorSelected = majorSelected.filter((x) => x !== name); }});
+const dialog = evtTarget({
+  innerText: '选择专业',
+  className: 'filter-subject-dialog',
+  querySelectorAll: (sel) => {
+    if (sel === '.major-select-item') {
+      return majorSelected.map((name) => evtTarget({
+        innerText: name,
+        querySelector: (s) => s === '.iboss-close' ? closeBtn(name) : null
+      }));
+    }
+    if (sel === '.major-footer-btns button') {
+      return [evtTarget({innerText: '确定', disabled: false, click: () => { dialogOpen = false; }})];
+    }
+    return [];
+  }
+});
+const resetOption = evtTarget({
+  innerText: '不限',
+  closest: () => resetOption,
+  click: () => { globalThis.__resetTried += 1; majorSelected = []; }
+});
+const selectedNodes = () => majorSelected.map((name) => evtTarget({
+  innerText: name,
+  className: 'active',
+  closest: () => evtTarget({innerText: name})
+}));
+const majorGroup = evtTarget({
+  innerText: '专业',
+  className: 'filter-item',
+  querySelector: (sel) => {
+    if (sel.includes('.name') || sel.includes('.filter-name') || sel.includes('.label')) {
+      return evtTarget({innerText: '专业'});
+    }
+    if (sel.includes('.operate-btn.major')) {
+      return evtTarget({innerText: '选择专业', click: () => { dialogOpen = true; }});
+    }
+    return null;
+  },
+  querySelectorAll: (sel) => {
+    if (sel.includes('.selected')) return selectedNodes();
+    if (sel.includes('.option, .default, .operate-btn')) return [resetOption];
+    return [];
+  }
+});
+const panel = evtTarget({querySelector: () => null, querySelectorAll: () => []});
+const doc = {
+  querySelector: (sel) => sel.includes('iframe') ? null : sel.includes('.filter-panel') ? panel : null,
+  querySelectorAll: (sel) => {
+    if (sel.includes('.filter-subject-dialog')) return dialogOpen ? [dialog] : [];
+    if (sel.includes('filter-item')) return [majorGroup];
+    return [];
+  },
+  defaultView: {
+    getComputedStyle: gcs,
+    MouseEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } }
+  }
+};
+globalThis.window = doc.defaultView;
+globalThis.document = doc;
+""" + f"Promise.resolve({expression}).then((res) => console.log(JSON.stringify({{result: JSON.parse(res), resetTried: globalThis.__resetTried}})));"
+    result = subprocess.run(["node"], input=script, encoding="utf-8", capture_output=True, check=True)
+    payload = json.loads(result.stdout)
+    data = payload["result"]
+    assert payload["resetTried"] == 1
+    assert data["cleared"] is True
+    assert data["selectedBefore"] == ["计算机类", "电子信息类"]
+    assert data["remaining"] == []
+
+
+def test_page_without_declared_major_filter_clears_leftover_major_before_collecting(tmp_path, monkeypatch):
+    """工作台没选专业 -> 即使页面残留计算机类，也应先清理再采集，而不是直接停。"""
+    cards = [{"candidateId": "geek-1", "candidateName": "候选人"}]
+    records = {"geek-1": detail("geek-1", "学历：本科\n工作经验：3年")}
+    write_mock_data(tmp_path, cards, records)
+    client = ChromeDebugClient("http://127.0.0.1:9222", tmp_path)
+    calls = []
+    monkeypatch.setattr(client, "has_recommend_filter_tags", lambda *_: False)
+    def clear_major(url_contains="/web/chat/recommend"):
+        calls.append("clear")
+        return {"cleared": True, "selectedBefore": ["计算机类"], "remaining": []}
+    monkeypatch.setattr(client, "clear_recommend_major_filter", clear_major)
+    task = parse_recruitment_task("岗位：设计师，本科")
+    result = run_recommend_preview(client, task, default_max_checks=1)
+    assert calls == ["clear"]
+    assert result["stop_reason"] != "existing_page_filters_require_reset"
+    assert result["cleared_page_filters"] == [{"key": "专业", "cleared": True, "selectedBefore": ["计算机类"], "remaining": []}]
+
+
 @pytest.mark.skipif(not shutil.which("node"), reason="需要 Node 执行模拟 DOM")
 def test_candidate_capture_filters_quick_top_and_unknown_cards_without_identity():
     expression = build_capture_recommend_candidates_expression_v2(10, minimize=True)
@@ -420,6 +563,44 @@ globalThis.document = {
     data = json.loads(result.stdout)
     assert data["located"] is True
     assert data["candidateId"] == "geek-slow"
+
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="需要 Node 执行模拟 DOM")
+@pytest.mark.parametrize("identity_key", ["encryptGeekId", "geekId"])
+def test_candidate_capture_reads_vue_geek_identity_when_card_has_no_data_attribute(identity_key):
+    """BOSS 新版推荐页：卡片不再带 data-geekid，身份只在 .candidate-card-wrap.__vue__.geekInfo。"""
+    expression = build_capture_recommend_candidates_expression_v2(5, minimize=False)
+    script = """
+const style = {getComputedStyle: () => ({display:'block', visibility:'visible'}),
+  innerHeight:800, innerWidth:1200};
+globalThis.window = style;
+globalThis.location = {href:'https://www.zhipin.com/web/chat/recommend'};
+const identityKey = IDENTITY_KEY;
+const makeCard = (id, i) => {
+  const wrap = {
+    innerText: '候选人' + i + '\\n本科\\n电商运营经验丰富，熟悉天猫平台推广与店铺增长 ' + i,
+    classList: {contains: () => false},
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({width:100,height:100,top:0,bottom:100,left:0,right:100}),
+    matches: sel => sel.includes('.candidate-card-wrap'),
+    closest: sel => sel.includes('candidate-card-wrap') ? wrap : null,
+    querySelector: sel => sel.includes('.name') ? {innerText:'候选人' + i} : null,
+    querySelectorAll: () => [],
+    __vue__: {geekInfo: {[identityKey]: id}}
+  };
+  return wrap;
+};
+globalThis.document = {defaultView:style, documentElement:{}, querySelector:() => null,
+  querySelectorAll:sel => sel.includes('.candidate-card-wrap')
+    ? [makeCard('enc-aaa', 0), makeCard('enc-bbb', 1)]
+    : []};
+""".replace("IDENTITY_KEY", json.dumps(identity_key))
+    script += f"console.log({expression});"
+    result = subprocess.run(["node"], input=script, encoding="utf-8", capture_output=True, check=True)
+    data = json.loads(result.stdout)
+    assert [item["candidateId"] for item in data["candidates"]] == ["enc-aaa", "enc-bbb"]
+    assert data["identityUnavailable"] is False
 
 
 def test_capture_failed_preserves_open_detail_reason(tmp_path, monkeypatch):

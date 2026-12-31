@@ -1,0 +1,16 @@
+{
+  "endpoint": "http://127.0.0.1:9222",
+  "urlContains": "/web/chat/recommend",
+  "jobTitle": "hrbp",
+  "filters": {
+    "年龄": "25-30",
+    "薪资": "10-20k",
+    "学历": "大专,本科,硕士"
+  },
+  "criteria": "有计算机相关专业背景，并且有实际人力资源工作经历，做过招聘、绩效管理、员工关系三类工作。只有简历中能够确认计算机专业背景，且招聘、绩效、员工关系三项均有明确经历或职责证据时才匹配；任一项缺失、仅泛泛写人事工作或信息不明确时不要打招呼。",
+  "targetResumes": 5,
+  "maxGreetings": 5,
+  "operationDelaySeconds": 2,
+  "maxFilterRetries": 2,
+  "reportPath": "reports/recommend_detail_hrbp_20260612_age25_30_salary10_20_edu3_target5.xlsx"
+}
