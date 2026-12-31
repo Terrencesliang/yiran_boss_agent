@@ -568,9 +568,9 @@ const decisionModeDesc={
   weighted:"核心达标后用加分项补足",
   strict_all:"核心与加分项全部满足才通过",
 };
-function decisionModeOptions(mode) {
-  const visible=["strict_core","strict_all","weighted","matrix"];
-  if(!visible.includes(mode))visible.push(mode);
+function decisionModeOptions() {
+  const visible=["strict_core","matrix"];
+
   return visible.map(value=>[value,decisionModeLabels[value]||value]);
 }
 function policyHint(mode) {
@@ -589,7 +589,9 @@ function jobPolicyPanel() {
   const core=policy.min_core_percent ?? (mode==="matrix"?70:100);
   const bonus=policy.min_bonus_count ?? 0;
   const bonusPct=policy.min_bonus_percent ?? 40;
-  const options=decisionModeOptions(mode);
+  const options=decisionModeOptions();
+  const legacy=!options.some(([value])=>value===mode);
+  const legacyName=escape(decisionModeLabels[mode] || mode);
   const cards=options.map(([value,text])=>'<label class="policy-card'+(mode===value?' is-selected':'')+'">'+
     '<input type="radio" name="policy-mode-radio" value="'+value+'"'+(mode===value?' checked':'')+'>'+
     '<span class="policy-radio-dot" aria-hidden="true"></span>'+
@@ -599,10 +601,11 @@ function jobPolicyPanel() {
     '</span></span></label>').join("");
   return '<div class="task-policy-block" id="job-policy">'+
     '<div class="task-policy-head"><span class="task-job-label">判定规则</span>'+
-      '<div class="policy-actions"><span id="policy-status" class="policy-status" role="status">当前规则已生效</span>'+
+      '<div class="policy-actions"><span id="policy-status" class="policy-status" role="status">'+(legacy?"沿用已保存规则："+legacyName:"当前规则已生效")+'</span>'+
       '<button type="button" class="button is-small policy-save-btn" data-save-policy>保存规则</button></div>'+
     '</div>'+
     '<select id="policy-mode" hidden aria-hidden="true">'+
+      (legacy?'<option selected hidden value="'+escape(mode)+'">'+legacyName+'</option>':"")+
       options.map(([value,text])=>'<option value="'+value+'"'+(mode===value?' selected':'')+'>'+escape(text)+'</option>').join("")+
     '</select>'+
     '<div class="policy-cards is-horizontal" role="radiogroup" aria-label="判定规则">'+cards+'</div>'+

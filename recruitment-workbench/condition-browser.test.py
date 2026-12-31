@@ -72,7 +72,8 @@ def exercise(b, url, desk):
     flow["fill"](b,'[data-cond-index="1"][data-cond-kind=core] input',"天猫店铺运营经验 ≥ 2 年")
     js("window.confirm=()=>true")
     shot("normal")
-    for mode in ["matrix","strict_all","weighted","strict_core","matrix"]:
+    assert js("Array.from(document.querySelectorAll('[name=policy-mode-radio]'),r=>r.value)")==["strict_core","matrix"]
+    for mode in ["matrix","strict_core","matrix"]:
         click(f'[name="policy-mode-radio"][value="{mode}"]')
         assert js("activePolicyMode()")==mode
         assert js("!!crRuleFor(state.matrixCore[1].condition_id)")
