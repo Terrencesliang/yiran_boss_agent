@@ -10,6 +10,22 @@ from boss_agent.rule_engine import (
 )
 from boss_agent.shadow_rule_engine import evaluate_shadow
 from boss_agent.task_parser import parse_recruitment_task
+from boss_agent.task_schema import ConditionGroup
+
+
+def test_merged_education_fragments_terminate_in_and_group():
+    resume = extract_resume_evidence({"ocr": (
+        "教育经历\n数据科学与大数据技术 | 数据科学与大数据技术 | 本科 2022 - 2026\n"
+        "主修课程：数据结构\n西南林业大学 | 数据科学与大数据技术 | 本科 2022 - 2026\n"
+    )}, candidate_id="merged", capture_status="complete")
+    assert len({f.evidence.record_id for f in resume.facts["education_level"]}) == 2
+    group = ConditionGroup("AND", [
+        Criterion("education_level", "equals", "bachelor", "本科"),
+        Criterion("school", "verify", "双一流院校", "双一流院校"),
+    ])
+    result = evaluate_condition(group, resume)
+    assert [child.status for child in result.children] == ["PASS", "FAIL"]
+    assert result.status == "FAIL"
 
 
 def test_part_time_associate_fails_full_time_associate_requirement():

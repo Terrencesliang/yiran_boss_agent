@@ -1061,6 +1061,11 @@ def scope_education_evidence(resume: ResumeEvidence, conditions: list[Condition]
         }, observations=tuple(item for item in resume.observations if item.field not in fields or item.record_id in group))
         for group in groups
     ]
+    # 无校名片段与完整记录合并后可能只剩一组，但仍含多个原始 ID。
+    # 此时没有候选组需要比较，重复计算 AND 优先级会再次进入同一分组。
+    if len(projections) == 1:
+        return projections[0]
+
     def priority(projected):
         statuses = [evaluate_condition(condition, projected, model_findings=model_findings).status for condition in relevant]
         overall = combine_status("AND", statuses)

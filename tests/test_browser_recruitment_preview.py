@@ -12,6 +12,7 @@ from boss_agent.chrome_debug import (
     ChromeDebugClient,
     build_capture_recommend_candidates_expression_v2,
     build_clear_recommend_major_filter_expression,
+    build_recommend_filter_check_expression,
     build_recommend_filter_tags_expression,
     build_verified_recommend_detail_expression,
 )
@@ -350,6 +351,38 @@ def test_filter_readback_requires_exact_match(monkeypatch, selected, closed, ver
     assert client.check_recommend_filters("/recommend", {"学历": "本科"})["verified"] is verified
 
 
+@pytest.mark.skipif(not shutil.which("node"), reason="需要 Node 执行模拟 DOM")
+@pytest.mark.parametrize("label,accepted", [
+    ("筛选", True), ("筛选·4", True), ("筛选 · 12", True), ("筛选设置", False),
+])
+def test_recommend_filter_toggle_with_active_count(label, accepted):
+    script = r"""
+let opened=false, clicks=0;
+const visible={getClientRects:()=>[1],closest:()=>null};
+const toggle={...visible,querySelector:()=>({innerText:label}),
+  classList:{contains:()=>opened},click:()=>{opened=!opened;clicks++}};
+const groups=['年龄','活跃度[单选]','院校','专业','学历要求','经验要求','薪资待遇','求职状态'].map(name=>({
+  ...visible,innerText:name,querySelectorAll:()=>[{...visible,innerText:({
+    '活跃度[单选]':'本月活跃','院校':'双一流院校','学历要求':'本科'
+  })[name]||'不限'}]
+}));
+const panel={...visible,parentElement:{__vue__:{checkedFilters:{age:[22,28]}}},
+  querySelector:s=>s==='.filter-item'?groups[0]:null,querySelectorAll:()=>groups};
+globalThis.document={defaultView:{getComputedStyle:()=>({visibility:'visible'})},
+  querySelector:()=>null,querySelectorAll:s=>s.endsWith('.filter-label-wrap')?[toggle]:opened?[panel]:[]};
+globalThis.setTimeout=callback=>callback();
+"""
+    expression = build_recommend_filter_check_expression(False)
+    script += f"const label={json.dumps(label)};({expression}).then(result=>console.log(JSON.stringify([result,clicks])));"
+    result, clicks = json.loads(subprocess.run(["node"], input=script, encoding="utf-8",
+                                              capture_output=True, check=True).stdout)
+    assert result["closed"] is accepted
+    assert clicks == (2 if accepted else 0)
+    if accepted:
+        assert result["selected"] == {"年龄": ["22-28"], "活跃度": ["本月活跃"],
+                                      "院校": ["双一流院校"], "学历要求": ["本科"]}
+
+
 def test_detected_prior_page_filters_stop_collection(tmp_path, monkeypatch):
     client = ChromeDebugClient("http://127.0.0.1:9222", tmp_path)
     monkeypatch.setattr(client, "has_recommend_filter_tags", lambda *_: True)
@@ -652,7 +685,7 @@ const li = make('li');
 let expanded = true;
 const toggle = {
   ...make('toggle'),
-  querySelector: () => ({innerText:'筛选'}),
+  querySelector: () => ({innerText:'筛选·4'}),
   classList: {contains: () => expanded},
   click: () => {
     expanded = false;

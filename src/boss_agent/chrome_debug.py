@@ -8512,6 +8512,10 @@ def build_apply_recommend_filters_expression(
 """.strip()
 
 
+# BOSS 已应用条件时会在入口追加计数，例如「筛选·4」。
+_FILTER_LABEL_JS = r"/^筛选(?:\s*·\s*\d+)?$/"
+
+
 def build_recommend_filter_check_expression(reset: bool) -> str:
     return r"""
 (async () => {
@@ -8561,7 +8565,7 @@ def build_recommend_filter_check_expression(reset: bool) -> str:
     return selected;
   };
   const fail = {closed:false};
-  if (!doc || !toggle() || toggle().querySelector('.filter-label')?.innerText.trim() !== '筛选') return fail;
+  if (!doc || !toggle() || !__FILTER_LABEL__.test(toggle().querySelector('.filter-label')?.innerText.trim())) return fail;
   let before;
   if (RESET) {
     if (!await open()) return fail;
@@ -8582,7 +8586,7 @@ def build_recommend_filter_check_expression(reset: bool) -> str:
   toggle().click();
   return {before, selected, closed:await wait(closed)};
 })()
-""".replace("RESET", json.dumps(reset)).strip()
+""".replace("RESET", json.dumps(reset)).replace("__FILTER_LABEL__", _FILTER_LABEL_JS).strip()
 
 
 def build_recommend_filter_tags_expression() -> str:
@@ -9363,7 +9367,7 @@ def build_locate_recommend_candidate_expression(
     // 只收起实际挡住卡片的推荐筛选面板，不操作“应用”或“重置”。
     const panel = hit?.closest?.('.filter-panel');
     const toggle = panel?.closest?.('.recommend-filter')?.querySelector('.filter-label-wrap.expand');
-    if (toggle && isVisible(toggle) && text(toggle.querySelector('.filter-label')) === '筛选') {{
+    if (toggle && isVisible(toggle) && {_FILTER_LABEL_JS}.test(text(toggle.querySelector('.filter-label')))) {{
       toggle.click();
       for (let tick = 0; tick < 10; tick++) {{
         await sleep(80);
