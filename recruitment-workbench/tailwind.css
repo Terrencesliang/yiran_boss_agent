@@ -1968,6 +1968,7 @@
 .reader-tabs small,.reader-job span { color:#687381; font-size:14px; font-weight:400; }
 .reader-tabs b,.reader-tabs em,.reader-target::after { font-size:12px; font-style:normal; padding:3px 7px; border-radius:6px; background:#e3f5e8; color:#216736; }
 .reader-tabs em { color:#865400; background:#fff3d8; }
+.reader-options { margin-left:auto; }
 .reader-options button,.reader-find button { padding:7px; border-radius:7px; color:#526274; }
 .reader-options svg { width:20px; height:20px; }
 .reader-options button:hover,.reader-find button:hover { background:#edf7ef; color:#22683a; }

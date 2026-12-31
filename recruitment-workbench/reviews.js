@@ -923,6 +923,12 @@ function ocrLooksBad(text) {
   const cjk=(value.match(/[\u4e00-\u9fff]/g) || []).length;
   return value.length>40 && cjk/Math.max(1,value.length)<0.2;
 }
+function stripOcrNoise(text) {
+  // BOSS 页尾的「牛人分析器 / VIP专享 / 查看全部N项分析 / 免责声明」不是简历内容，展示时截掉
+  const lines=String(text || "").split("\n");
+  const cut=lines.findIndex(line=>/^(?:牛人分析器|为妥善保护牛人|未经BOSS直聘及牛人本人书面授权)/.test(line.trim()));
+  return (cut>=0?lines.slice(0,cut):lines).join("\n").replace(/\n{3,}/g,"\n\n").trim();
+}
 function resumePanel(row,fragments) {
   const sources=Object.entries(row.resume_sources || {}).filter(([,text])=>text.trim());
   const groups=[...new Set(["OCR","DOM",...fragments.map(ref=>ref.source_type)])];
@@ -933,22 +939,20 @@ function resumePanel(row,fragments) {
       (row.candidate_evidence.capture_status==="partial"?'<p class="muted">本次采集不完整，以下为已取得的正文。</p>':'')+
       (()=>{
         const docs=sources.map(([key,value])=>{
-          const kind=key.toUpperCase(), text=value.replace(/█+/g,"［已隐藏］");
-          return {kind,text,bad:kind==="OCR" && ocrLooksBad(text),display:kind==="DOM"?cleanResumeText(text):text};
-        }).sort((a,b)=>Number(b.kind==="OCR")-Number(a.kind==="OCR"));
-        const best=Math.max(0,docs.findIndex(doc=>!doc.bad));
-        return '<div class="reader-tools"><div class="reader-tabs" role="group" aria-label="简历来源">'+
-          docs.map(({kind,text,bad},i)=>'<button type="button" data-reader="tab" data-index="'+i+'" aria-pressed="'+(i===best)+'">'+
-            escape(sourceLabel(kind))+' <small>'+text.length.toLocaleString("en-US")+' 字</small>'+
-            (bad?'<em>识别质量较差</em>':i===best&&docs.length>1?'<b>推荐</b>':'')+'</button>').join("")+
-          '</div><div class="reader-options"><button type="button" data-reader="search" aria-label="搜索简历" title="搜索简历">'+readerIcon("search")+
+          const kind=key.toUpperCase();
+          const text=kind==="OCR"?stripOcrNoise(value.replace(/█+/g,"［已隐藏］")):value.replace(/█+/g,"［已隐藏］");
+          return {kind,text,display:kind==="DOM"?cleanResumeText(text):text};
+        });
+        // 只展示 OCR 文本（没有 OCR 时退到页面文本），不再提供来源切换
+        const doc=docs.find(item=>item.kind==="OCR") || docs[0];
+        return '<div class="reader-tools"><div class="reader-options"><button type="button" data-reader="search" aria-label="搜索简历" title="搜索简历">'+readerIcon("search")+
           '</button><button type="button" data-reader="copy" aria-label="复制当前文本" title="复制当前文本">'+readerIcon("copy")+'</button></div></div>'+
           '<div class="reader-find" hidden><input type="search" aria-label="查找内容" placeholder="查找简历内容"><span></span><button type="button" data-reader="next">下一个</button><button type="button" data-reader="search">关闭</button></div>'+
           '<div class="reader-feedback" role="status"></div>'+
-          docs.map(({kind,display,text},i)=>'<div class="reader-doc"'+(i===best?'':' hidden')+'><p class="reader-note">'+
-            (kind==="OCR"?'文字来自简历图片识别，重要信息请以原文为准。':'页面文本来自候选人列表摘要。')+
-            '</p><div class="reader-scroll" tabindex="0"><div class="proof-text">'+formatResumeHtml(display)+
-            '</div><pre hidden>'+escape(text)+'</pre></div></div>').join("");
+          '<div class="reader-doc"><p class="reader-note">'+
+            (doc.kind==="OCR"?'文字来自简历图片识别，重要信息请以原文为准。':'页面文本来自候选人列表摘要。')+
+            '</p><div class="reader-scroll" tabindex="0"><div class="proof-text">'+formatResumeHtml(doc.display)+
+            '</div><pre hidden>'+escape(doc.text)+'</pre></div></div>';
       })():
       '<p class="muted">'+(fragments.length?"此批次仅保存了用于筛选和复核的原文片段。":"此批次没有可显示的简历正文。")+'</p>')+
     (fragments.length?'<details class="proof-disclosure" id="candidate-section-evidence"'+(sources.length?'':' open')+
@@ -1366,7 +1370,10 @@ document.addEventListener("click",async event=>{
     if(Object.hasOwn(data,"resumeDownload")) {
       const row=reviewState.detail.candidate;
       const content=Object.entries(row.resume_sources || {}).filter(([,value])=>value.trim())
-        .map(([source,value])=>sourceLabel(source.toUpperCase())+"\n"+value.replace(/█+/g,"［已隐藏］")).join("\n\n");
+        .map(([source,value])=>{
+          const kind=source.toUpperCase(), text=value.replace(/█+/g,"［已隐藏］");
+          return sourceLabel(kind)+"\n"+(kind==="OCR"?stripOcrNoise(text):text);
+        }).join("\n\n");
       if(content) {
         const url=URL.createObjectURL(new Blob(["\uFEFF",content],{type:"text/plain;charset=utf-8"}));
         const link=document.createElement("a");
