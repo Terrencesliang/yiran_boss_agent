@@ -318,6 +318,24 @@ function taskSteps() {
       '<small class="step-sub">'+escape(step.sub)+'</small></span></li>';
   }).join("");
 }
+const localCityKey="仅推荐期望城市为本城市的牛人";
+function filterIcon(key){
+  const paths={
+    settings:"M3 6h3m4 0h11M3 12h11m4 0h3M3 18h5m4 0h9M6 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0M14 12a2 2 0 1 0 4 0 2 2 0 1 0-4 0M8 18a2 2 0 1 0 4 0 2 2 0 1 0-4 0",
+    pin:"M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0M15 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+    major:"M2 9l10-5 10 5-10 5zM6 11v6q6 4 12 0v-6M22 9v6",
+    grid:"M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+    reset:"M3 5v6h6M3 11a9 9 0 1 1 2 7",
+    info:"M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v5m0-9v.2"
+  };
+  return '<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="'+paths[key]+'"/></svg>';
+}
+function bossChips(){
+  return Object.entries(state.bossPageFilters).filter(([,v])=>v).map(([key,v])=>{
+    const label=key==="年龄"?v+" 岁":key===localCityKey?"仅限同城":key==="专业"?v.replaceAll(",","、"):v==="是"?key:v;
+    return '<button type="button" data-clear-filter="'+escape(key)+'" aria-label="移除'+escape(key)+'">'+escape(label)+'<span aria-hidden="true">×</span></button>';
+  }).join("");
+}
 function bossFilterCount() {
   return Object.values(state.bossPageFilters || {}).filter(v=>String(v || "").trim()).length;
 }
@@ -327,6 +345,9 @@ function updateBossFilterBadge() {
   const count=bossFilterCount();
   badge.textContent=count?"已选 "+count+" 项":"未设置";
   badge.classList.toggle("is-active",count>0);
+  const panel=badge.closest(".boss-page-filters");
+  panel.querySelector(".filter-chips").innerHTML=bossChips();
+  panel.querySelectorAll(".task-filter-grid [data-boss-page-filter]").forEach(el=>el.classList.toggle("has-filter",!!el.value));
 }
 function bossPageFilterEditor() {
   const options=Object.entries(workspace.boss_page_filter_options || {});
@@ -334,7 +355,7 @@ function bossPageFilterEditor() {
   const selectedMajors=(state.bossPageFilters["专业"] || "").split(",").filter(Boolean);
   const majorGroups=Object.entries(workspace.boss_major_groups || {});
   const count=bossFilterCount();
-  const majorEditor=majorGroups.length?'<details class="boss-major-editor"><summary>专业 · <span id="boss-major-count">'+
+  const majorEditor=majorGroups.length?'<details class="boss-major-editor"><summary>'+filterIcon("major")+'专业<span id="boss-major-count">'+
     (selectedMajors.length?"已选 "+selectedMajors.length+" / 5":"不限")+'</span></summary>'+
     '<p>最多选 5 项。若选项还未出现在 BOSS 快捷列表，筛选时会更新当前岗位的专业快捷项。</p><p id="boss-major-selection" role="status">'+
     escape(selectedMajors.join("、"))+'</p>'+
@@ -343,25 +364,35 @@ function bossPageFilterEditor() {
       '<details><summary>'+escape(group)+'</summary><div class="boss-major-options">'+names.map(name=>
         '<label><input type="checkbox" data-boss-major value="'+escape(name)+'"'+
         (selectedMajors.includes(name)?' checked':'')+'>'+escape(name)+'</label>').join("")+'</div></details>').join("")+'</details>':"";
-  return '<details class="boss-page-filters"'+
-    (state.bossFilterOpen || count?' open':'')+
-    '><summary class="task-filter-summary"><span>BOSS 页面筛选</span><span class="task-filter-right">'+
-    '<span id="boss-filter-badge" class="task-filter-badge'+(count?' is-active':'')+'">'+(count?'已选 '+count+' 项':'未设置')+
-    '</span><i class="task-chevron" aria-hidden="true"></i></span></summary>'+
-    '<div class="task-filter-body"><p class="task-filter-note">选项需要 BOSS 账号具备相应权限，开始筛选前会核验所选条件。</p>'+
-    (workspace.boss_page_filter_options["仅推荐期望城市为本城市的牛人"]?
-      '<label class="check"><input type="checkbox" data-boss-page-filter="仅推荐期望城市为本城市的牛人" value="是" '+
-      (state.bossPageFilters["仅推荐期望城市为本城市的牛人"]==="是"?"checked":"")+
-      '><span>仅推荐期望城市为本城市的牛人</span></label>':"")+
-    '<div class="task-filter-grid">'+options.filter(([key])=>(key!=="专业" || !majorEditor) && key!=="只看第一学历" && key!=="仅推荐期望城市为本城市的牛人").map(([key,values])=>'<label>'+escape(key)+
-      (key==="年龄"?'<input data-boss-page-filter="年龄" type="text" maxlength="5" pattern="[0-9]{2}-[0-9]{2}" '+
-        'placeholder="不限，例如 25-35" value="'+escape(state.bossPageFilters[key] || "")+'"></label>':
-      '<select data-boss-page-filter="'+escape(key)+'"><option value="">不限</option>'+
-      values.map(value=>'<option value="'+escape(value)+'"'+(state.bossPageFilters[key]===value?' selected':'')+'>'+
-        escape(value)+'</option>').join("")+'</select></label>')).join("")+'</div>'+
-    '<label class="check boss-first-degree"'+(state.bossPageFilters["院校"]==="公办本科"?"":" hidden")+'>'+
-    '<input type="checkbox" data-boss-first-degree '+(state.bossPageFilters["只看第一学历"]==="是"?"checked":"")+
-    '><span>只看第一学历（全日制本科）</span></label>'+majorEditor+'</div></details>';
+  const selected=state.bossPageFilters;
+  const job=workspace.job_records?.find(item=>item.job_id===state.job);
+  const city=job?.city || job?.job_name?.match(/_\s*([^\s_]+)/)?.[1];
+  const field=key=>{
+    const values=workspace.boss_page_filter_options[key];
+    if(!values)return "";
+    return '<label>'+escape(key)+(key==="年龄"?
+      '<input data-boss-page-filter="年龄" type="text" maxlength="5" pattern="[0-9]{2}-[0-9]{2}" placeholder="不限，例如 25-35" value="'+escape(selected[key] || "")+'"':
+      '<select data-boss-page-filter="'+escape(key)+'"')+' class="'+(selected[key]?"has-filter":"")+'">'+
+      (key==="年龄"?"":'<option value="">不限</option>'+values.map(value=>'<option value="'+escape(value)+'"'+(selected[key]===value?' selected':'')+'>'+escape(value)+'</option>').join("")+'</select>')+'</label>';
+  };
+  const groups=[
+    ["基本信息",["年龄","性别","学历要求","院校"]],
+    ["求职偏好",["求职状态","经验要求","薪资待遇","跳槽频率"]],
+    ["活跃与互动",["活跃度","近期没有看过","是否与同事交换简历","牛人关键词"]]
+  ];
+  return '<details class="boss-page-filters filter-sheet"'+(state.bossFilterOpen || count?' open':'')+'>'+
+    '<summary class="task-filter-summary">'+filterIcon("settings")+'<span>BOSS 页面筛选</span>'+
+    '<span id="boss-filter-badge" class="task-filter-badge'+(count?' is-active':'')+'">'+(count?'已选 '+count+' 项':'未设置')+'</span>'+
+    '<button type="button" data-clear-filter="" class="filter-reset">'+filterIcon("reset")+'重置</button><i class="task-chevron" aria-hidden="true"></i></summary>'+
+    '<div class="task-filter-body"><div class="filter-chips">'+bossChips()+'</div>'+
+    (workspace.boss_page_filter_options[localCityKey]?'<label class="city-filter">'+filterIcon("pin")+
+    '<span>'+localCityKey+'<small>'+(city?'当前岗位城市 · '+escape(city):'以 BOSS 当前岗位城市为准')+'</small></span>'+
+    '<input type="checkbox" role="switch" data-boss-page-filter="'+localCityKey+'" value="是" '+(selected[localCityKey]?'checked':'')+'><i aria-hidden="true"></i></label>':"")+
+    groups.map(([title,keys],index)=>'<div class="filter-heading">'+title+'</div><div class="task-filter-grid">'+keys.map(field).join("")+'</div>'+
+      (index===0?'<label class="check boss-first-degree"'+(selected["院校"]==="公办本科"?"":" hidden")+'>'+
+      '<input type="checkbox" data-boss-first-degree '+(selected["只看第一学历"]==="是"?"checked":"")+'><span>只看第一学历（全日制本科）</span></label>':"")).join("")+
+    (majorEditor || '<div class="task-filter-grid">'+field("专业")+'</div>')+
+    '<p class="task-filter-note">'+filterIcon("info")+'部分筛选项需要 BOSS 账号权限，开始筛选前会核验所选条件。</p></div></details>';
 }
 function categoryNames() {
   const catalog=typeof workspace!=="undefined"?workspace.category_catalog?.categories:null;
@@ -384,8 +415,8 @@ function categoryFilterEditor(mode) {
   const kind=level==="hard"?"core":"bonus";
   if(matrix)ensureMatrixRows();
   const custom=categories.filter(name=>!names.includes(name));
-  return '<details class="category-filter-box"'+(state.categoryFilterOpen?' open':'')+'>'+
-    '<summary class="task-filter-summary"><span>筛选类目</span><span class="task-filter-right">'+
+  return '<details class="category-filter-box filter-sheet"'+(state.categoryFilterOpen?' open':'')+'>'+
+    '<summary class="task-filter-summary">'+filterIcon("grid")+'<span>筛选类目</span><span class="task-filter-right">'+
     '<span class="task-filter-badge'+(count?' is-active':'')+'">'+(count?'已选 '+count+' 项':'未设置')+
     '</span><i class="task-chevron" aria-hidden="true"></i></span></summary>'+
     '<div class="task-filter-body"><p class="task-filter-note">匹配任一所选类目的产品或品牌经历即可。</p>'+
@@ -871,6 +902,18 @@ async function updateBrandLibrary(payload,remove=false) {
 }
 content.addEventListener("input",event=>{
   if(event.target.form?.id==="brand-category-form")brandLibrary.draft[event.target.name]=event.target.value;
+});
+content.addEventListener("click",event=>{
+  const button=event.target.closest(".boss-page-filters [data-clear-filter]");
+  if(!button)return;
+  event.preventDefault();
+  const key=button.dataset.clearFilter;
+  if(!key)state.bossPageFilters={};
+  else delete state.bossPageFilters[key];
+  if(key==="院校")delete state.bossPageFilters["只看第一学历"];
+  state.bossFilterOpen=true;
+  button.closest(".boss-page-filters").outerHTML=bossPageFilterEditor();
+  scheduleTaskParse(true);
 });
 content.addEventListener("change",event=>{
   const form=event.target.form;

@@ -2011,3 +2011,51 @@
   .reader-alert { padding:10px; font-size:13px; }
   .reader-alert span { flex:1; min-width:150px; }
 }
+
+/* BOSS 页面筛选与筛选类目 */
+details.filter-sheet,.task-criteria-card .filter-sheet {background:#fff;border:1px solid #dce9e3;border-radius:14px;padding:14px 18px;box-shadow:0 2px 8px #143c2d09;margin:0 0 14px;container-type:inline-size}
+.filter-sheet .task-filter-summary {display:flex;align-items:center;justify-content:flex-start;gap:9px;font-size:16px;font-weight:650;color:#182520}
+.filter-sheet svg {color:#009467;flex:none}
+.filter-sheet .task-filter-right,.filter-sheet .filter-reset,#boss-major-count {margin-left:auto}
+.filter-sheet .task-filter-right {gap:14px}
+.filter-sheet .task-filter-badge {background:none;color:#68746f;padding:2px 7px;font-size:12px}
+.filter-sheet .task-filter-badge.is-active {background:#def9ed;color:#00784d;padding:3px 10px}
+.filter-sheet .filter-reset {display:inline-flex;align-items:center;gap:5px;color:#58615f;font-size:13px;font-weight:500;padding:4px}
+.filter-sheet .filter-reset svg,.filter-sheet .task-filter-note svg {width:16px;height:16px;color:inherit}
+.filter-sheet .filter-reset:hover {color:#00865c}
+.filter-sheet[open] > summary .task-chevron {transform:rotate(225deg);margin-top:4px}
+.filter-sheet .task-filter-body {border:0;border-top:1px solid #edf1ef;border-radius:0;margin-top:12px;padding:14px 0 0}
+.filter-sheet .filter-chips {display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+.filter-sheet .filter-chips:empty {display:none}
+.filter-sheet .filter-chips button {padding:5px 11px;border-radius:7px;background:#e1f9ef;color:#006d48;font-weight:600;overflow-wrap:anywhere}
+.filter-sheet .filter-chips button:hover {background:#cdf5e4}
+.filter-sheet .filter-chips span {margin-left:9px;font-size:15px;font-weight:400}
+#plan .filter-sheet .city-filter,.filter-sheet label.city-filter {position:relative;display:flex;flex-direction:row;align-items:center;gap:10px;background:#eaf8f2;border-radius:10px;color:#19392b;font-size:14px;font-weight:600;padding:12px 14px;cursor:pointer}
+.filter-sheet .city-filter small {display:block;margin-top:3px;color:#587068;font-size:12px;font-weight:400}
+.filter-sheet .city-filter input {position:absolute;opacity:0;width:1px;right:18px}
+.filter-sheet .city-filter i {flex:none;margin-left:auto;border-radius:20px;background:#abb4b2;width:38px;height:22px;padding:3px}
+.filter-sheet .city-filter i:before {content:"";display:block;border-radius:50%;width:16px;height:16px;background:white;box-shadow:0 1px 3px #0002;transition:transform .15s}
+.filter-sheet .city-filter input:checked+i {background:#00986c}
+.filter-sheet .city-filter input:checked+i:before {transform:translateX(16px)}
+.filter-sheet .city-filter input:focus-visible+i {outline:2px solid #07795b;outline-offset:3px}
+.filter-sheet .filter-heading {display:flex;align-items:center;gap:9px;margin:17px 0 10px;font-size:14px;font-weight:650;color:#192922}
+.filter-sheet .filter-heading:before {content:"";width:4px;height:16px;background:#11b780;border-radius:3px}
+.filter-sheet .filter-heading:after {content:"";flex:1;height:1px;background:#e5ebe8}
+.filter-sheet .task-filter-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 18px}
+.filter-sheet .task-filter-grid label {display:grid;gap:5px;min-width:0;font-size:12.5px;color:#404e48}
+.filter-sheet .task-filter-grid :is(input,select) {height:35px;border:1px solid #ced7d3;border-radius:7px;font-size:13px;color:#52605a;min-width:0}
+.filter-sheet .task-filter-grid :is(input,select).has-filter {border-color:#00a471;color:#00734e;font-weight:600}
+.filter-sheet .boss-major-editor {border:1px solid #dce3df;border-radius:9px;margin:17px 0 0;padding:10px 13px}
+.filter-sheet .boss-major-editor>summary {display:flex;align-items:center;gap:9px;color:#20332b;font-size:14px;font-weight:600;cursor:pointer}
+.filter-sheet .boss-major-editor>summary:before {display:none}
+.filter-sheet .boss-major-editor>summary:after {content:"";width:7px;height:7px;border-right:1.5px solid;border-bottom:1.5px solid;transform:rotate(-45deg)}
+.filter-sheet .boss-major-editor[open]>summary:after {transform:rotate(45deg)}
+#boss-major-count {font-size:13px;color:#53625d;font-weight:400}
+.filter-sheet .task-filter-note {display:flex;align-items:center;gap:7px;color:#64736d;font-size:12px}
+.filter-sheet.boss-page-filters .task-filter-note {margin:13px 0 0}
+@container (max-width:420px) {
+ .filter-sheet .task-filter-grid {grid-template-columns:minmax(0,1fr)}
+ .filter-sheet .task-filter-summary {font-size:14px;gap:5px;flex-wrap:wrap}
+ .filter-sheet .filter-reset svg {display:none}
+ .filter-sheet .city-filter svg {display:none}
+}
