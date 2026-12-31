@@ -8813,6 +8813,14 @@ def _recommend_main_card_filter_javascript() -> str:
     const titleText = text((item || el).querySelector?.('div.title, .title'));
     return !(titleText.includes('\u4e3a\u4f60\u63a8\u8350') && titleText.includes('\u76f8\u4f3c'));
   };
+  // 新版推荐页同一个候选人会命中两个嵌套节点（外层 li.card-item + 内层 .candidate-card-wrap），
+  // 基于 ID 去重后读取卡片不受影响，但点开卡片 / 打招呼要求「唯一匹配」，必须只保留一个节点。
+  // 规则：优先保留外层 li.card-item；若被保留的节点里又包含另一个候选节点，只保留外层。
+  const dedupeCandidateCards = (el) => {{
+    const nodes = el.filter((node) => node && isVisible(node) && isMainCandidateCard(node));
+    const outer = nodes.filter((node) => !nodes.some((other) => other !== node && other.contains?.(node)));
+    return outer.length ? outer : nodes;
+  }};
 """.strip()
 
 
@@ -8901,9 +8909,8 @@ def build_capture_recommend_candidates_expression_v2(max_count: int, *, minimize
     }};
   }};
   {_recommend_main_card_filter_javascript()}
-  const primaryCards = Array.from(doc.querySelectorAll('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li')).filter((el) => isVisible(el) && isMainCandidateCard(el));
-  const cards = (primaryCards.length ? primaryCards : Array.from(doc.querySelectorAll('[data-geekid], [data-geek-id], .geek-card, .recommend-card, .candidate-card')))
-    .filter((el) => isVisible(el) && isMainCandidateCard(el))
+  const primaryCards = dedupeCandidateCards(Array.from(doc.querySelectorAll('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li')));
+  const cards = (primaryCards.length ? primaryCards : dedupeCandidateCards(Array.from(doc.querySelectorAll('[data-geekid], [data-geek-id], .geek-card, .recommend-card, .candidate-card'))))
     .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
   const seen = new Set();
   const candidates = [];
@@ -9155,10 +9162,8 @@ def build_locate_recommend_candidate_expression(
       && style.visibility !== 'hidden';
   }};
   {_recommend_main_card_filter_javascript()}
-  const primaryCards = Array.from(doc.querySelectorAll('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li'))
-    .filter((el) => isVisible(el) && isMainCandidateCard(el));
-  const cards = (primaryCards.length ? primaryCards : Array.from(doc.querySelectorAll('[data-geekid], [data-geek-id], .geek-card, .recommend-card, .candidate-card')))
-    .filter((el) => isVisible(el) && isMainCandidateCard(el))
+  const primaryCards = dedupeCandidateCards(Array.from(doc.querySelectorAll('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li')));
+  const cards = (primaryCards.length ? primaryCards : dedupeCandidateCards(Array.from(doc.querySelectorAll('[data-geekid], [data-geek-id], .geek-card, .recommend-card, .candidate-card'))))
     .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
   const strict = {json.dumps(strict_identity)};
   {_recommend_card_identity_javascript()}
@@ -9170,7 +9175,11 @@ def build_locate_recommend_candidate_expression(
     const id = cardIdentity(el) || (!strict && el.getAttribute('data-id')) || '';
     return {escaped_candidate_id} && id === {escaped_candidate_id};
   }});
-  const target = strict ? (matches.length === 1 ? matches[0] : null) : (matches[0] || cards[{int(card_index)}]);
+  // 防御：即使调用方传入的 cards 里仍有嵌套重复（例如同一 ID 同时出现在 li.card-item 和 .candidate-card-wrap），
+  // 也只保留最外层那个节点，避免 strict 模式因为 matches.length === 2 而永远 not_found。
+  // 去重后 strict 仍要求「刚好 1 个」：matches.length === 1 的语义不变，只是先去掉了嵌套重复
+  const uniqueMatches = matches.filter((el) => !matches.some((other) => other !== el && other.contains?.(el)));
+  const target = strict ? (uniqueMatches.length === 1 ? uniqueMatches[0] : null) : (uniqueMatches[0] || cards[{int(card_index)}]);
   if (!target) {{
     return JSON.stringify({{located: false, opened: false, reason: 'not_found', cardIndex: {int(card_index)}}});
   }}
@@ -10114,16 +10123,17 @@ def build_click_recommend_card_greet_expression(
     return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
   }};
   {_recommend_main_card_filter_javascript()}
-  const primaryCards = Array.from(doc.querySelectorAll('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li')).filter((el) => isVisible(el) && isMainCandidateCard(el));
+  const primaryCards = dedupeCandidateCards(Array.from(doc.querySelectorAll('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li')));
   const cards = (primaryCards.length
     ? primaryCards
-    : Array.from(doc.querySelectorAll('[data-geekid], [data-id], .candidate-card-wrap, .geek-card, .card-inner, li, [class*="card"]')).filter((el) => isVisible(el) && isMainCandidateCard(el))
+    : dedupeCandidateCards(Array.from(doc.querySelectorAll('[data-geekid], [data-id], .candidate-card-wrap, .geek-card, .card-inner, li, [class*="card"]')))
   );
   {_recommend_card_identity_javascript()}
   const matches = cards.filter((el) => candidateId && cardIdentity(el) === candidateId);
+  const uniqueMatches = matches.filter((el) => !matches.some((other) => other !== el && other.contains?.(el)));
   const result = (fields) => JSON.stringify({{candidateId, cardIndex, clicked: false, located: false, ...fields}});
-  if (matches.length !== 1) return result({{reason: 'candidate_id_not_unique_or_missing'}});
-  const target = matches[0];
+  if (uniqueMatches.length !== 1) return result({{reason: 'candidate_id_not_unique_or_missing'}});
+  const target = uniqueMatches[0];
   const buttons = Array.from(target.querySelectorAll('button.btn-greet, .btn-greet, button, [role="button"]'))
     .filter(isVisible);
   const statusNodes = Array.from(target.querySelectorAll('button.btn-greet, .btn-greet, .button-chat-wrap, button, a, [role="button"], span.btn-greet, div.btn-greet'))
@@ -10254,22 +10264,23 @@ def build_click_recommend_card_greet_expression(
     return detailNodes.some(isVisible);
   }};
   {_recommend_main_card_filter_javascript()}
-  const primaryCards = Array.from(doc.querySelectorAll('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li')).filter((el) => isVisible(el) && isMainCandidateCard(el));
+  const primaryCards = dedupeCandidateCards(Array.from(doc.querySelectorAll('li.card-item, .candidate-card-wrap, ul.recommend-card-list > li')));
   const cards = (primaryCards.length
     ? primaryCards
-    : Array.from(doc.querySelectorAll('[data-geekid], [data-id], .candidate-card-wrap, .geek-card, .card-inner, li, [class*="card"]')).filter((el) => isVisible(el) && isMainCandidateCard(el))
+    : dedupeCandidateCards(Array.from(doc.querySelectorAll('[data-geekid], [data-id], .candidate-card-wrap, .geek-card, .card-inner, li, [class*="card"]')))
   );
   const verifyOnly = {json.dumps(verify_only)};
   {_recommend_card_identity_javascript()}
   const matches = cards.filter((el) => candidateId && cardIdentity(el) === candidateId);
+  const uniqueMatches = matches.filter((el) => !matches.some((other) => other !== el && other.contains?.(el)));
   const result = (fields) => JSON.stringify({{candidateId, cardIndex, clicked: false, ...fields}});
-  if (matches.length !== 1) {{
+  if (uniqueMatches.length !== 1) {{
     return result({{
       reason: 'candidate_id_not_unique_or_missing',
       ...(verifyOnly ? {{detailOpen: hasDetailOpen(), pageNotice: collectNotice()}} : {{}})
     }});
   }}
-  const target = matches[0];
+  const target = uniqueMatches[0];
   const buttons = Array.from(target.querySelectorAll('button.btn-greet, .btn-greet, button, [role="button"]'))
     .filter(isVisible);
   const statusNodes = Array.from(target.querySelectorAll('button.btn-greet, .btn-greet, .button-chat-wrap, button, a, [role="button"], span.btn-greet, div.btn-greet'))

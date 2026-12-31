@@ -567,6 +567,50 @@ globalThis.document = {
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="需要 Node 执行模拟 DOM")
+def test_locate_candidate_with_nested_card_nodes_picks_outer_li():
+    """新版推荐页同一候选人同时命中 li.card-item 与 .candidate-card-wrap 两个节点时，
+    严格定位必须只保留外层 li，而不是因为「匹配到 2 个」返回 not_found。"""
+    from boss_agent.chrome_debug import build_locate_recommend_candidate_expression
+    expression = build_locate_recommend_candidate_expression(json.dumps("620513716314ac7c0HR72t-6E1RT"), 0, strict_identity=True)
+    script = """
+const style = {getComputedStyle: () => ({display:'block', visibility:'visible'}),
+  innerHeight:800, innerWidth:1200};
+globalThis.window = style;
+const make = (tag) => {
+  const node = {
+    isConnected: true,
+    innerText: '候选人\\n本科，电商运营经验丰富，熟悉天猫平台推广与店铺增长',
+    classList: {contains: () => false},
+    getAttribute: key => key === 'data-geekid' ? '620513716314ac7c0HR72t-6E1RT' : null,
+    getBoundingClientRect: () => ({width:600, height:160, top:40, bottom:200, left:40, right:640}),
+    matches: sel => tag === 'li' ? sel.includes('li.card-item') : sel.includes('.candidate-card-wrap'),
+    closest: () => null,
+    contains: (other) => other === node || (tag === 'li' && other === wrap),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    scrollIntoView: () => {}
+  };
+  return node;
+};
+const wrap = make('wrap');
+const li = make('li');
+li.contains = (other) => other === li || other === wrap;
+// querySelectorAll 按 DOM 顺序返回：外层 li 在前、内层 wrap 在后
+globalThis.document = {
+  defaultView: style,
+  documentElement: {clientHeight: 800, clientWidth: 1200},
+  querySelector: () => null,
+  querySelectorAll: sel => sel.includes('li.card-item') ? [li, wrap] : [],
+  elementFromPoint: () => li
+};
+""" + f"Promise.resolve({expression}).then(res => console.log(res));"
+    result = subprocess.run(["node"], input=script, encoding="utf-8", capture_output=True, check=True)
+    data = json.loads(result.stdout)
+    assert data["located"] is True, data
+    assert data["candidateId"] == "620513716314ac7c0HR72t-6E1RT"
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="需要 Node 执行模拟 DOM")
 @pytest.mark.parametrize("identity_key", ["encryptGeekId", "geekId"])
 def test_candidate_capture_reads_vue_geek_identity_when_card_has_no_data_attribute(identity_key):
     """BOSS 新版推荐页：卡片不再带 data-geekid，身份只在 .candidate-card-wrap.__vue__.geekInfo。"""
