@@ -951,10 +951,28 @@ function render() {
   if(state.page==="tasks" && typeof crRefreshFoot==="function")crRefreshFoot();
 }
 document.addEventListener("click", event=>{
+  const moreToggle=event.target.closest("[data-rail-more]");
+  if(moreToggle) {
+    const title=moreToggle.closest(".rail-more-title") || moreToggle;
+    const items=document.getElementById(title.getAttribute("aria-controls") || "rail-more-items");
+    const open=title.getAttribute("aria-expanded") === "true";
+    title.setAttribute("aria-expanded", String(!open));
+    if(items) items.hidden = open;
+    return;
+  }
   const button=event.target.closest("button");
   if(!button) return;
   const page=button.dataset.page || button.dataset.go;
-  if(page) navigate(page);
+  if(page) {
+    // 选中侧栏里「更多工具」下的子项时，自动展开分组，避免当前页藏在折叠里
+    const group=button.closest("#rail-more-items");
+    if(group) {
+      group.hidden=false;
+      const title=document.querySelector("[data-rail-more]");
+      if(title) title.setAttribute("aria-expanded","true");
+    }
+    navigate(page);
+  }
   if(button.dataset.id) details(button.dataset.id);
   if(button.dataset.catalogTab) {
     state.catalogTab=button.dataset.catalogTab;

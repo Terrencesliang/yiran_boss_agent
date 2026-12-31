@@ -120,23 +120,22 @@
   .rail-item:hover .icon,
   .rail-item.active .icon { @apply opacity-100; }
 
-  .rail-group { @apply grid; }
-  .rail-group > summary {
-    @apply relative flex w-full list-none items-center gap-2.5 rounded-[9px] px-3 py-2 text-left text-[13.5px] font-medium text-ink-soft transition-colors duration-150;
+  /* 「更多工具」：一行式折叠，和「工作流/配置」平级；展开后子项缩进，不再混用 details 箭头 */
+  .rail-more { @apply border-t border-line/80 pt-1.5; }
+  .rail-more-title {
+    @apply relative flex w-full items-center gap-2.5 rounded-[9px] px-3 py-2 text-left text-[11px] font-medium tracking-wide text-[#54755d] transition-colors duration-150;
   }
-  .rail-group > summary:hover { @apply bg-white/60 text-ink; }
-  .rail-group > summary::-webkit-details-marker { display: none; }
-  .rail-group > summary::marker { content: ""; }
-  .rail-group > summary::after {
-    content: "";
-    @apply ml-auto h-1.5 w-1.5 rotate-[-45deg] border-b border-r border-current opacity-60 transition-transform duration-150;
+  .rail-more-title:hover { @apply text-ink; }
+  .rail-more-chevron {
+    @apply ml-auto h-1.5 w-1.5 shrink-0 border-b border-r border-current opacity-50;
+    transform: rotate(-45deg);
+    transition: transform .15s ease;
   }
-  .rail-group[open] > summary::after { @apply rotate-45; }
-  .rail-group[open] { @apply mb-1; }
-  .rail-group > button {
-    @apply mt-0.5 pl-4 text-[12.5px] text-ink-mute;
-  }
-  .rail-group > button .icon { @apply h-[15px] w-[15px]; }
+  .rail-more-title[aria-expanded="true"] .rail-more-chevron { transform: rotate(45deg); }
+  .rail-more-items { @apply mt-0.5 grid gap-0.5; }
+  .rail-more-items[hidden] { display: none; }
+  .rail-more-items > .rail-item { @apply pl-7 text-[13px]; }
+  .rail-more-items > .rail-item .icon { @apply h-[15px] w-[15px]; }
 
   .rail-foot {
     @apply mt-auto flex items-center gap-2 border-t border-line px-2 pt-3 text-[12px] text-ink-mute;
@@ -1084,8 +1083,11 @@
   .rail-label, .rail-foot { display: none; }
   .rail-item, .rail-group > summary { @apply w-auto whitespace-nowrap px-2.5 py-1.5; }
   .rail-item.active::before { @apply bottom-0 left-1/2 top-auto h-[2px] w-4 -translate-x-1/2 translate-y-0 rounded-full; }
-  .rail-group { @apply flex; }
-  .rail-group:not([open]) > button { display: none; }
+  .rail-more { @apply border-t-0 pt-0; }
+  .rail-more-title { @apply w-auto whitespace-nowrap px-2.5 py-1.5 text-[13.5px] tracking-normal; }
+  .rail-more-items[hidden] { display: none; }
+  .rail-more-items { @apply mt-0.5 grid gap-0.5; }
+  .rail-more-items > .rail-item { @apply w-auto whitespace-nowrap pl-2.5; }
   .topbar { @apply static px-4; }
   .canvas { @apply px-4 pb-12 pt-4; }
 }
