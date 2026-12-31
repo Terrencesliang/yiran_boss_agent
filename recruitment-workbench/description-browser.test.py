@@ -26,6 +26,32 @@ def exercise(browser, url, desk):
     click("[data-sync-task]")
     wait("document.querySelector('#job').options.length===3")
     browser.choose("#job", js("document.querySelector('#job').options[1].value"))
+    if os.getenv("VERIFY_SKILL")=="1":
+        from boss_agent.recommend_preview import load_preview_task
+        from boss_agent.recommendation import rank_recruitment_preview
+        fill(".cond-text","熟悉直通车、万相台、淘宝客等推广工具")
+        click('[data-cr-open="core:0"]')
+        wait("document.querySelector('.cr-pv-label')?.innerText==='符合'")
+        assert js("crModal.draft.dims[0].concepts")==["直通车","万相台","淘宝客"]
+        click('[data-proof][value="实践证据"]')
+        wait("document.querySelector('.cr-pv-label')?.innerText==='符合'")
+        shot("skill")
+        click("[data-cr-resample]")
+        wait("document.querySelector('.cr-pv-label')?.innerText==='待核实'")
+        click("[data-cr-apply]")
+        click("[data-cond-save]")
+        wait("!!state.plan?.condition_rules || !!state.plan?.error")
+        plan=js("state.plan")
+        assert "condition_rules" in plan,plan.get("error")
+        report=rank_recruitment_preview(load_preview_task(plan["task"]),
+            [{"candidate_id":"fixture","sources":{"resume":"负责万相台日常投放"},"capture_status":"complete"}],
+            experience_policy={"conditions":plan["condition_rules"]})
+        assert report["ranked_candidates"][0]["hard_filters"][0]["method"]=="condition_policy"
+        click('[data-cr-open="core:0"]')
+        assert js("crModal.draft.options.proof==='实践证据'")
+        assert not browser.runtime_errors
+        print("PASS skill")
+        return
     if os.getenv("VERIFY_EDUCATION")=="1":
         fill(".cond-text","全日制大专及以上学历")
         click('[data-cr-open="core:0"]')

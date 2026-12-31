@@ -18,7 +18,7 @@ const crNormalize = raw => {
   for (const [id, r] of Object.entries(raw)) {
     if (!r || !r.en || !Array.isArray(r.dims) || !r.dims.length) continue;
     out[id] = {
-      en: true, ...(r.kind==="education"?{kind:r.kind,options:{...r.options}}:{}), ...(r.kind==="experience_presence"?{kind:r.kind}:{}),
+      en: true, ...(["education","skill"].includes(r.kind)?{kind:r.kind,options:{...r.options}}:{}), ...(r.kind==="experience_presence"?{kind:r.kind}:{}),
       mode: ["strict", "standard", "loose"].includes(r.mode) ? r.mode : "standard",
       desc: String(r.desc || ""),
       dims: r.dims.map(d => ({
@@ -49,6 +49,7 @@ function crRuleSet(id, rule) {
 // 规则 → 一句话摘要：平台限天猫 · 店长也算 · 排除纯客服、美工
 function crSummary(rule) {
   if (!rule) return "";
+  if(rule.kind==="skill")return rule.dims[0].concepts.join("、")+" 任一 · "+rule.options.proof;
   if(rule.kind==="education")return crEducationSummary(rule.options);
   const parts = [];
   for (const d of (rule.dims || [])) {
@@ -87,7 +88,28 @@ function crEducationHtml(o){
     '</div></section>'+group("form","学习形式",["不限","全日制","非全日制"])+group("graduation","毕业状态",["不限","已毕业","在读"])+
     '<p class="cr-mini">学历、学习形式和毕业状态需由同一条教育记录证明。缺少必要信息时保留待核实。</p>';
 }
+function crSkillTemplate(text){
+  const raw=text.replace(/^(?:要求|需|能够|能|具备|可|有|对|熟练|熟悉|掌握|精通|擅长|了解|使用|操作|运用|应用|常用|主流|\s)+/,"")
+    .replace(/(?:等(?:各类|常用)?(?:推广|运营|办公|设计|营销|数据分析|投放|开发|AI)?工具|等软件|等技能|等|的使用|的操作|优先|[。；])+\s*$/i,"");
+  const concepts=[...new Set(raw.split(/[,，、；;]|或者|或|以及|及|和|与/).map(x=>x.trim()).filter(Boolean))];
+  const proof=/熟练|操作|使用|实操|运用/.test(text)?"实践证据":"明确提及";
+  return {kind:"skill",options:{proof},mode:"standard",desc:text,ex:[],adj:[],
+    dims:[{name:"技能",req:"required",concepts:concepts.length?concepts:[text],aliases:[]}]};
+}
+function crSkillHtml(d){
+  const input=(name,key,values,hint)=>'<label>'+name+'<input data-skill="'+key+'" value="'+escape(values.join("、"))+'" placeholder="'+hint+'"></label>';
+  return '<section class="cr-card"><h3>技能与工具</h3><p class="cr-mini">任一技能满足证据要求即可。多个词用顿号或逗号分隔。</p>'+
+    '<div class="cr-pair">'+input("认定关键词","concepts",d.dims[0].concepts,"填写技能或工具名称")+'</div>'+
+    '<div class="cr-pair">'+input("同义词或简称（选填）","aliases",d.dims[0].aliases,"其他等价说法")+
+    input("排除词（选填）","ex",d.ex,"不认可的表述")+'</div></section>'+
+    '<section class="cr-card"><h3>证据要求</h3><div class="cr-pair">'+
+    [["明确提及","简历中明确写出技能"],["实践证据","同段说明如何使用"]].map(([v,h])=>
+      '<label class="cr-mode'+(d.options.proof===v?' is-on':'')+'"><input type="radio" name="skill-proof" data-proof value="'+v+'"'+
+      (d.options.proof===v?' checked':'')+'><span class="cr-mode-t">'+v+'</span><span class="cr-mode-s">'+h+'</span></label>').join("")+
+    '</div></section><p class="cr-mini">未提及相关技能，或仅表达学习意向时，保留待核实。</p>';
+}
 function crType(text) {
+  if(!/经验|经历|学历|专业|行业|实操/.test(text)&&/熟悉|熟练|掌握|精通|擅长|工具|软件操作|技能|会使用/.test(text))return "skill";
   if(/学历|初中|高中|中专|大专|专科|本科|学士|硕士|博士/.test(text)&&!/经验|经历|实操/.test(text))return "education";
   return /经验|经历|实操|实战|履历|工作背景|从业背景|项目背景|任职背景|操盘案例|做过|曾任|带过团队|独立完成过|(?:曾经?|独立|实际|深度)(?:参与|负责|操盘|从事|对接|主导|跟进|管理|运营)|(?:参与|负责|操盘|从事|对接|任职|主导|跟进|管理|运营|执行|带领|接触|服务|实施|使用|开展|开发|搭建|组织|操作)过/.test(text) ? "experience" : "generic";
 }
@@ -97,11 +119,12 @@ function crPresence(text){
 function crHasDuration(text){
   return /(?:\d+(?:\.\d+)?|[一二三四五六七八九十两]+)\s*(?:个?月|年)(?!\d{1,2}月)|半年/.test(text.replace(/\d{4}年/g,""));
 }
-const crTypeLabel = { education:"学历类", experience: "经验类", generic: "通用条件" };
+const crTypeLabel = { skill:"技能类", education:"学历类", experience: "经验类", generic: "通用条件" };
 
 // 默认规则模板（按条件文本推断一个可编辑草稿，未启用；不伪造模型调用）
 function crTemplate(text, type) {
   const t = String(text || "");
+  if(type==="skill")return crSkillTemplate(t);
   if(type==="education")return crEducationTemplate(t);
   const exp = type === "experience" || /经验|年|个月/.test(t);
   if(crPresence(t)||type==="presence"){
@@ -326,6 +349,12 @@ function crPreviewPolicy(){
   }
   if(d.ex.length)rows.push(["排除",d.ex]);
   if(d.adj.length)rows.push([d.mode==="loose"?"相近业务":"仅宽松时计入",d.adj]);
+  if(d.kind==="skill"){
+    const dim=d.dims[0];
+    const box=document.querySelector("#cr-parsed");
+    box.innerHTML="<strong>认定要求</strong><p>"+escape([...dim.concepts,...dim.aliases].join("、")||"请填写技能")+" · 任一满足</p><p>"+escape(d.options.proof)+"</p>";
+    return;
+  }
   if(d.kind==="education")return;
   const box=document.querySelector("#cr-parsed");
   if(!box)return;
@@ -407,7 +436,7 @@ function crApplyDraft() {
   const d=structuredClone({...crModal.draft,...crModal.proposal});
   if(crModal.type!=="generic" && !crModal.explicitOff)d.en=true;
   if(crPresence(crModal.text)||crModal.draft.kind==="experience_presence")d.kind="experience_presence";
-  else if(d.kind!=="education")delete d.kind;
+  else if(!["skill","education"].includes(d.kind))delete d.kind;
   const invalid=message=>{
     const note=document.querySelector("#cr-modal .cr-foot-note");
     note.textContent=message;
@@ -415,6 +444,7 @@ function crApplyDraft() {
     note.setAttribute("role","alert");
   };
   if(d.en){
+    if(d.kind==="skill"&&!d.dims[0].concepts.length)return invalid("请填写认定关键词");
     if(!d.dims.length || d.dims.length>16)return invalid("请设置 1 至 16 个维度");
     if(d.desc.length>2000)return invalid("说明不能超过 2000 字");
     const names=new Set();
@@ -448,6 +478,10 @@ function crResetDraft() {
 
 /* ---------------- 预览 ---------------- */
 function crSample(){
+  if(crModal.draft.kind==="skill"){
+    const word=crModal.draft.dims[0].concepts[0]||"";
+    return crModal.sample?"技能清单："+word:"项目职责：使用"+word+"完成日常业务，定期分析数据并优化执行方案。";
+  }
   if(crModal.draft.kind==="education"){
     const o=crModal.draft.options;
     return ["最高学历 · "+(o.form==="不限"?"全日制":o.form)+o.minimum+" · "+(o.graduation==="在读"?"在读":"已毕业"),
@@ -489,10 +523,10 @@ async function crPreviewRun(){
       signal:crModal.controller.signal,body:JSON.stringify({action:"preview_condition",job_id:state.job,
         text:crModal.text,draft,resume})});
     if(seq!==crModal.previewSeq || !body.isConnected)return;
-    if(draft.kind==="experience_presence"||draft.kind==="education"){
+    if(["experience_presence","education","skill"].includes(draft.kind)){
       const st=result.status;
       const ai=result.method==="experience_presence_ai";
-      note.textContent=draft.kind==="education"?"学历证据核验 · 与实际筛选共用规则":ai?"AI 语义判定 · 按实际职责核验":"暂未完成语义核验";
+      note.textContent=draft.kind==="skill"?"技能证据核验 · 与实际筛选共用规则":draft.kind==="education"?"学历证据核验 · 与实际筛选共用规则":ai?"AI 语义判定 · 按实际职责核验":"暂未完成语义核验";
       const style=st==="PASS"?"on":st==="FAIL"?"off":"warn";
       const label={PASS:"符合",FAIL:"不符合",UNKNOWN:"待核实"}[st]||"待核实";
       body.innerHTML='<div class="cr-pv-sum is-'+style+'"><div class="cr-pv-label">'+label+
@@ -617,6 +651,7 @@ function crRenderModal() {
         '<button type="button" class="cr-btn" data-cr-close>取消</button>' +
         '<button type="button" class="cr-btn is-primary" data-cr-apply>应用到本条</button></div>' +
     "</div>";
+  if(d.kind==="skill")dlg.querySelector(".cr-left").innerHTML=crSkillHtml(d);
   if(d.kind==="education"){
     dlg.querySelector(".cr-left").innerHTML=crEducationHtml(d.options);
     dlg.querySelector("#cr-parsed").innerHTML="<strong>认定要求</strong><p>"+escape(crEducationSummary(d.options))+"</p>";
@@ -630,7 +665,7 @@ function crRenderModal() {
   }else{
     if(crModal.resume){
       const box=document.createElement("textarea");
-      box.placeholder=crModal.draft.kind==="education"?"粘贴脱敏教育记录，如全日制大专，已毕业":"请粘贴脱敏经历，已配置 AI 时将发送给模型判定";box.rows=6;box.value=crModal.resume;
+      box.placeholder=crModal.draft.kind==="skill"?"粘贴脱敏技能或项目描述":crModal.draft.kind==="education"?"粘贴脱敏教育记录，如全日制大专，已毕业":"请粘贴脱敏经历，已配置 AI 时将发送给模型判定";box.rows=6;box.value=crModal.resume;
       box.oninput=()=>{crModal.resume=box.value;clearTimeout(crModal.previewTimer);crModal.previewTimer=setTimeout(crPreviewRun,800);};
       dlg.querySelector("[data-cr-try]").replaceWith(box);
     }
@@ -707,6 +742,14 @@ function xpRuleFieldsHtml(rule) {
       else clearTimeout(crModal.previewTimer);
       return;
     }
+    if(t.dataset.skill){
+      const words=[...new Set(t.value.split(/[,，、;；]/).map(v=>v.trim()).filter(Boolean))];
+      if(t.dataset.skill==="ex")crModal.draft.ex=words;
+      else crModal.draft.dims[0][t.dataset.skill]=words;
+      clearTimeout(crModal.previewTimer);
+      crModal.previewTimer=setTimeout(crPreviewRun,300);
+      return;
+    }
     if(!t.matches("[data-cr-adj],[data-cr-dimalias]"))return;
     crModal.protect=true;
     if(crModal.parsePending)crParseNow();
@@ -728,6 +771,7 @@ function xpRuleFieldsHtml(rule) {
   document.addEventListener("change", event => {
     if (!crModal.open || !event.target.closest("#cr-modal")) return;
     const t = event.target;
+    if(t.hasAttribute("data-proof")){crModal.draft.options.proof=t.value;crRenderModal();return;}
     if(t.dataset.edu){
       const d=crModal.draft,o=d.options,key=t.dataset.edu;
       o[key]=t.value;
@@ -862,7 +906,7 @@ function xpRuleFieldsHtml(rule) {
     if (t.closest("[data-cr-resample]")) { crModal.resume=""; crModal.sample=(crModal.sample+1)%(crModal.draft.kind==="education"?3:2); crRenderModal(); return; }
     if (t.closest("[data-cr-try]")) {
       const box=document.createElement("textarea");
-      box.placeholder=crModal.draft.kind==="education"?"粘贴脱敏教育记录，如全日制大专，已毕业":"请粘贴脱敏经历，已配置 AI 时将发送给模型判定";box.rows=6;box.value=crModal.resume;
+      box.placeholder=crModal.draft.kind==="skill"?"粘贴脱敏技能或项目描述":crModal.draft.kind==="education"?"粘贴脱敏教育记录，如全日制大专，已毕业":"请粘贴脱敏经历，已配置 AI 时将发送给模型判定";box.rows=6;box.value=crModal.resume;
       box.oninput=()=>{crModal.resume=box.value;clearTimeout(crModal.previewTimer);crModal.previewTimer=setTimeout(crPreviewRun,800);};
       t.closest("button").replaceWith(box);box.focus(); return; }
   });
