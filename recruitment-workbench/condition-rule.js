@@ -78,17 +78,15 @@ function crTemplate(text, type) {
       ex: [], adj: [],
     };
   }
-  if (exp && t.includes("天猫") && t.includes("运营")) return {
+  if (exp && /^天猫(?:店铺)?运营$/.test(crSubject(t))) return {
     mode:"standard",desc:"负责天猫店铺日常运营、活动策划或推广投放的经历都算。天猫店长也算，只做客服或美工的不算。",
     dims:[{name:"平台",req:"required",concepts:["天猫","天猫店铺","天猫店"],aliases:[]},
           {name:"角色",req:"supporting",concepts:["运营","店长"],aliases:[]}],
     ex:["客服","美工"],adj:[]
   };
   if (exp) {
-    const kw = t.replace(/[≥≤><=]|至少|不超过|以上|以内|经验|相关|优先|\d+\s*(年|个月)/g, "").replace(/[（）()]/g, "").trim();
-    const dims = [];
-    if (kw) dims.push({ name: "对象", req: "required", concepts: [kw.slice(0, 12)], aliases: [] });
-    return { mode: "standard", desc: "简历中有明确对应经验的经历即算；只有相近业务或未写明职责的待核实。", dims, ex: [], adj: [] };
+    const dims=crTargetDimensions(t);
+    return {mode:"standard",desc:dims.map(d=>d.name+(d.req==="supporting"?"辅助":"")+"："+d.concepts.join("、")).join("；"),dims,ex:[],adj:[]};
   }
   return { mode: "standard", desc: "在简历中明确写明与该条件相关的经历即算。", dims: [{ name: "条件", req: "required", concepts: [t.slice(0, 10) || "条件"], aliases: [] }], ex: [], adj: [] };
 }
@@ -117,15 +115,219 @@ async function crSuggest(button){
     }catch{label="模型暂不可用，使用模板建议";}
   }
   if(!crModal.open||draft!==crModal.draft)return;
-  const summary=suggestion.dims.map(d=>d.name+" · "+d.concepts.join("、")).join("\n");
-  if(confirm(label+"\n"+suggestion.desc+"\n"+summary+"\n替换当前草稿内容？仍可修改，启用开关保持不变。")){
+  button.disabled=false;
+  button.textContent="✦ 帮我起草";
+  const dialog=document.createElement("dialog");
+  dialog.id="cr-suggestion";
+  dialog.setAttribute("aria-labelledby","cr-suggestion-title");
+  const row=(name,words,style="")=>words?.length?
+    '<div class="cs-row '+style+'"><dt>'+escape(name)+'</dt><dd>'+
+    words.map(w=>'<span>'+escape(w)+'</span>').join("")+'</dd></div>':"";
+  const source=label.split(" · ")[0];
+  const scope={strict:"严格",standard:"标准",loose:"宽松"}[suggestion.mode]||"标准";
+  dialog.innerHTML='<header><span class="cs-star" aria-hidden="true">✦</span>'+
+    '<h2 id="cr-suggestion-title">起草建议</h2><button type="button" aria-label="关闭建议" data-dismiss>×</button></header>'+
+    '<main><h3>'+escape(crModal.text)+'</h3><small>'+escape(source)+' · '+scope+'认定</small>'+
+    '<p>'+escape(suggestion.desc)+'</p><dl>'+
+    suggestion.dims.map(d=>row(d.name,d.concepts,d.req==="required"?"required":"")+
+      row(d.name+"同义词",d.aliases)).join("")+
+    row("相近业务",suggestion.adj)+row("排除条件",suggestion.ex,"excluded")+'</dl></main>'+
+    '<footer><small>采用后可继续编辑，启用状态不变。</small><div>'+
+    '<button type="button" data-dismiss>保留原稿</button><button type="button" data-use>采用建议</button></div></footer>';
+  document.body.appendChild(dialog);
+  dialog.addEventListener("close",()=>dialog.remove(),{once:true});
+  dialog.onkeydown=event=>{
+    if(event.key!=="Escape")return;
+    event.preventDefault();
+    event.stopPropagation();
+    dialog.close();
+  };
+  dialog.onclick=event=>{
+    if(event.target.closest("[data-dismiss]"))dialog.close();
+    if(!event.target.closest("[data-use]"))return;
+    dialog.close();
+    if(!crModal.open||draft!==crModal.draft)return;
+    crResetParser(true);
     Object.assign(draft,suggestion,{_template:label.includes("模板")});
-  }
-  crRenderModal();
+    crRenderModal();
+    document.querySelector("#cr-desc")?.focus();
+  };
+  dialog.showModal();
 }
+
+// Only extract explicit phrases. Unrecognized prose stays in the description for review.
+function crSubject(text){
+  return text.replace(/(?:至少|不低于|超过|满)?\s*[≥≤><=]*\s*(?:\d+(?:\.\d+)?|[一二两三四五六七八九十]+)\s*(?:年|个月)(?:及?以上|以内)?|相关|工作经验|经验|经历|优先|[（）()]/g,"").replace(/^(?:具有|具备|有过|有)/,"").trim();
+}
+function crTargetDimensions(text){
+  const subject=crSubject(text);
+  if(!subject)return [];
+  const {dims}=crParseDescription(subject);
+  if(!dims.length)return [{name:"对象",req:"required",concepts:[subject.slice(0,32)],aliases:[]}];
+  if(!dims.some(d=>d.req==="required"))dims[0].req="required";
+  return dims;
+}
+function crParseDescription(text){
+  const groups=new Map(), ex=new Set(), adj=new Set(), unresolved=[], synonyms=[], unrestricted=new Set();
+  const platforms=/天猫|淘宝|京东|抖音|快手|拼多多|小红书|视频号|微信|亚马逊|独立站|TikTok|Shopee|Lazada|Temu/gi;
+  const roles=/前端开发工程师|后端开发工程师|开发工程师|工程师|程序员|会计|销售经理|采购经理|运营主管|运营经理|运营专员|店铺店长|店长|运营|主播|客服|美工|设计师|导购|销售|招聘专员|人事专员|人力资源|产品经理|项目经理|策划师|助理/g;
+  const duties=/软件开发|前端开发|后端开发|开发|供应链管理|客户拓展|日常运营|店铺运营|活动策划|推广投放|广告投放|直播运营|直播带货|数据分析|商品上架|选品|投流|投放|推广|招聘|员工关系|培训|薪酬管理/g;
+  const add=(name,words,req)=>{
+    if(!words.length)return;
+    const d=groups.get(name)||{name,req,concepts:[],aliases:[]};
+    if(req==="required")d.req=req;
+    d.concepts=[...new Set([...d.concepts,...words])];
+    groups.set(name,d);
+  };
+  const split=value=>value.split(/、|或者|以及|或|和|与|[/|]/).map(w=>w.trim()).filter(w=>w&&w.length<=32);
+  const parts=text.replace(/(算|计入|认可|不符合|可接受)[，,]/g,"$1。").split(/[。！？；;\n]|[，,](?=只|仅|不|排除|必须|允许|平台|角色|职责|行业|相近|也|但是|但|纯|[^，,。]{1,12}(?:也叫|又称|也称为|等同于|同义词是|的别称是|也包括))/).map(x=>x.trim()).filter(Boolean);
+  for(const part of parts){
+    const p=part.replace(/[，,]/g,"、").replace(/^(?:但|但是|其中)(?=只|不|排除|仅)/,"");
+    if(/不排除|不是不|不一定|除非|不要求|待核实|未注明/.test(p)){unresolved.push(part);continue;}
+    const free=p.match(/^(?:不限|不限制)(平台|角色|岗位|职责|品类|技术|行业)$|^(平台|角色|岗位|职责|品类|技术|行业)(?:不限|不限制)$/);
+    if(free){unrestricted.add((free[1]||free[2]).replace("岗位","角色"));continue;}
+    const alias=p.match(/^(.{1,20}?)(?:也叫|又称|也称为|等同于|同义词是|的别称是|也包括)[：:\s]*(.+)$/);
+    if(alias){synonyms.push([alias[1],split(alias[2]),part]);continue;}
+    const negative=p.match(/^(?:排除(?:岗位|条件)?|不接受|不计入|不包括|不含|不算|不认可)[：:为\s]*(.+)$/) ||
+      p.match(/^(.+?)(?:的经历|经历|岗位|的)?(?:均|都|一律)?(?:不算|不计入|不认可|不符合|不接受|不计|除外)$/);
+    if(negative){
+      const words=split(negative[1].replace(/^(?:仅限|只做|只负责|仅做|纯|仅从事|只从事)/,"").replace(/(?:的经历|岗位|经历|的不算|不算|不计入)$/,""));
+      for(const w of words)ex.add(w.replace(/^纯/,""));
+      if(!words.length)unresolved.push(part);
+      continue;
+    }
+    const near=p.match(/^(.+?)(?:等)?(?:相近业务|相近行业|类似业务)(?:也算|也认可|可以计入)$/);
+    if(near){split(near[1].replace(/等$/,"")).forEach(w=>adj.add(w));continue;}
+    const related=p.match(/^(?:允许|接受)?(?:相近业务|相关业务|相近行业)[：:为包括\s]*(.+)$/);
+    if(related){split(related[1]).forEach(w=>adj.add(w));continue;}
+    const explicit=p.match(/^(?:必须|限定|仅限)?(平台|角色|岗位|职责|品类|技术|行业|对象)(必须|辅助|限于|仅限|要求|为|限)?[：:\s]*(.+)$/);
+    if(explicit && (explicit[2]||/[：:]/.test(p))){
+      const name=explicit[1]==="岗位"?"角色":explicit[1];
+      add(name,split(explicit[3].replace(/^(?:是|为)/,"")),explicit[2]==="辅助"?"supporting":"required");
+      continue;
+    }
+    if(/不算|不计|不认可|不得|无需|没有|未从事|不能|不含|不接受|除外/.test(p)){
+      unresolved.push(part);
+      continue;
+    }
+    const ps=p.match(platforms)||[], rs=p.match(roles)||[], ds=p.match(duties)||[];
+    const hard=/必须|一定要|仅限|只算|需具备/.test(p);
+    add("平台",ps,"required");
+    add("角色",rs,hard&&!ps.length?"required":"supporting");
+    add("职责",ds,hard&&!ps.length?"required":"supporting");
+    const sectors=p.match(/跨境电商|直播电商|互联网|制造业|医疗器械|医疗|教育|金融|餐饮|零售|物流|房地产|汽车|游戏|SaaS/gi)||[];
+    const products=p.match(/服饰|服装|女装|男装|童装|美妆|护肤品|母婴|食品|家居|数码|珠宝/g)||[];
+    const tech=p.match(/\b(?:JavaScript|TypeScript|Java|Python|React|Vue|SQL|Golang|PHP)\b|C\+\+/gi)||[];
+    add("行业",sectors,"required");
+    add("品类",products,"required");
+    add("技术",tech,"required");
+    if(!ps.length&&!rs.length&&!ds.length&&!sectors.length&&!products.length&&!tech.length){
+      const word=p.match(/^(.{1,16}?)(?:也算|可以计入|也认可|算数)$/);
+      if(word)add("角色",[word[1]],"supporting");
+      else unresolved.push(part);
+    }
+  }
+  for(const [word,aliases,part] of synonyms){
+    const dim=[...groups.values()].find(d=>d.concepts.includes(word));
+    if(!dim){unresolved.push(part);continue;}
+    dim.aliases=[...new Set([...dim.aliases,...aliases])].filter(w=>!dim.concepts.includes(w));
+  }
+  return {dims:[...groups.values()],ex:[...ex].filter(Boolean),adj:[...adj],unresolved,unrestricted};
+}
+function crParseNow(){
+  if(!crModal.parsePending)return;
+  crModal.parsePending=false;
+  const d=crModal.draft;
+  const {unresolved,unrestricted,...parsed}=crParseDescription(d.desc);
+  crModal.unresolved=unresolved;
+  crModal.proposal=null;
+  if(!parsed.dims.length && !parsed.ex.length && !parsed.adj.length && !unrestricted.size){
+    crModal.parseNote="未提取到明确规则，保留现有设置。可写「平台：天猫；排除：客服」。";
+    return;
+  }
+  if(!parsed.dims.length)parsed.dims=structuredClone(d.dims);
+  else if(crModal.type==="experience"){
+    const base=crTargetDimensions(crModal.text);
+    const missing=base.filter(x=>!parsed.dims.some(y=>y.name===x.name) &&
+      !x.concepts.some(w=>parsed.ex.includes(w)) && (x.name!=="对象"||!parsed.dims.some(y=>y.req==="required")));
+    parsed.dims.unshift(...missing.filter(x=>x.req==="required"));
+    parsed.dims.push(...missing.filter(x=>x.req!=="required"));
+    if(!parsed.dims.some(x=>x.req==="required")){
+      const primary=parsed.dims.find(x=>base.some(y=>y.name===x.name&&y.req==="required"));
+      if(primary)primary.req="required";
+    }
+  }
+  for(const dim of parsed.dims){
+    const old=d.dims.find(x=>x.name===dim.name && x.concepts.some(w=>dim.concepts.includes(w)));
+    if(old && crModal.protect)dim.aliases=[...new Set([...dim.aliases,...old.aliases])].filter(w=>!dim.concepts.includes(w));
+  }
+  for(const name of unrestricted){
+    const dim=parsed.dims.find(x=>x.name===name);
+    if(dim)dim.req="off";
+    else unresolved.push(name+"不限");
+  }
+  if(crModal.protect && JSON.stringify(parsed)!==JSON.stringify({dims:d.dims,ex:d.ex,adj:d.adj})){
+    crModal.proposal=parsed;
+    crModal.parseNote="应用时将采用右侧解析结果。也可以选择保留手动设置。";
+  }else{
+    Object.assign(d,parsed);
+    crModal.parseNote="已解析，可在右侧查看逐段匹配情况。";
+  }
+}
+function crPreviewPolicy(){
+  const d={...crModal.draft,...crModal.proposal};
+  const rows=[];
+  for(const dim of d.dims){
+    if(dim.req==="off"){rows.push([dim.name,["不限"]]);continue;}
+    rows.push([dim.req==="required"?"必须满足":"可作参考",[dim.name+" · "+dim.concepts.join(" 或 ")+(dim.aliases.length?"（也叫"+dim.aliases.join("、")+"）":"")]]);
+  }
+  if(d.ex.length)rows.push(["排除",d.ex]);
+  if(d.adj.length)rows.push([d.mode==="loose"?"相近业务":"仅宽松时计入",d.adj]);
+  const box=document.querySelector("#cr-parsed");
+  if(!box)return;
+  box.innerHTML='<strong>'+(crModal.proposal?"待确认的解析结果":"解析结果")+'</strong><span class="cr-state">'+(d.en?"草稿已启用":"仅预览 · 未应用到筛选")+'</span>'+
+    rows.map(([name,words])=>'<div class="cr-parsed-line"><span>'+escape(name)+'</span><b>'+escape(words.join("、")||"未填写")+'</b></div>').join("")+
+    (crModal.unresolved?.length?'<p class="cr-mini">需人工核对 · '+escape(crModal.unresolved.join("；"))+'</p>':"")+
+    (crModal.proposal?'<div class="cr-choice"><button type="button" class="cr-pill" data-cr-adopt>采用解析结果</button><button type="button" class="cr-pill" data-cr-keep>保留手动设置</button></div>':"");
+}
+function crResetParser(protect){
+  clearTimeout(crModal.previewTimer);
+  Object.assign(crModal,{protect,parsePending:false,proposal:null,parseNote:"",unresolved:[]});
+}
+function crQueueParse(){
+  clearTimeout(crModal.previewTimer);
+  crModal.controller?.abort();
+  crModal.previewSeq++;
+  crModal.parsePending=true;
+  const hint=document.querySelector("#cr-parse-note");
+  hint.textContent="正在解析描述…";
+  crModal.previewTimer=setTimeout(crRefreshDescription,360);
+}
+function crRefreshDescription(){
+    clearTimeout(crModal.previewTimer);
+    crParseNow();
+    // Keep the textarea node, selection and undo history while replacing the derived controls.
+    const area=document.querySelector("#cr-tags");
+    document.querySelector("#cr-synonyms").innerHTML=crSynonymsHtml(crModal.draft);
+    area.innerHTML=crTagsHtml(crModal.draft);
+    document.querySelector("#cr-adv-body").innerHTML=xpRuleFieldsHtml(crModal.draft);
+    document.querySelector("#cr-parse-note").textContent=crModal.parseNote;
+    crPreviewRun();
+
+}
+function crTagsHtml(d){
+  const must=d.dims.filter(x=>x.req==="required").flatMap(x=>[...x.concepts,...x.aliases]);
+  const conflict=d.ex.filter(w=>must.some(x=>x.includes(w)||w.includes(x)));
+  return (conflict.length?'<div class="cr-warn">请核对同时要求和排除的词：'+escape(conflict.join("、"))+'</div>':"")+
+    d.dims.map((dim,i)=>crTagRow(dim.name+" "+({required:"必须",supporting:"辅助",off:"不限"})[dim.req],dim.concepts,"dim:"+i,dim.req)).join("")+
+    crTagRow("排除岗位",d.ex,"ex","off");
+}
+
 function crOpenModal(id, text, category) {
   if (!id) return;
   const saved = crRuleFor(id);
+  crResetParser(Boolean(saved));
+  crModal.explicitOff=false;
   crModal.previewSeq++;
   const type = crType(text);
   crModal.sample=0;
@@ -137,6 +339,10 @@ function crOpenModal(id, text, category) {
   crModal.type = type;
   // 已有配置完整回显；没有配置时默认沿用原认定（草稿未启用），不因打开弹窗就启用
   crModal.draft = saved ? JSON.parse(JSON.stringify(saved)) : { en: false, ...crTemplate(text, type), _template: true };
+  if(!saved && type==="experience" && crModal.draft.desc.startsWith("负责天猫")){
+    crModal.parsePending=true;
+    crParseNow();
+  }
   crModal.baseline = JSON.stringify(crModal.draft);
   crRenderModal();
 }
@@ -152,25 +358,31 @@ function crCloseModal(force) {
   if (dlg) dlg.close();
 }
 function crApplyDraft() {
-  const d = crModal.draft;
-  if (!d) return;
+  if (!crModal.draft) return;
+  crParseNow();
+  const d=structuredClone({...crModal.draft,...crModal.proposal});
+  if(crModal.type==="experience" && !crModal.explicitOff)d.en=true;
+  const invalid=message=>{
+    const note=document.querySelector("#cr-modal .cr-foot-note");
+    note.textContent=message;
+    note.classList.add("cr-warn");
+    note.setAttribute("role","alert");
+  };
   if(d.en){
-    if(!d.dims.length || d.dims.length>16)return alert("请设置 1 至 16 个维度");
-    if(d.desc.length>2000)return alert("说明不能超过 2000 字");
+    if(!d.dims.length || d.dims.length>16)return invalid("请设置 1 至 16 个维度");
+    if(d.desc.length>2000)return invalid("说明不能超过 2000 字");
     const names=new Set();
     for(const dim of d.dims){
-      if(!dim.name.trim() || names.has(dim.name))return alert("维度名称不可为空或重复");
+      if(!dim.name.trim() || names.has(dim.name))return invalid("维度名称不可为空或重复");
       names.add(dim.name);
       dim.aliases=dim.aliases.filter(w=>!dim.concepts.includes(w));
-      if(!dim.concepts.length && !dim.aliases.length)return alert("请为「"+dim.name+"」填写关键词");
+      if(!dim.concepts.length && !dim.aliases.length)return invalid("请为「"+dim.name+"」填写关键词");
     }
     if([d.ex,d.adj,...d.dims.flatMap(x=>[x.concepts,x.aliases])].some(a=>a.length>32))
-      return alert("每组最多 32 个关键词");
+      return invalid("每组最多 32 个关键词");
     const words=d.dims.filter(x=>x.req!=="off").flatMap(x=>[...x.concepts,...x.aliases]);
     const conflict=d.ex.filter(w=>words.some(m=>m.includes(w)||w.includes(m)));
-    const warning=conflict.length?"「"+conflict.join("、")+"」同时出现在认定与排除条件中。":"";
-    if((warning || (d.desc && JSON.stringify(d)!==crModal.baseline)) &&
-        !confirm(warning+"请确认描述与维度、排除词一致。若有矛盾，请返回修改。继续应用吗？"))return;
+    if(conflict.length)return invalid("「"+conflict[0]+"」同时被认定和排除，请修改后应用");
     d.ver=(crRuleFor(crModal.id)?.ver||0)+1;
   }
   crRuleSet(crModal.id, d.en ? d : null);
@@ -182,6 +394,8 @@ function crApplyDraft() {
   crCloseModal(true);
 }
 function crResetDraft() {
+  crResetParser(false);
+  crModal.explicitOff=true;
   crModal.draft = { en: false, ...crTemplate(crModal.text, crModal.type), _template: true };
   crRenderModal();
 }
@@ -199,19 +413,40 @@ async function crPreviewRun(){
   const seq=++crModal.previewSeq;
   crModal.controller?.abort();
   crModal.controller=new AbortController();
-  const draft={...crModal.draft,en:true};
+  crParseNow();
+  crPreviewPolicy();
+  const draft={...crModal.draft,...crModal.proposal,en:true};
+  const resume=crModal.resume||crSample();
+  if(!draft.dims.length || draft.dims.some(x=>!x.concepts.length&&!x.aliases.length)){
+    body.textContent="请为每个维度填写关键词或等价表达，再查看试算结果。";
+    return;
+  }
   if(draft.mode!=="loose")draft.adj=[];
-  body.textContent="正在按草稿试算…";
+  const note=document.querySelector(".cr-right-head p");
+  note.textContent="按实际筛选规则试算 · 不影响筛选记录";
+  body.textContent="正在逐段核对职责和任职时间…";
   try{
     const result=await api("/api/experience",{method:"POST",headers:{"Content-Type":"application/json","X-Workbench":"local-ui"},
       signal:crModal.controller.signal,body:JSON.stringify({action:"preview_condition",job_id:state.job,
-        text:crModal.text,draft,resume:crModal.resume||crSample()})});
+        text:crModal.text,draft,resume})});
     if(seq!==crModal.previewSeq || !body.isConnected)return;
+    const failed=result.segments.some(r=>/AI 认定失败|未启用模型/.test(r.reason));
+    note.textContent=failed?"部分经历未能完成语义核验 · 仅供参考":
+      (result.ai_used?"AI 语义判定":"本地规则判定")+" · 与实际筛选共用认定规则";
     const compare=document.querySelector("#cr-alias-compare");
     if(compare)compare.textContent=result.segments.map((row,i)=>
       "经历 "+(i+1)+" · 仅关键词 "+(row.literal_hits.join("、")||"无")+" → 含等价表达 "+(row.hits.join("、")||"无")).join(" ／ ");
     if(!result.segments.length){body.textContent="未识别到工作经历，请提供公司、岗位和起止年月。";return;}
     const {status,confirmed_months:lo,possible_months:hi,rule,segments}=result;
+    const keywords=[...new Set(draft.dims.filter(dim=>dim.req!=="off").flatMap(dim=>[...dim.concepts,...dim.aliases]))];
+    const explain=row=>{
+      const contains=word=>row.text.toLowerCase().includes(word.toLowerCase());
+      const hits=keywords.filter(contains);
+      const excluded=draft.ex.filter(contains);
+      return [hits.length?"字面命中 "+hits.join("、"):"未命中关键词",
+        excluded.length?"排除词 "+excluded.join("、"):"",
+        row.missing.length?"缺少 "+row.missing.join("、"):""].filter(Boolean).join(" · ");
+    };
     const conflict=segments.some(r=>r.decision==="CONFLICT");
     const style=conflict?"conflict":status==="PASS"?"on":status==="FAIL"?"off":"warn";
     const label=conflict?"存在冲突":({PASS:"符合",FAIL:"不符合",UNKNOWN:"待核实"})[status];
@@ -220,8 +455,20 @@ async function crPreviewRun(){
     body.innerHTML='<div class="cr-pv-sum is-'+style+'"><div class="cr-pv-label">'+label+(min&&lo<need?" · 还差 "+(need-lo)+" 个月":"")+
       '</div><div class="cr-pv-nums"><span>已确认 '+lo+' 个月</span><span>最多 '+(hi==null?"未知":hi+" 个月")+'</span><span>要求 '+(min?"≥":"≤")+need+' 个月</span></div></div>'+
       segments.map(r=>'<div class="cr-pv-row"><div class="cr-pv-head"><strong>'+escape(r.title||r.company||"经历")+' · '+(r.months??"未知")+' 个月</strong><span class="cr-tag is-'+(r.decision==="MATCH"?"on":r.decision==="NO_MATCH"?"off":"warn")+'">'+
-      ({MATCH:"计入 "+r.counted+" 个月",NO_MATCH:"不计入",CONFLICT:"冲突",UNKNOWN:"待核实"})[r.decision]+'</span></div><div class="cr-pv-text">'+escape(r.text)+'</div><div class="cr-pv-reason">'+escape(r.reason)+' · 字面命中 '+escape(r.hits.join("、")||"无")+' · 缺少 '+escape(r.missing.join("、")||"无")+'</div></div>').join("");
-  }catch(err){if(seq===crModal.previewSeq)body.textContent=err.message;}
+      ({MATCH:"计入 "+r.counted+" 个月",NO_MATCH:"不计入",CONFLICT:"冲突",UNKNOWN:"待核实"})[r.decision]+'</span></div><div class="cr-pv-text">'+escape(r.text)+'</div><div class="cr-pv-reason">'+escape(r.reason)+'<br>'+escape(explain(r))+'</div></div>').join("");
+  }catch(err){
+    if(seq!==crModal.previewSeq || !crModal.open || !body.isConnected)return;
+    if(!err.message.includes("经验标准或逐段证据格式不正确")){
+      body.textContent=err.message;
+      return;
+    }
+    // Older servers reject preview_condition. Keep literal matches separate from engine findings.
+    const words=[...new Set(draft.dims.filter(d=>d.req!=="off").flatMap(d=>[...d.concepts,...d.aliases]))];
+    const hits=list=>list.filter(word=>resume.includes(word)).join("、")||"无";
+    body.innerHTML='<div class="cr-warn">当前服务未能试算月份，请重启工作台服务后重试。</div>'+
+      '<div class="cr-pv-row"><strong>模拟简历 · 仅对照文字</strong><p>出现的关键词 · '+escape(hits(words))+
+      '</p><p>出现的排除词 · '+escape(hits(draft.ex))+'</p><p class="cr-mini">未作经历判定，不计入正式筛选。</p></div>';
+  }
 }
 
 /* ---------------- 弹窗渲染 ---------------- */
@@ -240,16 +487,8 @@ function crTagRow(label, words, key, dimReq, hint, map) {
 function crRenderModal() {
   const d = crModal.draft;
   if (!d) return;
-  const dims = d.dims || [];
-  const must = dims[0] || { name: "必须项", concepts: [], aliases: [] };
-  const supp = dims[1] || { name: "辅助项", concepts: [], aliases: [] };
-  const rest = dims.slice(2);
-  const typeLabel = crTypeLabel[crModal.type] || "通用条件";
-
-  const conflict = (() => {
-    const m = dims.filter(x => x.req === "required").flatMap(x => [...x.concepts, ...x.aliases]);
-    return (d.ex || []).filter(w => m.some(x => x.includes(w) || w.includes(x)));
-  })();
+  crParseNow();
+  const typeLabel=crTypeLabel[crModal.type]||"通用条件";
   let dlg = document.querySelector("#cr-modal");
   if (!dlg) {
     dlg = document.createElement("dialog");
@@ -258,7 +497,7 @@ function crRenderModal() {
     document.body.appendChild(dlg);
   }
   const expanded=dlg.open && dlg.querySelector(".cr-adv")?.open;
-  const scroll=dlg.querySelector(".cr-left")?.scrollTop||0;
+  const scroll=dlg.open?dlg.querySelector(".cr-left")?.scrollTop||0:0;
   dlg.innerHTML =
     '<div class="cr-head">' +
       '<div class="cr-head-left"><span class="cr-head-icon" aria-hidden="true">⚙</span><strong>高级编辑</strong>' +
@@ -271,13 +510,10 @@ function crRenderModal() {
       '<div class="cr-left">' +
         '<section class="cr-card">' +
           '<div class="cr-card-head"><h3>哪些经历算？</h3><button type="button" class="cr-pill" data-cr-draft>✦ 帮我起草</button></div>' +
-          '<textarea id="cr-desc" rows="3" placeholder="描述哪些岗位或职责算这类经验，哪些不算">' + escape(d.desc || "") + "</textarea>" +
-          '<p class="cr-mini">' + (d._template?"模板建议可修改。":"") + '描述供模型参考，同一维度关键词任选其一。</p>' +
-          (conflict.length ? '<div class="cr-warn">「' + escape(conflict.join("、")) + "」同时出现在必须满足和排除条件里，请确认。</div>" : "") +
-          crTagRow(must.name + (must.req === "required" ? " 必须" : ""), must.concepts, "dim:0", must.req || "required") +
-          crTagRow(supp.name + (supp.req === "supporting" ? " 辅助" : ""), supp.concepts, "dim:1", supp.req || "supporting") +
-          crTagRow("排除岗位", d.ex || [], "ex", "off") +
-          (rest.length ? '<div class="cr-more">' + rest.map((x, i) => crTagRow(x.name, x.concepts, "dim:" + (i + 2), x.req)).join("") + "</div>" : "") +
+          '<textarea id="cr-desc" aria-label="哪些经历算" rows="5" placeholder="例如，必须做过天猫运营，店长也算。店长也叫店铺负责人。只做客服或美工的不算。">' + escape(d.desc || "") + "</textarea>" +
+          '<div class="cr-parse-actions"><p id="cr-parse-note" class="cr-mini" role="status">'+escape(crModal.parseNote||"直接写哪些算、哪些不算，系统会自动解析。")+'</p>'+
+          '<button type="button" class="cr-btn is-primary" data-cr-parse>一键解析</button></div>'+
+          '<div id="cr-synonyms">'+crSynonymsHtml(d)+"</div>"+
         "</section>" +
         '<section class="cr-card">' +
           '<h3>认定范围</h3>' +
@@ -286,21 +522,23 @@ function crRenderModal() {
               '<label class="cr-mode' + (d.mode === v ? " is-on" : "") + '"><input type="radio" name="cr-mode" value="' + v + '" data-cr-mode ' + (d.mode === v ? "checked" : "") + ">" +
               '<span class="cr-mode-t">' + t + '</span><span class="cr-mode-s">' + s + "</span></label>").join("") +
           "</div>" +
-          '<details class="cr-adv"><summary>› 更多设置 <span>维度 / 等价表达 / 相近业务</span></summary>' +
+          '<details class="cr-adv"><summary>手动微调 <span>可选，解析有偏差时再修改</span></summary>' +
+            '<div id="cr-tags">'+crTagsHtml(d)+'</div>'+
             '<div class="cr-adv-body" id="cr-adv-body">' + (typeof xpMoreSettingsHtml === "function" ? xpMoreSettingsHtml(d) : "") + "</div>" +
           "</details>" +
         "</section>" +
       "</div>" +
       '<aside class="cr-right">' +
-        '<div class="cr-right-head"><div><strong>认定效果预览</strong><p>模拟简历 · 本地试算草稿，需模型核验的证据保留待核实</p></div>' +
+        '<div class="cr-right-head"><div><strong>认定效果预览</strong><p>模拟简历 · 按实际筛选规则试算，不影响筛选记录</p></div>' +
           '<span class="cr-pv-tools"><button type="button" class="cr-pill" data-cr-resample>⟳ 换个示例</button></span></div>' +
+        '<div id="cr-parsed"></div>'+
         '<div id="cr-preview-body" class="cr-preview-body">' + "正在试算…" + "</div>" +
         '<button type="button" class="cr-outline" data-cr-try>试一段简历</button>' +
       "</aside>" +
     "</div>" +
     '<div class="cr-foot">' +
       '<button type="button" class="cr-ghost" data-cr-reset>⟲ 恢复默认</button>' +
-      '<div class="cr-foot-right"><span class="cr-foot-note">仅修改当前条件，不影响其他条件</span>' +
+      '<div class="cr-foot-right"><span class="cr-foot-note">仅修改当前条件，保存筛选设置后生效</span>' +
         '<button type="button" class="cr-btn" data-cr-close>取消</button>' +
         '<button type="button" class="cr-btn is-primary" data-cr-apply>应用到本条</button></div>' +
     "</div>";
@@ -312,8 +550,8 @@ function crRenderModal() {
   }else{
     if(crModal.resume){
       const box=document.createElement("textarea");
-      box.rows=6;box.value=crModal.resume;
-      box.oninput=()=>{crModal.resume=box.value;clearTimeout(crModal.previewTimer);crModal.previewTimer=setTimeout(crPreviewRun,250);};
+      box.placeholder="请粘贴脱敏经历，已配置 AI 时将发送给模型判定";box.rows=6;box.value=crModal.resume;
+      box.oninput=()=>{crModal.resume=box.value;clearTimeout(crModal.previewTimer);crModal.previewTimer=setTimeout(crPreviewRun,800);};
       dlg.querySelector("[data-cr-try]").replaceWith(box);
     }
     dlg.querySelector(".cr-adv").open=!!expanded;
@@ -331,6 +569,13 @@ function xpMoreSettingsHtml(rule) {
 
 /* 维度 / 排除条件（更多设置）—— 与 experience.js 的维度结构保持同一份数据 */
 const crDimNames = ["平台", "角色", "职责", "行业", "对象"];
+function crSynonymsHtml(rule){
+  const rows=rule.dims.map((dim,i)=>dim.req==="off"?"":
+    '<label class="cr-word-row"><span>'+escape(dim.name)+'</span><b>'+escape(dim.concepts.join("、")||"待补充")+'</b>'+
+    '<input aria-label="'+escape(dim.name)+'同义词" data-cr-dimalias="'+i+'" value="'+escape(dim.aliases.join("、"))+'" placeholder="补充同义词或简称"></label>').join("");
+  return '<div class="cr-word-title"><strong>补充同义词</strong><span>选填 · 多个词用逗号分隔</span></div>'+
+    (rows?'<div class="cr-words"><div class="cr-word-row"><span>维度</span><span>识别出的原词</span><span>同义词</span></div>'+rows+'</div>':'<p class="cr-mini">请在上方写明岗位或职责，解析后可补充同义词。</p>');
+}
 function xpRuleFieldsHtml(rule) {
   const dims = rule.dims || [];
   const row = (d, i) => '<div class="cr-dimrow" data-cr-dim="' + i + '">' +
@@ -339,14 +584,12 @@ function xpRuleFieldsHtml(rule) {
     '<div class="cr-dimseg" role="group">' + [["required", "必须满足"], ["supporting", "辅助判断"], ["off", "不限制"]].map(([v, t]) =>
       '<button type="button" class="' + (d.req === v ? "is-on" : "") + '" data-cr-dimreq="' + v + '">' + t + "</button>").join("") + "</div>" +
     '<button type="button" class="cr-iconbtn" data-cr-dimdel="' + i + '" title="删除维度">✕</button>' +
-    '<div class="cr-dimsub"><span>等价表达</span><input data-cr-dimalias="' + i + '" value="' + escape((d.aliases || []).join("、")) + '" placeholder="同一意思的其他说法，用顿号分隔"></div>' +
     '</div>';
-  return '<div class="cr-dimlist">' + dims.map(row).join("") + "</div>" +
-    '<div class="cr-adv-actions"><button type="button" class="cr-pill" data-cr-adddim>＋ 添加维度</button></div>' +
-    '<div class="cr-fieldrow"><label>相近业务<input data-cr-adj value="' + escape((rule.adj || []).join("、")) + '" placeholder="仅宽松模式认可"></label>' +
-    '<label>排除条件<input data-cr-ex value="' + escape((rule.ex || []).join("、")) + '" placeholder="命中时需核对职责边界"></label></div>' +
-    '<div class="cr-fieldnote">等价表达效果对比（字面命中维度）<p id="cr-alias-compare"></p></div>'+
-    '<div class="cr-fieldnote">相近业务仅在「宽松」模式下参与正式认定；疑似符合的经历如同时命中排除词，需核对冲突。</div>';
+  return '<div class="cr-settings-title"><strong>调整认定要求</strong><button type="button" class="cr-pill" data-cr-adddim>＋ 添加维度</button></div>'+
+    '<div class="cr-dimlist">'+dims.map(row).join("")+'</div>'+
+    '<div class="cr-pair">'+
+    '<label>相近业务 · 仅宽松模式生效<input data-cr-adj value="'+escape(rule.adj.join("、"))+'" placeholder="如 京东自营"></label></div>'+
+    '<details class="cr-alias"><summary>对比等价表达命中情况</summary><p id="cr-alias-compare"></p></details>';
 }
 
 /* ---------------- 事件处理（统一用委托，挂在 document 上） ---------------- */
@@ -355,8 +598,10 @@ function xpRuleFieldsHtml(rule) {
     const d = crModal.draft;
     if (!d) return;
     const ta = document.querySelector("#cr-desc");
-    if (ta && document.activeElement === ta) d.desc = ta.value;
-    else if (ta) d.desc = ta.value;
+    if (ta && d.desc!==ta.value) {
+      d.desc=ta.value;
+      crModal.parsePending=true;
+    }
     crModal.draft = d;
   }
   function tagList(k) {
@@ -366,29 +611,50 @@ function xpRuleFieldsHtml(rule) {
     if (k0 === "dim") { const dim = d.dims[Number(k1)]; return dim ? [...dim.concepts, ...dim.aliases] : []; }
     return [];
   }
+  document.addEventListener("compositionend",event=>{
+    if(crModal.open && event.target.id==="cr-desc"){
+      crModal.draft.desc=event.target.value;
+      crQueueParse();
+    }
+  });
   document.addEventListener("input", event => {
     if (!crModal.open || !event.target.closest("#cr-modal")) return;
     const t = event.target;
-    if (t.id === "cr-desc") { crModal.draft.desc = t.value; }
+    if(t.id==="cr-desc"){
+      crModal.draft.desc=t.value;
+      crModal.draft._template=false;
+      if(!event.isComposing)crQueueParse();
+      else clearTimeout(crModal.previewTimer);
+      return;
+    }
+    if(!t.matches("[data-cr-adj],[data-cr-dimalias]"))return;
+    crModal.protect=true;
+    if(crModal.parsePending)crParseNow();
     const split=()=>[...new Set(t.value.split(/[,，、\n；;]/).map(x=>x.trim()).filter(Boolean))];
-    if(t.hasAttribute("data-cr-dimalias"))crModal.draft.dims[Number(t.dataset.crDimalias)].aliases=split();
-    if(t.hasAttribute("data-cr-adj"))crModal.draft.adj=split();
-    if(t.hasAttribute("data-cr-ex")){
-      crModal.draft.ex=split();
-      const tags=document.querySelector('[data-cr-add="ex"]').closest(".cr-tagrow");
-      tags.outerHTML=crTagRow("排除岗位",crModal.draft.ex,"ex","off");
+    if(t.hasAttribute("data-cr-dimalias")){
+      const dim=crModal.draft.dims[Number(t.dataset.crDimalias)];
+      dim.aliases=split();
+      const proposed=crModal.proposal?.dims.find(x=>x.name===dim.name && x.concepts.some(w=>dim.concepts.includes(w)));
+      if(proposed)proposed.aliases=[...dim.aliases];
+    }
+    if(t.hasAttribute("data-cr-adj")){
+      crModal.draft.adj=split();
+      if(crModal.proposal)crModal.proposal.adj=split();
     }
     // 实时刷新预览
     clearTimeout(crModal.previewTimer);
-    crModal.previewTimer = setTimeout(crPreviewRun, 120);
+    crModal.previewTimer = setTimeout(crPreviewRun, 550);
   });
   document.addEventListener("change", event => {
     if (!crModal.open || !event.target.closest("#cr-modal")) return;
     const t = event.target;
-    if (t.hasAttribute("data-cr-en")) { crModal.draft.en = t.checked; crRenderModal(); return; }
+    if(t.id==="cr-desc")return;
+    crParseNow();
+    if (t.hasAttribute("data-cr-en")) { crModal.explicitOff=!t.checked; crModal.draft.en = t.checked; crRenderModal(); return; }
     if (t.hasAttribute("data-cr-mode")) { crModal.draft.mode = t.value; crRenderModal(); return; }
     if (t.dataset?.crDimfield === "name") {
       const i = Number(t.closest("[data-cr-dim]").dataset.crDim);
+      crModal.protect=true;
       if (crModal.draft.dims[i]) crModal.draft.dims[i].name = t.value;
       crRenderModal();
       return;
@@ -400,10 +666,28 @@ function xpRuleFieldsHtml(rule) {
     if (!dlg) return;
     if (!crModal.draft) return;
     const t = event.target;
+    if(t.closest("[data-cr-parse]")){
+      commitDraft();
+      crModal.parsePending=true;
+      crRefreshDescription();
+      return;
+    }
     if (t.closest("[data-cr-close]")) { crCloseModal(); return; }
     if (t.closest("[data-cr-reset]")) { crResetDraft(); return; }
     if (t.closest("[data-cr-apply]")) { commitDraft(); crApplyDraft(); return; }
     if (t.closest("[data-cr-mode]") && t.closest("label")) { return; }
+    if(t.closest("[data-cr-adopt],[data-cr-keep]")){
+      const adopt=t.closest("[data-cr-adopt]");
+      if(adopt)Object.assign(crModal.draft,crModal.proposal);
+      crResetParser(true);
+      crModal.parseNote=adopt?"已采用解析结果":"已保留手动设置";
+      crRenderModal();
+      return;
+    }
+    if(t.closest("[data-cr-add],[data-cr-del],[data-cr-edit],[data-cr-adddim],[data-cr-dimdel],[data-cr-dimreq]")){
+      if(crModal.parsePending){crParseNow();crRenderModal();return;}
+      crModal.protect=true;
+    }
     if(t.closest("[data-cr-draft]")){
       crSuggest(t.closest("[data-cr-draft]"));
       return;
@@ -483,14 +767,14 @@ function xpRuleFieldsHtml(rule) {
     if (t.closest("[data-cr-resample]")) { crModal.resume=""; crModal.sample^=1; crRenderModal(); return; }
     if (t.closest("[data-cr-try]")) {
       const box=document.createElement("textarea");
-      box.rows=6;box.placeholder="粘贴脱敏经历，包含公司、职位、年月及职责";box.value=crModal.resume;
-      box.oninput=()=>{crModal.resume=box.value;clearTimeout(crModal.previewTimer);crModal.previewTimer=setTimeout(crPreviewRun,250);};
+      box.placeholder="请粘贴脱敏经历，已配置 AI 时将发送给模型判定";box.rows=6;box.value=crModal.resume;
+      box.oninput=()=>{crModal.resume=box.value;clearTimeout(crModal.previewTimer);crModal.previewTimer=setTimeout(crPreviewRun,800);};
       t.closest("button").replaceWith(box);box.focus(); return; }
   });
 
   // 弹窗外按 Esc / 点遮罩关闭时也走「未保存提示」
   document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && crModal.open) { event.preventDefault(); crCloseModal(); }
+    if (event.key === "Escape" && crModal.open && !document.querySelector("#cr-suggestion[open]")) { event.preventDefault(); crCloseModal(); }
   });
 })();
 

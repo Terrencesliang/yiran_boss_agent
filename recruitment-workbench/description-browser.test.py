@@ -1,0 +1,165 @@
+"""Offline Chromium regression for description parsing, draft isolation and preview."""
+import base64
+import os
+import time
+import runpy
+from pathlib import Path
+
+flow = runpy.run_path(str(Path(__file__).with_name("workflow-browser.test.py")))
+
+
+def exercise(browser, url, desk):
+    js, click, wait = browser.js, browser.click, browser.until
+    out = Path(__file__).parent / "description-acceptance"
+    out.mkdir(exist_ok=True)
+
+    def shot(name):
+        (out / f"{name}.png").write_bytes(base64.b64decode(browser.command("Page.captureScreenshot")["data"]))
+
+    def fill(selector, text):
+        flow["fill"](browser, selector, text)
+
+    browser.command("Emulation.setDeviceMetricsOverride", width=1480, height=1050, deviceScaleFactor=1, mobile=False)
+    wait("typeof workspace!=='undefined' && workspace.mode==='mock'")
+    click("[data-page=tasks]")
+    js("state.autoGreet=false;window.confirm=()=>true;window.alert=m=>window.warning=m")
+    click("[data-sync-task]")
+    wait("document.querySelector('#job').options.length===3")
+    browser.choose("#job", js("document.querySelector('#job').options[1].value"))
+    if os.getenv("VERIFY_SYNTHETIC_AI")=="1":
+        # Only the preview sees the configured model. The workspace remains an offline demo.
+        from boss_agent.job_agent import load_local_llm_env
+        load_local_llm_env(flow["harness"].AGENT_ROOT / ".env", override=True)
+        desk.experience_model=lambda: os.environ["BOSS_AGENT_LLM_MODEL"]
+        preview=desk.preview_condition
+        captured={}
+        def record(payload):
+            result=preview(payload)
+            captured.update(payload=payload, result=result)
+            return result
+        desk.preview_condition=record
+        fill(".cond-text", "2年以上天猫店铺运营经验")
+        click('[data-cr-open="core:0"]')
+        for _ in range(180):
+            if js("document.querySelectorAll('.cr-pv-row').length===3"):
+                break
+            time.sleep(.5)
+        shot("semantic")
+        print(js("document.querySelector('.cr-right').innerText"))
+        assert js("document.querySelector('.cr-right-head p').innerText.includes('AI 语义判定')")
+        assert js("!document.querySelector('.cr-right').innerText.includes('AI 认定失败')")
+        assert js("workspace.runs.every(r=>r.action==='sync')")
+        assert not browser.runtime_errors
+        from dataclasses import replace
+        from datetime import date
+        from boss_agent.experience_policy import evaluate_rule_for_condition
+        payload, result=captured["payload"], captured["result"]
+        rule=replace(desk.experience_condition(payload["text"]), condition_id="draft")
+        snapshot={"conditions":desk.condition_rules({"draft":payload["draft"]}),"version":0}
+        finding=evaluate_rule_for_condition({"resume":payload["resume"]}, "complete", rule,
+                                            snapshot, desk.experience_model(), date.today())
+        assert finding.status==result["status"]=="UNKNOWN"
+        assert finding.duration["months"]==result["confirmed_months"]==18
+        assert finding.duration["maximum"]==result["possible_months"]==30
+        decisions=[r["decision"] for r in result["segments"]]
+        assert [r["decision"] for r in finding.duration["segments"]]==decisions==["MATCH","UNKNOWN","NO_MATCH"]
+        print("PASS model preview and screening parity")
+        return
+    fill(".cond-text", "3年以上京东美妆运营经验")
+    click('[data-cr-open="core:0"]')
+    wait("document.querySelectorAll('.cr-word-row input').length===3")
+    assert js("crModal.draft.dims.map(d=>d.concepts)") == [["京东"],["运营"],["美妆"]]
+    wait("!!document.querySelector('.cr-pv-nums')")
+    shot("category")
+    click("[data-cr-close]")
+    fill(".cond-text", "2年以上天猫店铺运营经验")
+    click('[data-cr-open="core:0"]')
+    wait("document.querySelectorAll('.cr-pv-row').length===3")
+    assert js("document.querySelector('.cr-pv-nums').textContent.includes('24 个月')")
+    assert not js("crModal.draft.en")
+    original=js("JSON.stringify(crModal.draft)")
+    click("[data-cr-draft]")
+    wait("!!document.querySelector('#cr-suggestion[open]')")
+    shot("draft-dialog")
+    click("#cr-suggestion footer [data-dismiss]")
+    wait("!document.querySelector('#cr-suggestion')")
+    assert js("JSON.stringify(crModal.draft)")==original
+    click("[data-cr-draft]")
+    wait("!!document.querySelector('#cr-suggestion[open]')")
+    browser.command("Input.dispatchKeyEvent",type="keyDown",key="Escape",code="Escape",windowsVirtualKeyCode=27)
+    browser.command("Input.dispatchKeyEvent",type="keyUp",key="Escape",code="Escape",windowsVirtualKeyCode=27)
+    wait("!document.querySelector('#cr-suggestion')")
+    assert js("crModal.open && document.querySelector('#cr-modal').open")
+    click("[data-cr-draft]")
+    click("#cr-suggestion [data-use]")
+    assert js("!crModal.draft.en && crModal.open && document.activeElement.id==='cr-desc'")
+    click("[data-cr-close]")
+    click('[data-cr-open="core:0"]')
+    js("document.querySelector('#cr-desc').focus()")
+    fill("#cr-desc", "平台：京东；排除：美工")
+    fill("#cr-desc", "负责天猫店铺日常运营、活动策划或推广投放的经历都算。天猫店长也算，只做客服或美工的不算。")
+    wait("!crModal.parsePending && document.querySelectorAll('.cr-pv-row').length===3")
+    assert js("document.activeElement.id==='cr-desc'")
+    assert js("crModal.draft.dims.map(d=>d.name)") == ["平台","角色","职责"]
+    assert js("crModal.draft.ex") == ["客服","美工"]
+    assert js("document.querySelector('#cr-parsed').innerText.includes('活动策划')")
+    assert not js("Object.keys(state.conditionRules).length")
+    assert js("!document.querySelector('.cr-adv').open && !document.querySelector('.cr-dimrow').checkVisibility({contentVisibilityAuto:true})")
+    fill("#cr-desc","负责天猫店铺日常运营、活动策划或推广投放的经历都算。天猫店长也算，店长也叫店铺负责人。只做客服或美工的不算。")
+    click("[data-cr-parse]")
+    assert js("!crModal.parsePending && crModal.draft.dims[1].aliases[0]==='店铺负责人'")
+    assert js("document.querySelector('[data-cr-dimalias=\"1\"]').value==='店铺负责人'")
+    assert not js("crModal.draft.en")
+    click("[data-cr-en]")
+    wait("document.querySelectorAll('.cr-pv-row').length===3")
+    assert js("document.querySelector('.cr-pv-reason').textContent.includes('天猫')")
+    shot("preview")
+    js("window.workingApi=api;api=async(url,opts)=>{if(url==='/api/experience')throw Error('经验标准或逐段证据格式不正确');return window.workingApi(url,opts)};crPreviewRun()")
+    wait("document.querySelector('#cr-preview-body').innerText.includes('仅对照文字')")
+    assert js("!document.querySelector('.cr-pv-nums')")
+    js("api=window.workingApi;crPreviewRun()")
+    wait("document.querySelectorAll('.cr-pv-row').length===3")
+    assert js("document.querySelectorAll('.cr-word-row input').length===3")
+    fill('[data-cr-dimalias="1"]',"运营主管")
+    wait("document.querySelector('#cr-parsed').innerText.includes('运营主管') && document.querySelectorAll('.cr-pv-row').length===3")
+    shot("settings")
+    fill("#cr-desc","平台：京东；角色辅助：主管；排除：主播")
+    wait("!!document.querySelector('[data-cr-adopt]') && document.querySelectorAll('.cr-pv-row').length===3")
+    assert js("crModal.draft.dims[1].aliases[0]==='运营主管'")
+    assert js("document.querySelector('#cr-parsed').innerText.includes('京东')")
+    click("[data-cr-keep]")
+    assert js("crModal.draft.dims[1].aliases[0]==='运营主管'")
+    fill("#cr-desc","平台：天猫；角色辅助：运营、店长；排除：客服、主播")
+    wait("!!document.querySelector('[data-cr-adopt]')")
+    js("window.dialogs=[];window.confirm=window.alert=m=>{dialogs.push(m);return false}")
+    click("[data-cr-apply]")
+    assert js("!crModal.open && !document.querySelector('#cr-modal').open && !dialogs.length")
+    assert js("Object.values(state.conditionRules)[0].ex")==["客服","主播"]
+    shot("applied")
+    js("window.confirm=()=>true")
+    click("[data-cond-save]")
+    wait("!!crEntries().condition_rules")
+    wait("!!state.plan?.condition_rules")
+    assert js("Object.values(state.plan.condition_rules)[0].excluded_keywords")==["客服","主播"]
+    click('[data-cr-open="core:0"]')
+    assert js("crModal.draft.dims.find(d=>d.name==='角色').aliases")==["运营主管"]
+    js("window.confirm=window.alert=m=>{dialogs.push(m);return false}")
+    fill("#cr-desc","只做美工的不算")
+    wait("!!document.querySelector('[data-cr-adopt]')")
+    click("[data-cr-close]")
+    assert js("Object.values(state.conditionRules)[0].ex")==["客服","主播"]
+    assert js("crModal.open && dialogs.length===1 && dialogs[0].includes('放弃')")
+    js("dialogs.length=0")
+    fill("#cr-desc","平台：天猫；排除：天猫")
+    click("[data-cr-apply]")
+    assert js("crModal.open && !dialogs.length && document.querySelector('.cr-foot-note').innerText.includes('同时')")
+    js("""(()=>{const t=document.querySelector('#cr-desc');t.value='平台：天猫；排除：导购';
+        t.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('[data-cr-apply]').click()})()""")
+    assert js("!crModal.open && !dialogs.length && Object.values(state.conditionRules)[0].ex[0]==='导购'")
+    assert js("workspace.runs.every(r=>r.action==='sync')")
+    assert not browser.runtime_errors, browser.runtime_errors
+    print("PASS automatic parse, preview, override protection, snapshot and cancel")
+
+
+flow["main"].__globals__["exercise"] = exercise
+flow["main"]()

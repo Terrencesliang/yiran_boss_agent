@@ -344,8 +344,10 @@ class Workbench:
         if len(items) == 1 and target(getattr(items[0], "field", "")):
             return items[0]
 
-    @staticmethod
-    def preview_condition(payload):
+    def experience_model(self):
+        return os.getenv("BOSS_AGENT_LLM_MODEL") if not self.mock_dir else None
+
+    def preview_condition(self, payload):
         from datetime import date
         from boss_agent import experience_policy as xp
         from boss_agent import condition_policy
@@ -357,12 +359,10 @@ class Workbench:
         policies = xp.condition_rules({"conditions": Workbench.condition_rules({"draft": payload.get("draft")})})
         if not item or not policies:
             raise ValueError("请填写可解析的经验年限及维度关键词")
-        policy = dict(policies["draft"], target_experience=xp.target(item.field), hard_requirement=item.source)
-        records = xp.jobs({"resume": str(payload.get("resume", ""))[:12000]})
+        policy = policies["draft"]
         today = date.today()
-        rule = dict(field=item.field, operator=item.operator, value=item.value)
-        rows, _ = xp.recognize(records, policy, 0, None)
-        result = xp.total(rows, rule, today, not records)
+        sources = {"resume": str(payload.get("resume", ""))[:12000]}
+        result = xp.condition_duration(sources, "complete", item, policy, 0, self.experience_model(), today)
         for row in result["segments"]:
             bounds = xp.interval(row["date"], today)
             row["months"] = bounds[3]-bounds[0]+1 if bounds else None
@@ -1717,7 +1717,7 @@ class Workbench:
         ranked = rank_recruitment_preview(task, [{"candidate_id": candidate_id, "sources": sources,
                     "capture_status": "complete", "structured_evidence": resume, "model_findings": findings}],
                     experience_policy=self._task_condition_policy(task),
-                    experience_model=(os.getenv("BOSS_AGENT_LLM_MODEL") if not self.mock_dir else None))
+                    experience_model=self.experience_model())
         rows = ranked["ranked_candidates"] or ranked["rejected_candidates"] or ranked["review_candidates"]
         row = rows[0]
         decision = {key: row[key] for key in ("eligibility_status", "match_percent", "core_pass", "core_total",
@@ -1794,7 +1794,7 @@ class Workbench:
             # 通过 raw hook 让 run_recommend_preview 用当前已加载的模型调用；未启用则不传
             if audit and row["metadata"].get("experience_policy"):
                 options["experience_policy"] = row["metadata"]["experience_policy"]
-                options["experience_model"] = (os.getenv("BOSS_AGENT_LLM_MODEL") if not self.mock_dir else None)
+                options["experience_model"] = self.experience_model()
             result = run_recommend_preview(client, task, original_request=raw,
                                            default_max_checks=20, allow_live_preview=True,
                                            include_candidate_profile=bool(audit), progress=progress, **options)

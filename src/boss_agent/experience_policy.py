@@ -499,6 +499,31 @@ def _condition_id(rule):
     return ""
 
 
+def condition_duration(sources, capture_status, rule, policy, version, model, today):
+    """Shared segment recognition, evidence checks and calendar bounds for a condition."""
+    field = rule.field
+    name = target(field)
+    policy = dict(policy, target_experience=name)
+    if policy["strictness"] != "loose":
+        policy["related_concepts"] = []
+    masked = {k: re.sub(r"(?<!\d)\d{1,3}\s*岁", lambda m: "█" * len(m[0]), v)
+              for k, v in (sources or {}).items() if isinstance(v, str)}
+    records = jobs(masked)
+    incomplete = capture_status not in ("complete", None) or any(
+        re.search(r"(?:入职|离职|结束|开始)日期[:：]\s*\d{4}", text) for text in masked.values()) or any(
+        EMPLOYER.match(line.strip()) and not PERIOD.search(line)
+        and not any(line.strip() in j["text"][:j["text"].find(j["date"])] for j in records)
+        for text in masked.values() for line in text.splitlines())
+    rule_dict = {"field": field, "operator": getattr(rule, "operator", "gte"),
+                 "value": getattr(rule, "value", None), "source": getattr(rule, "source", name)}
+    policy_full = {**policy, "hard_requirement": rule_dict.get("source", name)}
+    rows, _metrics = recognize(records, policy_full,
+                               version, model, capture_status or "unknown")
+    result = total(rows, rule_dict, today, incomplete)
+    result["ai_used"] = bool(_metrics["calls"] or _metrics["hits"])
+    return result
+
+
 def evaluate_rule_for_condition(sources, capture_status, rule, snapshot, model, today):
     """按「条件级高级认定规则」判定单条经验年限（返回 Finding / None）。
 
@@ -512,34 +537,20 @@ def evaluate_rule_for_condition(sources, capture_status, rule, snapshot, model, 
     rules = condition_rules(snapshot)
     if cond_id and cond_id in rules and target(field):
         name = target(field) or getattr(rule, "source", "") or cond_id
-        policy = dict(rules[cond_id])
-        policy.setdefault("target_experience", name)
-        if policy["strictness"] != "loose":
-            policy["related_concepts"] = []
+        policy = rules[cond_id]
     else:
         return evaluate_rule(sources, capture_status, rule, snapshot, model, today)
     if not target_key(policy.get("target_experience") or name):
         return None
-    masked = {k: re.sub(r"(?<!\d)\d{1,3}\s*岁", lambda m: "█" * len(m[0]), v)
-              for k, v in (sources or {}).items() if isinstance(v, str)}
-    records = jobs(masked)
-    incomplete = capture_status not in ("complete", None) or any(
-        re.search(r"(?:入职|离职|结束|开始)日期[:：]\s*\d{4}", text) for text in masked.values()) or any(
-        EMPLOYER.match(line.strip()) and not PERIOD.search(line)
-        and not any(line.strip() in j["text"][:j["text"].find(j["date"])] for j in records)
-        for text in masked.values() for line in text.splitlines())
-    rule_dict = {"field": field, "operator": getattr(rule, "operator", "gte"),
-                 "value": getattr(rule, "value", None), "source": getattr(rule, "source", name)}
-    policy_full = {**policy, "hard_requirement": rule_dict.get("source", name)}
-    rows, _metrics = recognize(records, policy_full,
-                               snapshot.get("version", 0) if snapshot else 0, model, capture_status or "unknown")
+    result = condition_duration(sources, capture_status, rule, policy, snapshot.get("version", 0), model, today)
+    rule_dict = result["rule"]
+    rows = result["segments"]
     if rows and all(
         r.get("decision") == "UNKNOWN"
         and ("AI 认定失败" in str(r.get("reason", "")) or "未启用模型" in str(r.get("reason", "")))
         for r in rows
     ):
         return None
-    result = total(rows, rule_dict, today, incomplete)
     st = result.get("status", "UNKNOWN")
     lo = result.get("confirmed_months", 0)
     hi = result.get("possible_months")
