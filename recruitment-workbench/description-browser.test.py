@@ -71,7 +71,7 @@ def exercise(browser, url, desk):
         assert not browser.runtime_errors
         print("PASS education")
         return
-    if os.getenv("VERIFY_SYNTHETIC_AI") in ("1","presence"):
+    if os.getenv("VERIFY_SYNTHETIC_AI") in ("1","presence","ability"):
         # Only the preview sees the configured model. The workspace remains an offline demo.
         from boss_agent.job_agent import load_local_llm_env
         load_local_llm_env(flow["harness"].AGENT_ROOT / ".env", override=True)
@@ -83,11 +83,15 @@ def exercise(browser, url, desk):
             captured.update(payload=payload, result=result)
             return result
         desk.preview_condition=record
-        if os.getenv("VERIFY_SYNTHETIC_AI")=="presence":
+        if os.getenv("VERIFY_SYNTHETIC_AI") in ("presence","ability"):
+            ability=os.getenv("VERIFY_SYNTHETIC_AI")=="ability"
             from boss_agent.recommend_preview import load_preview_task
             from boss_agent.recommendation import rank_recruitment_preview
-            fill(".cond-text","有对接天猫小二资源及大促活动经验")
+            fill(".cond-text","具备GMV与利润目标拆解及数据分析能力" if ability else "有对接天猫小二资源及大促活动经验")
             click('[data-cr-open="core:0"]')
+            if ability:
+                assert js("crModal.draft.dims.map(d=>d.name)")==["GMV目标拆解","利润目标拆解","数据分析"]
+                assert js("crModal.draft.dims.every(d=>d.req==='required')")
             samples=[]
             for sample, expected in [("presence","PASS"),("presence-review","UNKNOWN"),("presence-fail","FAIL")]:
                 if expected=="UNKNOWN":
@@ -96,12 +100,12 @@ def exercise(browser, url, desk):
                 if expected=="FAIL":
                     captured.clear()
                     click("[data-cr-try]")
-                    fill(".cr-right textarea","本人仅做线下导购，从未对接过天猫小二，也从未参与任何大促活动。")
+                    fill(".cr-right textarea","我从未做过GMV或利润目标拆解，也从未负责数据分析。" if ability else "本人仅做线下导购，从未对接过天猫小二，也从未参与任何大促活动。")
                 for _ in range(110):
                     if captured and js("!!document.querySelector('.cr-pv-label')"):
                         break
                     time.sleep(.5)
-                shot(sample)
+                shot(sample.replace("presence","ability") if ability else sample)
                 print(js("document.querySelector('.cr-right').innerText"))
                 assert captured["result"]["status"]==expected
                 assert captured["result"]["method"]=="experience_presence_ai"

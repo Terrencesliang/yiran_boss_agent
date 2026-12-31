@@ -108,7 +108,20 @@ function crSkillHtml(d){
       (d.options.proof===v?' checked':'')+'><span class="cr-mode-t">'+v+'</span><span class="cr-mode-s">'+h+'</span></label>').join("")+
     '</div></section><p class="cr-mini">未提及相关技能，或仅表达学习意向时，保留待核实。</p>';
 }
+function crAbility(text){
+  return /能力|能够独立|能独立/.test(text)&&!/经历|经验|学历/.test(text)&&!crHasDuration(text);
+}
+function crAbilityDims(text){
+  const subject=crSubject(text).replace(/^(?:能够|能|较强的|良好的)/,"").replace(/的?能力(?:强|优先)?[。！]?$/,"")
+    .replace(/(GMV|销售额|营收|销售额增长)\s*(?:与|和|及|、)\s*(利润|毛利|净利润)(目标拆解|目标分解)/gi,"$1$3、$2$3");
+  const items=[...new Set(subject.split(/、|以及|并且|及|与|和|，/).map(v=>v.trim().replace(/的?能力$/,"")).filter(Boolean))];
+  return (items.length&&items.length<=16?items:[subject||text]).map((part,i)=>({
+    name:part.length<=12?part:"能力"+(i+1),
+    req:"required",concepts:part.split(/或者|或/).filter(Boolean),aliases:[]
+  }));
+}
 function crType(text) {
+  if(crAbility(text))return "experience";
   if(!/经验|经历|学历|专业|行业|实操/.test(text)&&/熟悉|熟练|掌握|精通|擅长|工具|软件操作|技能|会使用/.test(text))return "skill";
   if(/学历|初中|高中|中专|大专|专科|本科|学士|硕士|博士/.test(text)&&!/经验|经历|实操/.test(text))return "education";
   return /经验|经历|实操|实战|履历|工作背景|从业背景|项目背景|任职背景|操盘案例|做过|曾任|带过团队|独立完成过|(?:曾经?|独立|实际|深度)(?:参与|负责|操盘|从事|对接|主导|跟进|管理|运营)|(?:参与|负责|操盘|从事|对接|任职|主导|跟进|管理|运营|执行|带领|接触|服务|实施|使用|开展|开发|搭建|组织|操作)过/.test(text) ? "experience" : "generic";
@@ -129,6 +142,8 @@ function crTemplate(text, type) {
   const exp = type === "experience" || /经验|年|个月/.test(t);
   if(crPresence(t)||type==="presence"){
     const dims=crTargetDimensions(t);
+    if(crAbility(t))return {kind:"experience_presence",mode:"standard",dims,ex:[],adj:[],
+      desc:"需要实际工作或项目证据，分别说明"+dims.map(d=>d.concepts.join("或")).join("、")+"。仅列出技能名称或岗位要求不算。"};
     const subject=crSubject(t)||t;
     return {kind:"experience_presence",mode:"standard",desc:"简历中有「"+subject+"」的实际职责或项目证据才算。",dims,ex:[],adj:[]};
   }
@@ -222,6 +237,7 @@ function crSubject(text){
   return text.replace(/(?:至少|不低于|超过|满)?\s*[≥≤><=]*\s*(?:\d+(?:\.\d+)?|[一二两三四五六七八九十]+)\s*(?:年|个月)(?:及?以上|以内)?|相关|工作经验|经验|经历|优先|[（）()]/g,"").replace(/^(?:具有|具备|有过|有)/,"").trim();
 }
 function crTargetDimensions(text){
+  if(crAbility(text))return crAbilityDims(text);
   const subject=crSubject(text);
   if(!subject)return [];
   const {dims}=crParseDescription(subject);
@@ -305,6 +321,11 @@ function crParseNow(){
   crModal.parsePending=false;
   const d=crModal.draft;
   const {unresolved,unrestricted,...parsed}=crParseDescription(d.desc);
+  if(crAbility(crModal.text)&&d.desc===crTemplate(crModal.text,"experience").desc){
+    parsed.dims=crAbilityDims(crModal.text);
+    parsed.ex=[];
+    unresolved.length=0;
+  }
   crModal.unresolved=unresolved;
   crModal.proposal=null;
   if(!parsed.dims.length && !parsed.ex.length && !parsed.adj.length && !unrestricted.size){
@@ -489,6 +510,12 @@ function crSample(){
   }
   if(crModal.draft.kind==="experience_presence"){
     const subject=crSubject(crModal.text);
+    if(crAbility(crModal.text)){
+      if(/GMV/i.test(subject)&&/利润/.test(subject)&&/数据分析/.test(subject))
+        return crModal.sample?"示例公司 · 运营助理\n负责店铺数据分析，整理转化率与客单价周报。":
+          "示例公司 · 电商运营\n将季度 GMV 目标拆解至各月和渠道，将利润目标拆解至各品类，按周分析转化率、毛利率和投放成本，调整预算。";
+      return crModal.sample?"示例公司 · 项目助理\n整理项目资料，未注明具体职责。":"示例公司 · 项目负责人\n独立负责"+crAbilityDims(crModal.text).map(d=>d.concepts[0]).join("、")+"，完成项目交付。";
+    }
     if(crModal.sample)return "示例公司 · 项目助理\n只负责整理会议纪要，未说明具体项目职责。";
     if(subject.includes("天猫")&&subject.includes("小二")&&subject.includes("大促"))
       return "示例公司 · 天猫运营\n直接对接天猫小二争取会场资源，负责双十一大促活动报名、执行和复盘。";
@@ -597,7 +624,7 @@ function crRenderModal() {
   const d = crModal.draft;
   if (!d) return;
   crParseNow();
-  const typeLabel=d.kind==="experience_presence"?"经验类 · 不限年限":crTypeLabel[crModal.type]||"通用条件";
+  const typeLabel=crAbility(crModal.text)?"能力类":d.kind==="experience_presence"?"经验类 · 不限年限":crTypeLabel[crModal.type]||"通用条件";
   let dlg = document.querySelector("#cr-modal");
   if (!dlg) {
     dlg = document.createElement("dialog");
@@ -651,6 +678,12 @@ function crRenderModal() {
         '<button type="button" class="cr-btn" data-cr-close>取消</button>' +
         '<button type="button" class="cr-btn is-primary" data-cr-apply>应用到本条</button></div>' +
     "</div>";
+  if(crAbility(crModal.text)){
+    dlg.querySelector(".cr-card-head h3").textContent="哪些证据能证明能力？";
+    const desc=dlg.querySelector("#cr-desc");
+    desc.setAttribute("aria-label","能力认定说明");
+    desc.placeholder="说明需要哪些实际工作成果或项目证据";
+  }
   if(d.kind==="skill")dlg.querySelector(".cr-left").innerHTML=crSkillHtml(d);
   if(d.kind==="education"){
     dlg.querySelector(".cr-left").innerHTML=crEducationHtml(d.options);
