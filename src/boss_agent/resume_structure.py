@@ -40,6 +40,34 @@ _INLINE_NON_EDUCATION_PATTERN = re.compile(
     + "|".join(re.escape(name) for name in sorted(_INLINE_NON_EDUCATION_HEADINGS, key=len, reverse=True))
     + r")(?:\s*[:：]|\s+)"
 )
+# OCR 常把章节标题与首条内容压在同一行（如「工作经历 莱阳东鑫食品有限公司 | ka 2025.06 - 至今」），
+# 只按「标题独占一行」识别会整段漏掉工作经历；标题后必须跟冒号或空白，避免正文里的普通词误触发。
+_INLINE_HEADING_SECTIONS = {
+    heading: section for heading, section in HEADINGS.items()
+    if section in {"work", "projects", "education", "skills", "intent", "activities", "awards", "training",
+                   "basic", "overview", "other"}
+}
+_INLINE_HEADING_PATTERN = re.compile(
+    r"^\s*#*\s*("
+    + "|".join(re.escape(name) for name in sorted(_INLINE_HEADING_SECTIONS, key=len, reverse=True))
+    + r")(?:\s*[:：]\s*|\s+)(?=\S)"
+)
+
+
+def _inline_heading_section(line: str, extra_headings: dict[str, str] | None = None) -> str | None:
+    if extra_headings:
+        sections = {**HEADINGS, **extra_headings}
+        # 额外标题（实习经历 / 兼职经历等）也需要支持内联，按合并后的标题表匹配
+        names = sorted((name for name in sections if name), key=len, reverse=True)
+        match = re.match(
+            r"^\s*#*\s*(" + "|".join(re.escape(name) for name in names) + r")(?:\s*[:：]\s*|\s+)(?=\S)",
+            line,
+        )
+        return sections[match[1].casefold()] if match else None
+    match = _INLINE_HEADING_PATTERN.match(line)
+    if not match:
+        return None
+    return _INLINE_HEADING_SECTIONS[match[1].casefold()]
 DEGREE = r"专升本|博士|硕士|本科|学士|大专|中专|bachelor(?:'s)?|master(?:'s)?|doctorate|phd"
 DEGREE_NAME = {"专升本": "大专", "本科": "本科", "硕士": "硕士", "博士": "博士", "大专": "大专", "中专": "中专",
                "学士": "本科", "bachelor": "本科", "master": "硕士", "doctorate": "博士", "phd": "博士"}
@@ -175,10 +203,14 @@ def section_lines(text: str, extra_headings: dict[str, str] | None = None):
             elif section in {"work", "projects", "skills", "intent", "overview", "other_meta"}:
                 seen_education = False
         else:
-            # 兼容 OCR 将“社团经历”等标题与首条内容拼在同一行的排版
-            inline = _INLINE_NON_EDUCATION_PATTERN.match(line[0])
-            if inline:
-                section = _INLINE_NON_EDUCATION_HEADINGS[inline[1].casefold()]
+            # 兼容 OCR 将章节标题与首条内容拼在同一行的排版（工作经历、项目经验、社团经历等）
+            inline_section = _inline_heading_section(line[0], extra_headings)
+            if inline_section:
+                section = inline_section
+                if section == "education":
+                    seen_education = True
+                elif section in {"work", "projects", "skills", "intent", "overview", "other_meta"}:
+                    seen_education = False
             elif _reenters_education(raw_lines, idx, section, seen_education):
                 section = "education"
             yield section, line
@@ -199,9 +231,13 @@ def section_at_offset(text: str, offset: int) -> str:
             elif section in {"work", "projects", "skills", "intent", "overview", "other_meta"}:
                 seen_education = False
         else:
-            inline = _INLINE_NON_EDUCATION_PATTERN.match(line[0])
-            if inline:
-                section = _INLINE_NON_EDUCATION_HEADINGS[inline[1].casefold()]
+            inline_section = _inline_heading_section(line[0])
+            if inline_section:
+                section = inline_section
+                if section == "education":
+                    seen_education = True
+                elif section in {"work", "projects", "skills", "intent", "overview", "other_meta"}:
+                    seen_education = False
             elif _reenters_education(raw_lines, idx, section, seen_education):
                 section = "education"
         if offset < line.end():
@@ -213,7 +249,9 @@ def trim_before_non_education_heading(quote: str) -> str:
     # 若引文跨入社团经历等非教育章节，在非教育标题前截断以保留前段有效教育原文
     for line in re.finditer(r"[^\r\n]+", quote):
         heading = line[0].strip(" #：:").casefold()
-        if HEADINGS.get(heading) in NON_EDUCATION_SECTIONS or _INLINE_NON_EDUCATION_PATTERN.match(line[0]):
+        inline_section = _inline_heading_section(line[0])
+        if HEADINGS.get(heading) in NON_EDUCATION_SECTIONS or (
+                inline_section is not None and inline_section in NON_EDUCATION_SECTIONS):
             return quote[:line.start()].rstrip()
     return quote
 

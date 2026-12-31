@@ -19,3 +19,28 @@ def test_natural_resume_extracts_evidence_without_guessing():
         ("hands_on_tools", "Python", "UNKNOWN"),
     ]:
         assert evaluate_condition(Criterion(field, "equals", value, field), resume).status == expected
+
+
+def test_inline_work_heading_with_first_record_still_extracts_work_records():
+    """OCR 把「工作经历」与首条任职压在同一行时，仍应识别成工作经历段落并抽出工作记录。"""
+    text = ("期望职位 深圳 | 大客户代表 | 10-15K\n"
+            "工作经历 莱阳东鑫食品有限公司 | ka · 销售部 2025.06 - 至今\n"
+            "1. 负责大客户开发与签约。\n"
+            "北京龙腾精英传媒有限公司 | mcn运营 2019.10 - 2022.10\n"
+            "- 负责品牌商务拓展。\n"
+            "项目经验 代码少年 | 校园合伙人 2022.06 - 2023.07\n"
+            "- 负责路演宣讲。\n"
+            "教育经历\n华南农业大学 | 广告表演 | 本科\n2020 - 2025")
+    sources = {"ocr": text}
+    observations = extract_resume_observations(sources)
+    work_quotes = [item.quote for item in observations if item.field == "work_record"]
+    assert any("莱阳东鑫食品有限公司" in quote for quote in work_quotes)
+    assert any("北京龙腾精英传媒有限公司" in quote for quote in work_quotes)
+    # 项目经验不能被误算进工作经历
+    assert not any("代码少年" in quote for quote in work_quotes)
+
+    from boss_agent.work_timeline import extract_work_records
+
+    records = extract_work_records(sources)
+    assert [(record.start, record.end) for record in records] == [
+        ("2025.06", "至今"), ("2019.10", "2022.10")]

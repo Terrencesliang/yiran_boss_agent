@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 import re
 
-from boss_agent.resume_structure import HEADINGS, ResumeObservation, section_lines
+from boss_agent.resume_structure import HEADINGS, ResumeObservation, _inline_heading_section, section_lines
 
 
 ENDPOINT = r"(?:19|20)\d{2}(?:[-./年](?:0?[1-9]|1[0-2])(?:[-./月](?:0?[1-9]|[12]\d|3[01])日?)?月?(?!\d)|年)?"
@@ -74,6 +74,10 @@ def index_work_periods(sources: dict[str, str]) -> list[WorkPeriod]:
                 starts.append((line.start(), None))
                 section, previous = heading, None
                 continue
+            # OCR 把标题和首条内容压在一行时，也要切到对应章节；但该行仍可能带任职日期，不能跳过
+            inline_section = _inline_heading_section(line[0], headings)
+            if inline_section:
+                section, previous = inline_section, None
             periods = list(PERIOD.finditer(line[0]))
             if periods:
                 left = line.start()
