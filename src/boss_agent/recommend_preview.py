@@ -205,6 +205,20 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
                     break
                 detail_verified_closed = True
             opened = client.open_recommend_candidate(candidate_id, url_contains=url_contains, strict_identity=True)
+            # 通用弹层可能先于简历出现。只对没有详情容器的情况重试同一 ID 一次。
+            if (opened.get("bindingReason") == "detail_not_open" and opened.get("opened") is True
+                    and opened.get("candidateId") == candidate_id and not opened.get("bindingToken")):
+                if client.has_recommend_challenge(url_contains):
+                    batch.stop_reason = "page_challenge_detected"
+                    break
+                if not client.has_recommend_session(url_contains):
+                    batch.stop_reason = "session_expired"
+                    break
+                if not _detail_closed(client, url_contains):
+                    batch.stop_reason = "detail_cleanup_unverified"
+                    break
+                _emit_progress(on_progress, batch, candidate_id, stage="opening", current=current_index)
+                opened = client.open_recommend_candidate(candidate_id, url_contains=url_contains, strict_identity=True)
             if opened.get("opened") is not True or opened.get("candidateId") != candidate_id:
                 detail = {}
                 raw_reason = opened.get("reason") if opened.get("opened") is not True else "opened_candidate_id_mismatch"
@@ -226,6 +240,8 @@ def _collect_current_view(client: ChromeDebugClient, batch: CaptureBatch, budget
                 )
                 if detail.get("captureStatus") != "ready":
                     raw_reason = detail.get("captureReason") or detail.get("captureStatus") or opened.get("bindingReason")
+                    if raw_reason == "binding_missing" and opened.get("bindingReason"):
+                        raw_reason = opened["bindingReason"]
                     if isinstance(raw_reason, str) and re.fullmatch(r"[a-z0-9_]{1,64}", raw_reason):
                         detail_reason = raw_reason
             standard = adapt_recommend_candidate(card, opened, detail, job_id=job_id)

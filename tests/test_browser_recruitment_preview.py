@@ -736,6 +736,27 @@ def test_capture_failed_preserves_open_detail_reason(tmp_path, monkeypatch):
     assert result["capture_failed_candidates"][0]["detail_reason"] == "card_occluded"
 
 
+def test_missing_detail_reopens_only_same_card_once(tmp_path, monkeypatch):
+    write_mock_data(tmp_path, [{"candidateId":"a", "candidateName":"示例"}],
+                    {"a": detail("a", "学历：本科\n工作经验：3年")})
+    client = ChromeDebugClient("http://localhost", tmp_path)
+    original = client.open_recommend_candidate
+    calls = []
+
+    def open_card(candidate_id, **kwargs):
+        calls.append((candidate_id, kwargs["strict_identity"]))
+        result = original(candidate_id, **kwargs)
+        if len(calls) == 1:
+            result["bindingReason"] = "detail_not_open"
+        return result
+
+    monkeypatch.setattr(client, "open_recommend_candidate", open_card)
+    result = run_recommend_preview(client, parse_recruitment_task("岗位：设计师，本科"), default_max_checks=1)
+    assert calls == [("a", True), ("a", True)]
+    assert result["summary"]["checked"] == 1
+    assert result["summary"]["capture_failed"] == 0
+
+
 def test_consecutive_capture_failures_trip_circuit_breaker(tmp_path, monkeypatch):
     client = ChromeDebugClient("http://127.0.0.1:9222", tmp_path)
     cards = [{"candidateId": f"geek-{i}", "candidateName": f"候选人{i}"} for i in range(1, 7)]

@@ -204,7 +204,7 @@ const style = {innerHeight:800,innerWidth:1200,
   getComputedStyle:()=>({display:'block',visibility:'visible'})};
 const doc = {defaultView:style,documentElement:{clientWidth:1200,clientHeight:800},body:{},
   querySelector:()=>null,
-  querySelectorAll:selector=>selector === 'li.card-item' || selector.includes('li.card-item') ? [card]
+  querySelectorAll:selector=>selector.includes('.candidate-card-wrap') && selector.includes('li.card-item') ? [card]
     : selector.includes('.resume-common-dialog') ? activeRoots : [],
   elementFromPoint:()=>card,
   addEventListener:(type,handler)=>{listeners[type]=handler;},
@@ -228,6 +228,17 @@ globalThis.setTimeout=callback=>callback();
     script += f"""
 (async()=>{{
   const located=JSON.parse(await {locate});
+  const empty=JSON.parse({bind});
+  activeRoots=[root,{{...root,contains:()=>false}}];
+  const ambiguous=JSON.parse({bind});
+  if(empty.reason!=='detail_not_open'||ambiguous.reason!=='detail_container_ambiguous') throw Error('root count');
+  activeRoots=[];
+  const query=doc.querySelectorAll;
+  const resumeFrame={{...root,closest:()=>root}};
+  doc.querySelectorAll=s=>s.includes('c-resume')?[resumeFrame]:query(s);
+  const framed=JSON.parse({bind});
+  if(!framed.bound) throw Error('resume iframe');
+  doc.querySelectorAll=query;
   activeRoots=[root];
   const bound=JSON.parse({bind});
   const read=()=>JSON.parse({read});
@@ -254,12 +265,16 @@ globalThis.setTimeout=callback=>callback();
     assert result["duplicateOpen"]["reason"] == "prior_detail_not_closed"
     for key in ("changedCard", "wrongToken", "invalidated", "replacedRoot", "disconnected"):
         assert result[key]["captureStatus"] == "detail_identity_unverified"
+    assert result["changedCard"]["captureReason"] == "candidate_card_changed"
+    assert result["invalidated"]["captureReason"] == "binding_invalidated"
+    assert result["replacedRoot"]["captureReason"] == "detail_root_changed"
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="Node executes the scoped close control")
 def test_close_button_uses_outer_resume_root_and_frame_coordinates():
     locate = build_close_recommend_detail_expression_v2(locate_only=True)
     close = build_close_recommend_detail_expression_v2()
+    retry = build_close_recommend_detail_expression_v2(retry_same=True)
     script = """
 let clicks=0;
 const style={getComputedStyle:()=>({display:'block',visibility:'visible'})};
@@ -273,13 +288,56 @@ const root={className:'lib-standard-resume',innerText:'工作经历'+ '经历'.r
 const inner={...root,closest:selector=>selector.includes('.lib-standard-resume')?root:inner,
   querySelectorAll:()=>[]};
 globalThis.document={querySelector:()=>({contentDocument:doc,getBoundingClientRect:()=>({left:100,top:90})})};
-""" + f"const located=JSON.parse({locate}); const closed=JSON.parse({close});console.log(JSON.stringify({{located,closed,clicks}}));"
+button.matches=()=>true;
+button.isConnected=true;
+button.contains=el=>el===button;
+doc.elementFromPoint=()=>button;
+const frame=document.querySelector();
+document.querySelector=()=>frame;
+document.elementFromPoint=()=>frame;
+""" + f"""
+const located=JSON.parse({locate});
+const closed=JSON.parse({close});
+const retried=JSON.parse({retry});
+JSON.parse({locate});
+doc.elementFromPoint=()=>root;
+const covered=JSON.parse({retry});
+doc.elementFromPoint=()=>button;
+const stale=JSON.parse({retry});
+console.log(JSON.stringify({{located,closed,retried,covered,stale,clicks}}));
+"""
     completed = subprocess.run(["node"], input=script, encoding="utf-8", capture_output=True, check=True)
     result = json.loads(completed.stdout)
     assert result["located"]["method"] == "locate" and not result["located"]["closed"]
     assert result["located"]["button"]["x"] == 1020
     assert result["located"]["button"]["y"] == 120
-    assert result["closed"]["closed"] and result["clicks"] == 1
+    assert result["closed"]["closed"] and result["retried"]["closed"]
+    assert not result["covered"]["closed"] and not result["stale"]["closed"]
+    assert result["clicks"] == 2
+
+
+@pytest.mark.parametrize("still_open", [True, False])
+def test_close_retry_requires_observed_disappearance(monkeypatch, still_open):
+    client = ChromeDebugClient("http://localhost")
+    monkeypatch.setattr(client, "list_pages", lambda: [{"webSocketDebuggerUrl": "mock"}])
+    monkeypatch.setattr("boss_agent.chrome_debug.time.sleep", lambda _: None)
+    monkeypatch.setattr("boss_agent.chrome_debug.time.monotonic", iter(range(100)).__next__)
+    monkeypatch.setattr(client, "_dispatch_human_mouse_click", Mock(return_value={"x": 1, "y": 2}))
+    monkeypatch.setattr(client, "_dispatch_escape_key", Mock())
+    retried = False
+
+    def evaluate(ws, expr, timeout):
+        nonlocal retried
+        if expr == build_close_recommend_detail_expression_v2(locate_only=True):
+            return {"button": {"x": 1, "y": 2}, "retryable": True}
+        if expr == build_close_recommend_detail_expression_v2(retry_same=True):
+            retried = True
+            return {"closed": True}
+        return {"detailOpen": not retried or still_open}
+
+    monkeypatch.setattr(client, "_evaluate_json", evaluate)
+    result = client.close_recommend_detail()
+    assert retried and result["verifiedClosed"] is not still_open
 
 
 def test_focus_emulation_is_scoped_to_a_releasable_debug_session(monkeypatch):

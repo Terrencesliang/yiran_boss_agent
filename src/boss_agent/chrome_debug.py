@@ -5420,7 +5420,7 @@ class ChromeDebugClient:
             previous_signature = signature if verified else None
             time.sleep(0.25)
         return {
-            **latest, "captureReason": latest.get("captureStatus"),
+            **latest, "captureReason": latest.get("captureReason") or latest.get("captureStatus"),
             "captureStatus": "detail_not_ready_or_identity_unverified",
         }
 
@@ -6539,6 +6539,17 @@ class ChromeDebugClient:
                     "before": before,
                     "after": after,
                 }
+        # 仅重试同一个简历弹窗的关闭按钮，不能对替换后的弹窗执行点击。
+        if located.get("retryable") and after.get("detailOpen") is True:
+            retry = self._evaluate_json(websocket_url, build_close_recommend_detail_expression_v2(
+                retry_same=True), timeout=10)
+            if retry.get("closed"):
+                for _ in range(10):
+                    time.sleep(0.2)
+                    after = self._evaluate_json(websocket_url, build_recommend_detail_open_state_expression_v2(), timeout=10)
+                    if after.get("detailOpen") is False:
+                        return {**located, "closed": True, "verifiedClosed": True,
+                                "method": "verified_close_button", "before": before, "after": after}
         print(
             f"[boss-agent] close_recommend_detail method=failed "
             f"reason={located.get('reason')!r} selector={located.get('selector')!r} "
@@ -8918,9 +8929,18 @@ def _recommend_detail_binding_javascript() -> str:
   const detailVisible = el => Boolean(el?.getClientRects().length
     && el.ownerDocument.defaultView.getComputedStyle(el).display !== 'none'
     && el.ownerDocument.defaultView.getComputedStyle(el).visibility !== 'hidden');
-  const detailRoots = () => [...doc.querySelectorAll(
-    '.resume-common-dialog, .search-resume, .new-resume-online-main-ui, .lib-standard-resume, .resume-layout-wrap, .resume-detail-wrap'
-  )].filter(detailVisible);
+  const detailRoots = () => {
+    const roots = [...doc.querySelectorAll(
+      '.resume-common-dialog, .search-resume, .new-resume-online-main-ui, .lib-standard-resume, .resume-layout-wrap, .resume-detail-wrap, .lib-resume-recommend'
+    )].filter(detailVisible);
+    // 仅识别有简历专属内容的弹窗，普通提示框不能作为身份凭据。
+    for (const frame of doc.querySelectorAll('iframe[src*="/web/frame/c-resume"]')) {
+      if (!detailVisible(frame) || roots.some(root => root.contains(frame))) continue;
+      const modal = frame.closest('.dialog-wrap.active, .boss-popup__wrapper');
+      if (modal && detailVisible(modal)) roots.push(modal);
+    }
+    return roots;
+  };
   const uniqueDetailRoot = () => {
     const roots = detailRoots();
     return roots.find(el => roots.every(other => el === other || el.contains(other))) || null;
@@ -9398,10 +9418,17 @@ def build_bind_recommend_detail_expression(escaped_candidate_id: str, binding_to
   {_recommend_card_identity_javascript()}
   {_recommend_detail_binding_javascript()}
   const root = uniqueDetailRoot();
-  if (!root) return JSON.stringify({{bound: false, detailOpen: false, reason: 'detail_not_open'}});
-  const candidates = Array.from(doc.querySelectorAll('li.card-item, [data-geekid], [data-geek-id]'))
-    .filter((el) => el.isConnected && cardIdentity(el) === {escaped_candidate_id});
-  const card = candidates.find((el) => el.matches?.('li.card-item')) || candidates[0] || null;
+  if (!root) {{
+    const count = detailRoots().length;
+    return JSON.stringify({{bound:false, detailOpen:count > 0,
+      reason:count ? 'detail_container_ambiguous' : 'detail_not_open'}});
+  }}
+  const candidates = Array.from(doc.querySelectorAll(
+    'li.card-item, .candidate-card-wrap, ul.recommend-card-list > li, [data-geekid], [data-geek-id], .geek-card, .recommend-card, .candidate-card'))
+    .filter((el) => el.isConnected && !root.contains(el) && cardIdentity(el) === {escaped_candidate_id});
+  const outer = candidates.filter(el => !candidates.some(other => other !== el && other.contains(el)));
+  if (outer.length > 1) return JSON.stringify({{bound:false, detailOpen:true, reason:'candidate_card_ambiguous'}});
+  const card = outer[0];
   if (!card) return JSON.stringify({{bound: false, detailOpen: true, reason: 'candidate_card_missing'}});
   const key = Symbol.for('boss-agent.recommend-detail');
   doc[key]?.dispose?.();
@@ -9596,17 +9623,20 @@ def build_verified_recommend_detail_expression(binding_token: str | None = None)
   let binding = null;
   if (!owner || !identity(owner)) {
     const active = doc[Symbol.for('boss-agent.recommend-detail')];
-    if (!__binding_token__ || !active || active.token !== __binding_token__ || active.invalidated
-        || !active.root.isConnected || !active.card.isConnected
-        || active.root.ownerDocument !== doc || uniqueDetailRoot() !== active.root
-        || cardIdentity(active.card) !== active.candidateId || owners.length > 0) {
-      return JSON.stringify({detailOpen: Boolean(details.length), captureStatus: 'detail_identity_unverified'});
+    const failure = !__binding_token__ || !active ? 'binding_missing'
+      : active.token !== __binding_token__ ? 'binding_token_changed'
+      : !active.root.isConnected || active.root.ownerDocument !== doc || uniqueDetailRoot() !== active.root ? 'detail_root_changed'
+      : !active.card.isConnected || cardIdentity(active.card) !== active.candidateId ? 'candidate_card_changed'
+      : active.invalidated ? 'binding_invalidated'
+      : owners.length > 0 ? 'detail_owner_ambiguous' : '';
+    if (failure) {
+      return JSON.stringify({detailOpen: Boolean(details.length), captureStatus: 'detail_identity_unverified', captureReason: failure});
     }
     binding = active;
     owner = active.root;
   }
   if (owner.matches?.('li.card-item, .candidate-card-wrap')) {
-    return JSON.stringify({detailOpen: true, captureStatus: 'detail_identity_unverified'});
+    return JSON.stringify({detailOpen: true, captureStatus: 'detail_identity_unverified', captureReason:'detail_owner_is_card'});
   }
   const roots = details.filter(el => binding ? el === owner || owner.contains(el) : el.closest(ownerSelector) === owner);
   const root = roots.find(el => roots.every(other => other === el || el.contains(other))) || null;
@@ -10518,7 +10548,7 @@ def build_close_recommend_detail_expression() -> str:
 """.strip()
 
 
-def build_close_recommend_detail_expression_v2(*, locate_only: bool = False) -> str:
+def build_close_recommend_detail_expression_v2(*, locate_only: bool = False, retry_same: bool = False) -> str:
     expression = r"""
 (() => {
   const text = (el) => el ? String(el.innerText || el.textContent || '').trim() : '';
@@ -10578,8 +10608,22 @@ def build_close_recommend_detail_expression_v2(*, locate_only: bool = False) -> 
   const rect = button.getBoundingClientRect();
   const frameRect = frame ? frame.getBoundingClientRect() : {left:0, top:0};
   const click = __click__;
+  const key = Symbol.for('boss-agent.resume-close-button');
+  const retryable = button.matches?.('.dialog-wrap.active .lib-resume-recommend > .close-btn') === true;
+  if (!click) doc[key] = retryable ? button : null;
+  if (__retry_same__) {
+    const same = doc[key] === button;
+    delete doc[key];
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    if (!same || !retryable || !button.isConnected ||
+        !button.contains(doc.elementFromPoint(x, y)) ||
+        (frame && document.elementFromPoint(frameRect.left + x, frameRect.top + y) !== frame)) {
+      return JSON.stringify({closed:false, reason:'close_target_unverified'});
+    }
+  }
   if (click) button.click();
   return JSON.stringify({
+    retryable,
     closed: click,
     method: click ? 'dom_click' : 'locate',
     selector: button.className || button.tagName,
@@ -10594,7 +10638,7 @@ def build_close_recommend_detail_expression_v2(*, locate_only: bool = False) -> 
   });
 })()
 """.strip()
-    return expression.replace("__click__", json.dumps(not locate_only))
+    return expression.replace("__click__", json.dumps(not locate_only)).replace("__retry_same__", json.dumps(retry_same))
 
 
 def build_capture_conversation_expression() -> str:
